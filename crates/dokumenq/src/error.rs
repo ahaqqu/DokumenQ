@@ -7,12 +7,18 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::manifest::StoreError;
+use crate::storage::ObjectError;
 
 #[derive(Debug)]
 pub enum ApiError {
     BadRequest(String),
     Unauthorized(&'static str),
     NotFound(&'static str),
+    /// §5.3: declared mime not on the allowlist, or content that does not
+    /// match the declaration — reject (415), never override.
+    UnsupportedMediaType(&'static str),
+    /// Signed-PUT replay: the doc_id already names a live document.
+    Conflict(&'static str),
     PayloadTooLarge(&'static str),
     Unavailable(&'static str),
     Internal(String),
@@ -24,6 +30,8 @@ impl ApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::Conflict(_) => StatusCode::CONFLICT,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -35,6 +43,8 @@ impl ApiError {
             Self::BadRequest(m) => m,
             Self::Unauthorized(m)
             | Self::NotFound(m)
+            | Self::UnsupportedMediaType(m)
+            | Self::Conflict(m)
             | Self::PayloadTooLarge(m)
             | Self::Unavailable(m) => m,
             // Never reflect internal details to the client (§2.2).
@@ -48,6 +58,8 @@ impl ApiError {
             Self::BadRequest(_) => "bad_request",
             Self::Unauthorized(_) => "unauthorized",
             Self::NotFound(_) => "not_found",
+            Self::UnsupportedMediaType(_) => "unsupported_media_type",
+            Self::Conflict(_) => "conflict",
             Self::PayloadTooLarge(_) => "too_large",
             Self::Unavailable(_) => "unavailable",
             Self::Internal(_) => "error",
@@ -57,6 +69,12 @@ impl ApiError {
 
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
+        Self::Internal(e.to_string())
+    }
+}
+
+impl From<ObjectError> for ApiError {
+    fn from(e: ObjectError) -> Self {
         Self::Internal(e.to_string())
     }
 }

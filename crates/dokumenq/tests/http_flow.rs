@@ -20,6 +20,7 @@ use dokumenq::config::{AdminToken, Config};
 use dokumenq::http::{AppState, router};
 use dokumenq::manifest::Store;
 use dokumenq::signing::{Method, Signer, SigningKey, TTL_MAX_HARD_CAP_SECS, UrlToken};
+use dokumenq::storage::ObjectStore;
 use dokumenq::util;
 
 const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
@@ -71,6 +72,7 @@ async fn setup_with_peer(peer: &str) -> TestApp {
         store: store.clone(),
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
+        objects: ObjectStore::new(&data_root),
     };
     let app = router(state).layer(MockConnectInfo(peer.parse::<SocketAddr>().unwrap()));
     TestApp {

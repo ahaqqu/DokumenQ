@@ -1,23 +1,32 @@
 //! Thin HTTP layer (DESIGN.md §6, §9 Q1): axum handlers that delegate to the
-//! signer, the manifest store, and the config — no business logic lives here.
+//! signer, the manifest store, the object store, and the config — no
+//! business logic lives here. This module owns the router and the
+//! app-token endpoints (`/v1/authorize`, admin registration); the
+//! signed-URL byte subdomain lives in [`crate::byte_endpoints`] (R2-B2).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::byte_endpoints;
 use crate::config::{AdminToken, Config};
 use crate::error::ApiError;
 use crate::manifest::{AppCredential, AuditEntry, Store, StoreError};
-use crate::signing::{Method, MintRequest, SignedUrl, Signer};
+use crate::signing::{Disposition, Method, MintRequest, SignedUrl, Signer};
 use crate::util;
+
+/// `/v1/authorize` bodies are small JSON intents; a bound keeps oversized
+/// request bodies from being buffered (§5.3 spirit). The byte endpoints use
+/// their own streaming cap instead of this limit.
+const AUTHORIZE_BODY_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,16 +34,26 @@ pub struct AppState {
     pub store: Store,
     pub signer: Signer,
     pub admin_token: AdminToken,
+    /// Content-addressed object store (§3.1, §5.4 baseline).
+    pub objects: crate::storage::ObjectStore,
 }
 
-/// Builds the §6 router. Unauthenticated surface: `GET /v1/healthz` only
-/// (§6 sanctions this; the listener is loopback-bound and nginx restricts
-/// what it forwards, §5.8).
+/// Builds the §6 router. Unauthenticated surface: `GET /v1/healthz` plus the
+/// signed-URL byte endpoints under `/v1/o` (§6 sanctions these; the listener
+/// is loopback-bound and nginx restricts what it forwards, §5.8). The
+/// explicit `/v1/o/` route covers the trailing-slash shape that axum's nest
+/// leaves unrouted, so every `/v1/o/…` shape answers the uniform response
+/// (R2-A3).
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/healthz", get(healthz))
-        .route("/v1/authorize", post(authorize))
+        .route(
+            "/v1/authorize",
+            post(authorize).layer(DefaultBodyLimit::max(AUTHORIZE_BODY_LIMIT)),
+        )
         .route("/v1/internal/admin/apps", post(register_app))
+        .nest("/v1/o", byte_endpoints::router())
+        .route("/v1/o/", any(byte_endpoints::uniform_404))
         .with_state(Arc::new(state))
 }
 
@@ -104,7 +123,9 @@ async fn register_app(
         audit_best_effort(
             &state,
             None,
+            None,
             "admin.reject",
+            None,
             Some(ip.as_str()),
             "unauthorized",
         )
@@ -122,7 +143,9 @@ async fn register_app(
     audit_best_effort(
         &state,
         Some(&app_id),
+        None,
         "admin.app.registered",
+        None,
         Some(ip.as_str()),
         "ok",
     )
@@ -151,7 +174,9 @@ async fn authorize(
             audit_best_effort(
                 &state,
                 None,
+                None,
                 "authorize.reject",
+                None,
                 Some(ip.as_str()),
                 e.rejection_result(),
             )
@@ -184,19 +209,24 @@ async fn authorize(
                 tracing::warn!(error = %e, "mint audit write failed; failing closed (§5.5)");
                 ApiError::Unavailable("service temporarily unavailable")
             })?;
-            Ok(Json(json!({
-                "url": minted.url,
-                "doc_id": minted.doc_id,
-                "expires_at": minted.expires_at,
-                "node": minted.node,
-            }))
-            .into_response())
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "url": minted.url,
+                    "doc_id": minted.doc_id,
+                    "expires_at": minted.expires_at,
+                    "node": minted.node,
+                })),
+            )
+                .into_response())
         }
         Err(e) => {
             audit_best_effort(
                 &state,
                 Some(&credential.app_id),
+                None,
                 "authorize.reject",
+                None,
                 Some(ip.as_str()),
                 e.rejection_result(),
             )
@@ -206,9 +236,10 @@ async fn authorize(
     }
 }
 
-/// Accepted authorize intent (§6). `collection`, `sha256`, and
-/// `disposition` are part of the contract but only take effect once the
-/// byte path and manifest writes exist (next M1 slice).
+/// Accepted authorize intent (§6). `collection` and `sha256` ride inside the
+/// signed URL's canonical string (`c=`/`s=`) so the signed-PUT completion
+/// can record/verify them; `disposition` rides as the signed `d=` parameter
+/// honored by signed GETs (§6).
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeRequest {
     pub method: Method,
@@ -220,6 +251,7 @@ pub struct AuthorizeRequest {
     pub subject: String,
     pub ttl: Option<u64>,
     pub single_use: Option<bool>,
+    pub disposition: Option<String>,
 }
 
 async fn authorize_intent(
@@ -237,6 +269,34 @@ async fn authorize_intent(
     if req.subject.trim().is_empty() {
         return Err(ApiError::BadRequest("subject is required".into()));
     }
+    let disposition = match req.disposition.as_deref() {
+        None | Some("attachment") => Disposition::Attachment,
+        Some("inline") => Disposition::Inline,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "disposition must be inline or attachment".into(),
+            ));
+        }
+    };
+    let collection = req.collection.as_deref().map(str::trim);
+    if let Some(collection) = collection
+        && !crate::signing::valid_canonical_field(collection)
+    {
+        return Err(ApiError::BadRequest("collection is not acceptable".into()));
+    }
+    let declared_sha = req.sha256.as_deref().map(str::trim).map(|s| {
+        let lowered = s.to_ascii_lowercase();
+        if lowered.len() != 64 || !lowered.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(ApiError::BadRequest(
+                "sha256 must be a 64-character hex digest".into(),
+            ));
+        }
+        Ok(lowered)
+    });
+    let declared_sha = match declared_sha {
+        Some(v) => Some(v?),
+        None => None,
+    };
 
     let doc_id = match req.method {
         Method::Put => {
@@ -246,13 +306,10 @@ async fn authorize_intent(
             if req.mime.as_ref().is_none_or(|m| m.is_empty()) {
                 return Err(ApiError::BadRequest("mime is required for put".into()));
             }
-            // Quota lever (§2.3): per-app cap wins, else the config default.
-            let cap = credential
-                .max_upload_bytes
-                .and_then(|v| u64::try_from(v).ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(state.config.max_upload_bytes_default);
-            if size > cap {
+            // Per-object cap (§2.3). Aggregate max_bytes/max_objects quota is
+            // the premium lever later (#384/#377) and is not enforced yet
+            // (unreachable columns, PR #4 A7 — R2-A5).
+            if size > upload_cap(&credential.max_upload_bytes, &state.config) {
                 return Err(ApiError::PayloadTooLarge("size exceeds the upload cap"));
             }
             // doc_id is a fresh ULID minted at authorize time (§4.1).
@@ -286,14 +343,28 @@ async fn authorize_intent(
                 subject: &req.subject,
                 ttl_secs: req.ttl,
                 jti: None,
+                collection,
+                sha256: declared_sha.as_deref(),
+                disposition,
             },
             util::unix_now(),
         )
         // Mint inputs are validated fail-closed (§2.4 canonical string);
-        // the only client-supplied one is the GET doc_id, so a rejection
+        // the client-supplied ones are pre-validated above, so a rejection
         // here is a bad request.
-        .map_err(|_| ApiError::BadRequest("doc_id is not acceptable".into()))?;
+        .map_err(|_| ApiError::BadRequest("request fields are not acceptable".into()))?;
     Ok(minted)
+}
+
+/// Per-object upload cap (§2.3): the credential override wins when positive,
+/// else the config default. Shared by authorize and PUT completion
+/// (R2-A5: only the per-object cap is enforced in this slice; the aggregate
+/// quota lever stays with the later quota slice).
+pub(crate) fn upload_cap(max_upload_bytes: &Option<i64>, config: &Config) -> u64 {
+    max_upload_bytes
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(config.max_upload_bytes_default)
 }
 
 /// Resolves the app credential from the bearer secret (§6: Authorization:
@@ -355,11 +426,13 @@ async fn audit(
 async fn audit_best_effort(
     state: &AppState,
     app_id: Option<&str>,
+    subject_tag: Option<&str>,
     action: &str,
+    document_id: Option<&str>,
     ip: Option<&str>,
     result: &str,
 ) {
-    if let Err(e) = audit(state, app_id, None, action, None, ip, result).await {
+    if let Err(e) = audit(state, app_id, subject_tag, action, document_id, ip, result).await {
         tracing::warn!(action, error = %e, "audit write failed");
     }
 }
