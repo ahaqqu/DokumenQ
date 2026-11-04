@@ -280,7 +280,7 @@ async fn authorize_intent(
     };
     let collection = req.collection.as_deref().map(str::trim);
     if let Some(collection) = collection
-        && !crate::signing::valid_canonical_field(collection)
+        && !crate::canonical::valid_canonical_field(collection)
     {
         return Err(ApiError::BadRequest("collection is not acceptable".into()));
     }

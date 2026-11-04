@@ -31,18 +31,14 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::canonical::{normalize_sha256_field, validate_canonical_field};
+
 type HmacSha256 = Hmac<sha2::Sha256>;
 
 /// Hard cap on any signed-URL TTL (§5.2: TTL ≤ 300 s; §7.3 config knob).
 pub const TTL_MAX_HARD_CAP_SECS: u64 = 300;
 /// Default TTL when the authorize request omits `ttl` (§2.4).
 pub const DEFAULT_TTL_SECS: u64 = 120;
-
-/// Length cap on any canonical-string field. Real inputs are far shorter
-/// (ULID doc_ids, `app_<ulid>` app_ids, 16-hex subject tags, 64-hex
-/// sha256); the cap keeps attacker-controlled values from bloating
-/// canonical strings, URLs, and audit rows.
-const CANONICAL_FIELD_MAX: usize = 128;
 
 /// Byte methods a signed URL may be scoped to. Method-scoped: a PUT URL
 /// cannot GET and vice versa (§5.2).
@@ -211,42 +207,11 @@ pub enum VerifyError {
     MethodMismatch,
 }
 
-/// Canonical-string fields must be non-empty, `|`-free, control-char-free
-/// and ≤ [`CANONICAL_FIELD_MAX`] bytes: the canonical string is `|`-joined
-/// without escaping (§2.4), so a separator or an empty value could shift
-/// segments and re-align a re-parsed token's canonical string, and control
-/// characters or oversized values would smuggle noise into URLs and audit
-/// rows. Today's inputs are well-formed by construction (ULID doc_ids,
-/// server-generated `app_<ulid>` app_ids, hex subject_tags, fixed-alphabet
-/// methods, i64 expiries) — but the `/v1/o/{doc_id}` byte path feeds
-/// attacker-controlled doc_ids into both [`Signer::mint`] and
-/// [`UrlToken::parse`], so the invariant is enforced explicitly at both ends
-/// instead of resting on upstream alphabet constraints.
-fn validate_canonical_field(value: &str) -> Result<(), VerifyError> {
-    if value.is_empty()
-        || value.len() > CANONICAL_FIELD_MAX
-        || value.contains('|')
-        || value.chars().any(char::is_control)
-    {
-        return Err(VerifyError::Malformed);
-    }
-    Ok(())
-}
-
-/// Public validation for client-supplied values that will become canonical
-/// fields (e.g. the authorize-time `collection` label): same rules the mint
-/// enforces, so a bad value is a typed 400 before mint is ever reached.
-pub fn valid_canonical_field(value: &str) -> bool {
-    validate_canonical_field(value).is_ok()
-}
-
-/// Declared digest field (§6 upload descriptor): exactly 64 hex chars,
-/// normalized to lowercase so mint and parse build the same canonical string.
-fn normalize_sha256_field(value: &str) -> Option<String> {
-    if value.len() != 64 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(value.to_ascii_lowercase())
+/// Maps the shared canonical-field policy ([`crate::canonical`]) onto the
+/// signing vocabulary: every policy violation is a malformed token (§5.2
+/// fail-closed), indistinguishable from any other malformed input.
+fn canonical_field(value: &str) -> Result<(), VerifyError> {
+    validate_canonical_field(value).map_err(|_| VerifyError::Malformed)
 }
 
 impl Signer {
@@ -307,21 +272,22 @@ impl Signer {
     /// Mints a signed URL. `doc_id` is app-supplied for GETs and a fresh
     /// ULID for PUTs (minted at authorize time, §4.1). Fails closed on
     /// fields that could not survive a parse round trip (see
-    /// [`validate_canonical_field`]); `subject` needs no such check — it
-    /// enters the canonical string only as the HMAC-derived hex tag.
+    /// [`crate::canonical::validate_canonical_field`]); `subject` needs no
+    /// such check — it enters the canonical string only as the HMAC-derived
+    /// hex tag.
     ///
     /// URL serialization is encoding-safe (R-B3): the doc_id path segment
     /// and every query value are percent-encoded (unreserved-only alphabet),
     /// so special characters cannot split path, query, or fragment — the
     /// canonical string itself stays raw and validated.
     pub fn mint(&self, req: MintRequest<'_>, now_unix: i64) -> Result<SignedUrl, VerifyError> {
-        validate_canonical_field(req.doc_id)?;
-        validate_canonical_field(req.app_id)?;
+        canonical_field(req.doc_id)?;
+        canonical_field(req.app_id)?;
         if let Some(jti) = req.jti {
-            validate_canonical_field(jti)?;
+            canonical_field(jti)?;
         }
         if let Some(collection) = req.collection {
-            validate_canonical_field(collection)?;
+            canonical_field(collection)?;
         }
         let sha256 = req
             .sha256
@@ -441,10 +407,10 @@ impl UrlToken {
     /// canonical-field validation, so an encoded `|` (`%7C`) cannot smuggle
     /// a separator past the check; every canonical-string field is then
     /// rejected when empty, oversized, `|`-bearing or control-bearing (see
-    /// [`validate_canonical_field`]). `m`/`e`/`s`/`d`/`mac` are covered by
-    /// their own decode/parse checks.
+    /// [`crate::canonical::validate_canonical_field`]).
+    /// `m`/`e`/`s`/`d`/`mac` are covered by their own decode/parse checks.
     pub fn parse(path_doc_id: &str, query: &str) -> Result<Self, VerifyError> {
-        validate_canonical_field(path_doc_id)?;
+        canonical_field(path_doc_id)?;
         let mut method = None;
         let mut expires_at = None;
         let mut app_id = None;
@@ -499,13 +465,13 @@ impl UrlToken {
         let disposition =
             Disposition::parse(&percent_decode(disposition.ok_or(VerifyError::Malformed)?)?)
                 .ok_or(VerifyError::Malformed)?;
-        validate_canonical_field(&app_id)?;
-        validate_canonical_field(&subject_tag)?;
+        canonical_field(&app_id)?;
+        canonical_field(&subject_tag)?;
         if let Some(jti) = &jti {
-            validate_canonical_field(jti)?;
+            canonical_field(jti)?;
         }
         if let Some(collection) = &collection {
-            validate_canonical_field(collection)?;
+            canonical_field(collection)?;
         }
         let mac_b64 = mac.ok_or(VerifyError::Malformed)?;
         let mac = URL_SAFE_NO_PAD

@@ -4,6 +4,7 @@
 //! source of truth; module docs cite its §-numbers.
 
 mod byte_endpoints;
+mod canonical;
 pub mod config;
 pub mod error;
 pub mod http;
