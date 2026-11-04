@@ -306,6 +306,10 @@ matters.
 | `DOKUMENQ_SIGNED_URL_TTL_MAX` | Cap on client-requested TTL (≤ 300 s) |
 | `DOKUMENQ_GC_GRACE_DAYS` | Soft-delete → hard-delete window |
 | `DOKUMENQ_LOG_LEVEL` | Structured log verbosity |
+| `DOKUMENQ_RATE_LIMIT_AUTHORIZE_APP_PER_MIN` | `/v1/authorize` per-app token-bucket rate (§5.7; default 60). Bucket burst capacity = the per-minute rate; refill is the rate spread over the minute |
+| `DOKUMENQ_RATE_LIMIT_IP_PER_MIN` | Per-IP token-bucket rate, checked before authentication on `/v1/authorize`, `/v1/documents*`, and `/v1/o/*` (§5.7; default 100, mirroring RumaQ's per-IP API posture). Each surface carries its own bucket |
+| `DOKUMENQ_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN` | Per-subject signed-PUT upload bucket (§5.7, matching RumaQ's vault; default 20) |
+| `DOKUMENQ_RATE_LIMIT_BUCKETS_MAX` | LRU cap on tracked buckets — the memory guard so a key flood (IP/app/subject churn) cannot balloon the heap (default 16384) |
 
 ### 7.4 ahaqqu/vps integration
 

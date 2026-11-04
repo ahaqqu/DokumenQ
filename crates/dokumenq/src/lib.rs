@@ -12,6 +12,7 @@ mod documents;
 pub mod error;
 pub mod http;
 pub mod manifest;
+pub mod rate_limit;
 pub mod signing;
 pub mod sniff;
 pub mod storage;

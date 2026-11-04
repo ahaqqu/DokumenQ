@@ -17,9 +17,10 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use tower::ServiceExt;
 
-use dokumenq::config::{AdminToken, Config};
+use dokumenq::config::{AdminToken, Config, RateLimitConfig};
 use dokumenq::http::{AppState, router};
 use dokumenq::manifest::{AuditEntry, NewDocument, Store};
+use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Method, Signer, SigningKey, UrlToken};
 use dokumenq::storage::ObjectStore;
 use dokumenq::util;
@@ -52,6 +53,7 @@ async fn setup() -> TestApp {
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
         log_level: "info".into(),
+        rate_limits: RateLimitConfig::default(),
     };
     config.ensure_dirs().unwrap();
 
@@ -63,12 +65,14 @@ async fn setup() -> TestApp {
         config.signed_url_ttl_max,
     );
     let objects = ObjectStore::new(&data_root);
+    let limiter = Arc::new(RateLimiter::new(config.rate_limits));
     let state = AppState {
         config: Arc::new(config),
         store: store.clone(),
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
         objects,
+        limiter,
     };
     let app = router(state).layer(MockConnectInfo(
         "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
@@ -913,6 +917,38 @@ async fn signed_put_replay_after_delete_stays_a_typed_conflict() {
     )
     .await;
     assert_eq!(res.status(), 404);
+}
+
+/// R4-A3: a percent-encoded segment that is not valid UTF-8 fails Path
+/// decoding — a client error, answered with the typed 400 exactly as the
+/// pre-extractor handlers answered it (never a 500), with no state touched
+/// and no reject row written.
+#[tokio::test]
+async fn undecodable_path_segments_answer_a_typed_400() {
+    let ta = setup().await;
+
+    let res = request(&ta, "GET", "/v1/documents/%FF", None).await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(body_json(res).await["error"], "invalid path parameter");
+
+    // Same shape with a valid bearer: still the client error (the segment
+    // fails before authentication), still no rows on either action label.
+    let (_app_id, secret) = register_app(&ta).await;
+    let res = request(&ta, "GET", "/v1/documents/%FF", Some(&secret)).await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(body_json(res).await["error"], "invalid path parameter");
+
+    assert_eq!(
+        ta.store
+            .audit_action_count("document.get.reject")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        ta.store.audit_action_count("document.get").await.unwrap(),
+        0
+    );
 }
 
 #[tokio::test]

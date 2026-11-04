@@ -5,7 +5,9 @@
 //! no-existence-leak 404 — nothing else, so `http.rs` stays thin.
 //!
 //! Visibility model (§2.3, §6): requests authenticate with the app bearer
-//! secret ([`crate::app_auth::authenticate_app`]); every query is scoped by
+//! secret through the [`crate::app_auth`] identity extractors, which also
+//! run the §5.7 pre-auth per-IP gate and write the auth-failure reject rows
+//! (R3-B4); every query is scoped by
 //! the authenticated `app_id`, so a foreign app's document is
 //! indistinguishable from a missing one — unknown, foreign, and
 //! soft-deleted documents all answer [`crate::error::uniform_not_found`]
@@ -25,12 +27,11 @@
 //! lost enumeration row must not 503 the endpoint). Rows carry the
 //! subject_tag, never a raw subject.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -39,14 +40,41 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::app_auth::authenticate_app;
+use crate::app_auth::{AppAction, AppIdentity, DocIdentity};
 use crate::audit::{audit, audit_best_effort};
 use crate::canonical::valid_canonical_field;
 use crate::error::{ApiError, uniform_404, uniform_not_found};
 use crate::http::AppState;
 use crate::manifest::{DocumentRecord, ListFilter, SoftDeleteOutcome};
+use crate::rate_limit::Surface;
 use crate::signing::{Signer, is_subject_tag};
 use crate::util;
+
+/// R3-B4 markers: each CRUD endpoint declares its reject-row action (§5.5)
+/// and its §5.7 per-IP surface for the [`crate::app_auth`] identity
+/// extractors. The extractors then perform the pre-auth per-IP gate and the
+/// authentication (writing exactly the reject rows these handlers used to
+/// write by hand).
+pub(crate) struct DocumentGetAction;
+
+impl AppAction for DocumentGetAction {
+    const REJECT_ACTION: &'static str = "document.get.reject";
+    const SURFACE: Surface = Surface::Documents;
+}
+
+pub(crate) struct DocumentListAction;
+
+impl AppAction for DocumentListAction {
+    const REJECT_ACTION: &'static str = "document.list.reject";
+    const SURFACE: Surface = Surface::Documents;
+}
+
+pub(crate) struct DocumentDeleteAction;
+
+impl AppAction for DocumentDeleteAction {
+    const REJECT_ACTION: &'static str = "document.delete.reject";
+    const SURFACE: Surface = Surface::Documents;
+}
 
 /// Cursor payload: base64url(JSON) keyset position (created_at, id). Opaque
 /// to the client; the query stays app-scoped, so a cursor shared across
@@ -91,29 +119,19 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
 }
 
 /// `GET /v1/documents/{id}` (§6): metadata — sha256, size, mime,
-/// timestamps, home_node. 404 across apps (§2.3).
+/// timestamps, home_node. 404 across apps (§2.3). The per-IP gate, the
+/// authentication, and the auth-failure reject row live in
+/// [`DocIdentity`] (R3-B4).
 async fn get_document(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Path(doc_id): Path<String>,
+    identity: DocIdentity<DocumentGetAction>,
 ) -> Result<Response, ApiError> {
-    let ip = addr.ip().to_string();
-    let credential = match authenticate_app(&state, &headers).await {
-        Ok(c) => c,
-        Err(e) => {
-            reject_row(
-                &state,
-                None,
-                "document.get.reject",
-                Some(&doc_id),
-                &ip,
-                e.rejection_result(),
-            )
-            .await;
-            return Err(e);
-        }
-    };
+    let DocIdentity {
+        credential,
+        ip,
+        doc_id,
+        ..
+    } = identity;
 
     let record = match state
         .store
@@ -163,26 +181,10 @@ async fn get_document(
 /// response).
 async fn list_documents(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+    identity: AppIdentity<DocumentListAction>,
     query: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let ip = addr.ip().to_string();
-    let credential = match authenticate_app(&state, &headers).await {
-        Ok(c) => c,
-        Err(e) => {
-            reject_row(
-                &state,
-                None,
-                "document.list.reject",
-                None,
-                &ip,
-                e.rejection_result(),
-            )
-            .await;
-            return Err(e);
-        }
-    };
+    let AppIdentity { credential, ip, .. } = identity;
 
     let params = match query {
         Ok(Query(params)) => params,
@@ -313,26 +315,14 @@ async fn list_documents(
 /// all answer the uniform 404 (§2.3 — no existence oracle).
 async fn delete_document(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Path(doc_id): Path<String>,
+    identity: DocIdentity<DocumentDeleteAction>,
 ) -> Result<Response, ApiError> {
-    let ip = addr.ip().to_string();
-    let credential = match authenticate_app(&state, &headers).await {
-        Ok(c) => c,
-        Err(e) => {
-            reject_row(
-                &state,
-                None,
-                "document.delete.reject",
-                Some(&doc_id),
-                &ip,
-                e.rejection_result(),
-            )
-            .await;
-            return Err(e);
-        }
-    };
+    let DocIdentity {
+        credential,
+        ip,
+        doc_id,
+        ..
+    } = identity;
 
     // The record supplies the audit row's subject_tag (A1 pattern). A doc
     // that vanishes between this lookup and the UPDATE lands in the
