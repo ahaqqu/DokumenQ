@@ -495,3 +495,36 @@ async fn bucket_floods_stay_within_the_lru_cap() {
         );
     }
 }
+
+/// R4-A4: the `/v1/o` scoped fallbacks (trailing slash, wrong method,
+/// extra segments) run through the same per-IP gate as the routed
+/// handlers — no unauthenticated shape on the byte surface is unlimited.
+/// No audit rows either way (R2-A4 still holds).
+#[tokio::test]
+async fn byte_fallback_shapes_are_per_ip_limited() {
+    let ta = setup_with(limits(1_000, 2, 20, 1_024)).await;
+
+    // Two fallback requests burn IP A's 2-token byte bucket (uniform 404s,
+    // as before this slice's gate existed).
+    for uri in ["/v1/o/", "/v1/o/doc-x/extra"] {
+        let res = get_from(&ta.app, uri, "10.0.0.1").await;
+        assert_eq!(res.status(), 404, "{uri}");
+        assert_eq!(
+            res.into_body().collect().await.unwrap().to_bytes(),
+            UNIFORM_404_BODY,
+            "{uri}"
+        );
+    }
+
+    // Third fallback shape from the same IP: throttled, with Retry-After.
+    let res = get_from(&ta.app, "/v1/o/", "10.0.0.1").await;
+    assert_eq!(res.status(), 429);
+    assert!(retry_after(&res) >= 1);
+
+    // R2-A4 holds: fallbacks never wrote reject rows, throttled or not.
+    assert_eq!(audit_count(&ta, "object.get.reject").await, 0);
+
+    // Per-IP isolation: IP B's fallback shapes are plain 404s again.
+    let res = get_from(&ta.app, "/v1/o/", "10.0.0.2").await;
+    assert_eq!(res.status(), 404);
+}

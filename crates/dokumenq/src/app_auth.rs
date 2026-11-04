@@ -18,10 +18,9 @@
 //! writes exactly the reject row the handlers wrote by hand, §5.5).
 
 use std::marker::PhantomData;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, FromRequestParts, Path};
+use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 
@@ -29,7 +28,7 @@ use crate::audit::audit_best_effort;
 use crate::error::ApiError;
 use crate::http::AppState;
 use crate::manifest::AppCredential;
-use crate::rate_limit::Surface;
+use crate::rate_limit::{Surface, gate_ip};
 use crate::util;
 
 /// Per-endpoint policy for the identity extractors (R3-B4): the consumer
@@ -73,30 +72,23 @@ pub(crate) fn bearer(headers: &axum::http::HeaderMap) -> Option<String> {
     }
 }
 
-/// The §5.7 per-IP gate plus authentication, shared by both identity
-/// extractors. `doc_id` binds the (bounded) route segment into the
-/// auth-failure reject row on doc-scoped routes, exactly as the handlers
-/// used to. The rejection rides boxed (`Response` is a large type and this
-/// is a free function, not a trait method with a fixed signature).
+/// The §5.7 per-IP gate (via [`crate::rate_limit::gate_ip`], R4-B1) plus
+/// authentication, shared by both identity extractors. `doc_id` binds the
+/// (bounded) route segment into the auth-failure reject row on doc-scoped
+/// routes, exactly as the handlers used to. The rejection rides boxed
+/// (`Response` is a large type and this is a free function, not a trait
+/// method with a fixed signature).
 async fn resolve_app<A: AppAction>(
     parts: &mut Parts,
     state: &Arc<AppState>,
     doc_id: Option<&str>,
 ) -> Result<(AppCredential, String), Box<Response>> {
-    let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
-        .await
-        .map_err(|_| Box::new(ApiError::Internal("missing peer address".into()).into_response()))?;
-    let ip = addr.ip().to_string();
-
     // §5.7: the per-IP bucket runs before authentication, so unauthenticated
     // floods are throttled before they can write any reject-audit row
     // (R2-A4: reject rows were unbounded per unauthenticated request — this
     // gate is what bounds them). A tripped bucket is a bare typed 429 with
     // Retry-After; no audit row.
-    state
-        .limiter
-        .check_ip(A::SURFACE, &ip, util::unix_now())
-        .map_err(|retry_after| Box::new(ApiError::TooManyRequests(retry_after).into_response()))?;
+    let ip = gate_ip(parts, state, A::SURFACE).await?;
 
     let credential = match authenticate_app(state, &parts.headers).await {
         Ok(credential) => credential,
@@ -163,14 +155,14 @@ impl<A: AppAction> FromRequestParts<Arc<AppState>> for DocIdentity<A> {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Response> {
-        // The route is statically mounted with the segment, so a Path
-        // rejection here is unreachable; if it ever fires, fail closed to a
-        // 500 rather than guessing.
+        // R4-A3: a Path rejection here IS reachable — a percent-encoded
+        // segment that is not valid UTF-8 (e.g. /v1/documents/%FF) fails
+        // Path's decoding. It is a client error, answered exactly as the
+        // pre-extractor handlers answered it: a typed 400, with no state
+        // touched and no rows written.
         let Path(doc_id) = Path::<String>::from_request_parts(parts, state)
             .await
-            .map_err(|_| {
-                ApiError::Internal("route is missing its doc segment".into()).into_response()
-            })?;
+            .map_err(|_| ApiError::BadRequest("invalid path parameter".into()).into_response())?;
         let (credential, ip) = resolve_app::<A>(parts, state, Some(&doc_id))
             .await
             .map_err(|rejection| *rejection)?;

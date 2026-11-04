@@ -919,6 +919,38 @@ async fn signed_put_replay_after_delete_stays_a_typed_conflict() {
     assert_eq!(res.status(), 404);
 }
 
+/// R4-A3: a percent-encoded segment that is not valid UTF-8 fails Path
+/// decoding — a client error, answered with the typed 400 exactly as the
+/// pre-extractor handlers answered it (never a 500), with no state touched
+/// and no reject row written.
+#[tokio::test]
+async fn undecodable_path_segments_answer_a_typed_400() {
+    let ta = setup().await;
+
+    let res = request(&ta, "GET", "/v1/documents/%FF", None).await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(body_json(res).await["error"], "invalid path parameter");
+
+    // Same shape with a valid bearer: still the client error (the segment
+    // fails before authentication), still no rows on either action label.
+    let (_app_id, secret) = register_app(&ta).await;
+    let res = request(&ta, "GET", "/v1/documents/%FF", Some(&secret)).await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(body_json(res).await["error"], "invalid path parameter");
+
+    assert_eq!(
+        ta.store
+            .audit_action_count("document.get.reject")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        ta.store.audit_action_count("document.get").await.unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn crud_route_shapes_answer_the_uniform_404() {
     let ta = setup().await;

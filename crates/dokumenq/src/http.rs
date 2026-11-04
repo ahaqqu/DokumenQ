@@ -62,7 +62,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1/documents", documents::router())
         .route("/v1/documents/", any(crate::error::uniform_404))
         .nest("/v1/o", byte_endpoints::router())
-        .route("/v1/o/", any(crate::error::uniform_404))
+        .route("/v1/o/", any(byte_endpoints::gated_fallback))
         .with_state(Arc::new(state))
 }
 

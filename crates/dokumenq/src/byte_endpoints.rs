@@ -16,8 +16,10 @@
 //! per-subject upload bucket inside the handler.
 //!
 //! Non-routed shapes under `/v1/o` (wrong method, extra segments) fall to
-//! the scoped fallbacks (R2-A3), so every `/v1/o/…` shape answers the same
-//! uniform body.
+//! the scoped fallbacks (R2-A3), which run through the same [`ByteIpLimit`]
+//! gate (R4-A4): no unauthenticated shape on this surface is unlimited. The
+//! response is the same uniform body once the gate passes; no audit rows
+//! either way.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -35,10 +37,10 @@ use http_body_util::BodyExt;
 use serde_json::json;
 
 use crate::audit::{audit, audit_best_effort};
-use crate::error::{ApiError, uniform_404, uniform_not_found};
+use crate::error::{ApiError, uniform_not_found};
 use crate::http::{AppState, upload_cap};
 use crate::manifest::{AuditEntry, NewDocument, StoreError};
-use crate::rate_limit::Surface;
+use crate::rate_limit::gate_ip;
 use crate::signing::{Disposition, Method, UrlToken, VerifyError};
 use crate::sniff::{self, Declared};
 use crate::storage::{ObjectError, SNIFF_HEAD_BYTES};
@@ -48,25 +50,28 @@ use crate::util;
 /// axum body limit does not apply here — the size cap is per-app and
 /// enforced by streaming (§5.3, §2.3). Scoped fallbacks cover every
 /// non-routed shape (wrong method, extra segments) with the uniform 404
-/// (R2-A3), so no `/v1/o/…` shape leaks whether a route or document exists.
+/// (R2-A3), so no `/v1/o/…` shape leaks whether a route or document exists;
+/// the fallbacks run through the same per-IP gate (R4-A4).
 pub(crate) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/{doc_id}",
             get(get_object)
                 .put(put_object)
-                .fallback(uniform_404)
+                .fallback(gated_fallback)
                 .layer(DefaultBodyLimit::disable()),
         )
-        .route("/", any(uniform_404))
-        .fallback(uniform_404)
+        .route("/", any(gated_fallback))
+        .fallback(gated_fallback)
 }
 
 /// §5.7 per-IP byte-endpoint gate as an extractor (the R2-B3 shape): it
 /// runs before [`VerifiedByteToken`], so a throttled request answers the
 /// typed 429 with Retry-After and never reaches the signature gate, the
 /// manifest, or the audit log (R2-A4: the reject-audit growth window this
-/// slice closes). The check is ConnectInfo-keyed — per-IP, per §5.7.
+/// slice closes). The check is ConnectInfo-keyed — per-IP, per §5.7 — and
+/// its 429/no-audit policy is the shared [`crate::rate_limit::gate_ip`]
+/// helper (R4-B1).
 pub(crate) struct ByteIpLimit;
 
 impl FromRequestParts<Arc<AppState>> for ByteIpLimit {
@@ -76,15 +81,19 @@ impl FromRequestParts<Arc<AppState>> for ByteIpLimit {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Response> {
-        let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
+        gate_ip(parts, state, crate::rate_limit::Surface::Bytes)
             .await
-            .map_err(|_| ApiError::Internal("missing peer address".into()).into_response())?;
-        state
-            .limiter
-            .check_ip(Surface::Bytes, &addr.ip().to_string(), util::unix_now())
-            .map_err(|retry_after| ApiError::TooManyRequests(retry_after).into_response())?;
+            .map_err(|rejection| *rejection)?;
         Ok(Self)
     }
+}
+
+/// R4-A4: the `/v1/o` scoped fallbacks run through the same per-IP gate as
+/// the routed handlers — no unauthenticated shape on the surface is
+/// unlimited — then answer the uniform 404 (R2-A3). No audit rows either
+/// way (R2-A4 holds).
+pub(crate) async fn gated_fallback(_limit: ByteIpLimit) -> Response {
+    uniform_not_found()
 }
 
 /// The verified byte request, produced by the R-A2 gate (R2-B3). Carries

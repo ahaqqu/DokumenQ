@@ -33,9 +33,17 @@
 //! forgets cold keys.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
 
 use crate::config::RateLimitConfig;
+use crate::error::ApiError;
+use crate::http::AppState;
+use crate::util;
 
 /// Which per-IP surface a request hit. Each surface carries its own bucket
 /// set: §5.7 states the per-IP rule per surface, and heavy traffic on one
@@ -105,8 +113,9 @@ impl TokenBucket {
     }
 }
 
-/// How stale the recency queue may grow relative to the live map before it
-/// is compacted (touched entries append; only eviction pops).
+/// How far the recency queue may outrun the live map before it is
+/// compacted (relative to the *live* map: a small warm key set must not
+/// accumulate a queue entry per request — R4-A1).
 const LRU_QUEUE_STALENESS: usize = 4;
 const LRU_QUEUE_MIN_SLACK: usize = 16;
 
@@ -149,6 +158,11 @@ impl LruBuckets {
             );
             self.evict_overflow();
         }
+        // R4-A1: the warm path grows the recency queue by one entry per
+        // request — compaction must run here too, not only on the insert
+        // path, or a warm key set (e.g. the single loopback peer behind
+        // nginx) leaks the queue one entry per request until OOM.
+        self.compact_order();
         let (_, bucket) = self
             .map
             .get_mut(key)
@@ -175,9 +189,8 @@ impl LruBuckets {
     }
 
     /// Evicts least-recently-used buckets while over the cap (the memory
-    /// guard), then compacts the queue when stale stamps pile up. The
-    /// just-touched bucket is the queue's tail and is never the victim
-    /// while `max >= 1`.
+    /// guard), then compacts the queue. The just-touched bucket is the
+    /// queue's tail and is never the victim while `max >= 1`.
     fn evict_overflow(&mut self) {
         while self.map.len() > self.max {
             match self.order.pop_front() {
@@ -193,13 +206,22 @@ impl LruBuckets {
                 None => break,
             }
         }
-        if self.order.len() > self.max * LRU_QUEUE_STALENESS + LRU_QUEUE_MIN_SLACK {
-            let map = &self.map;
-            self.order.retain(|(key, queued_stamp)| {
-                map.get(key)
-                    .is_some_and(|(live_stamp, _)| *live_stamp == *queued_stamp)
-            });
+        self.compact_order();
+    }
+
+    /// Prunes stale stamps from the recency queue once it outruns the
+    /// *live* map (R4-A1). Amortized O(1): each compaction scans at most
+    /// `k × map.len() + slack` entries and cannot run again until the
+    /// queue has regrown past the threshold.
+    fn compact_order(&mut self) {
+        if self.order.len() <= LRU_QUEUE_STALENESS * self.map.len() + LRU_QUEUE_MIN_SLACK {
+            return;
         }
+        let map = &self.map;
+        self.order.retain(|(key, queued_stamp)| {
+            map.get(key)
+                .is_some_and(|(live_stamp, _)| *live_stamp == *queued_stamp)
+        });
     }
 
     /// Test seam: how many buckets are currently tracked.
@@ -265,6 +287,29 @@ impl RateLimiter {
             now,
         )
     }
+}
+
+/// The per-IP gate shared by every HTTP surface (R4-B1): resolve the
+/// ConnectInfo peer, consume that surface's §5.7 per-IP bucket, return the
+/// peer IP for downstream audit rows. A tripped bucket answers the typed
+/// 429 with Retry-After and writes NO audit row (R2-A4) — this function is
+/// the one place that policy lives. The rejection rides boxed (`Response`
+/// is a large type and this is a free function, not a trait method with a
+/// fixed signature).
+pub(crate) async fn gate_ip(
+    parts: &mut Parts,
+    state: &Arc<AppState>,
+    surface: Surface,
+) -> Result<String, Box<Response>> {
+    let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
+        .await
+        .map_err(|_| Box::new(ApiError::Internal("missing peer address".into()).into_response()))?;
+    let ip = addr.ip().to_string();
+    state
+        .limiter
+        .check_ip(surface, &ip, util::unix_now())
+        .map_err(|retry_after| Box::new(ApiError::TooManyRequests(retry_after).into_response()))?;
+    Ok(ip)
 }
 
 #[cfg(test)]
@@ -407,5 +452,55 @@ mod tests {
         assert!(buckets.map.contains_key(&bytes_ip("10.0.0.1")));
         assert!(buckets.map.contains_key(&bytes_ip("10.0.0.3")));
         assert!(!buckets.map.contains_key(&bytes_ip("10.0.0.2")));
+    }
+
+    /// R4-A1: the warm path (touch on a tracked key) used to append one
+    /// recency-queue entry per request with no compaction in sight — a
+    /// warm key set (the single loopback peer behind nginx, say) leaked
+    /// the queue until OOM. N same-key requests must keep the queue
+    /// amortized-bounded relative to the live map, and the map stable.
+    #[test]
+    fn touch_path_keeps_the_recency_queue_bounded() {
+        let limiter = new_limiter(100, 100, 100, 1);
+        let now = 1_700_000_000;
+
+        for _ in 0..50_000 {
+            let _ = limiter.check_ip(Surface::Bytes, "10.0.0.1", now);
+        }
+
+        let buckets = limiter.buckets.lock().unwrap();
+        assert_eq!(buckets.map.len(), 1, "warm key set: the map stays stable");
+        assert!(
+            buckets.order.len() <= LRU_QUEUE_STALENESS * buckets.map.len() + LRU_QUEUE_MIN_SLACK,
+            "queue must stay amortized-bounded, got {} entries for {} live keys",
+            buckets.order.len(),
+            buckets.map.len()
+        );
+    }
+
+    /// R4-A1 companion: a *mixed* workload (distinct keys flooding past
+    /// the cap, then sustained warm traffic) keeps both structures bounded
+    /// at the same time.
+    #[test]
+    fn mixed_flood_then_warm_traffic_stays_bounded() {
+        let limiter = new_limiter(100, 100, 100, 8);
+        let now = 1_700_000_000;
+
+        for n in 0..256u16 {
+            let ip = format!("10.0.{:02}.1", n & 0xFF);
+            let _ = limiter.check_ip(Surface::Bytes, &ip, now);
+        }
+        for _ in 0..20_000 {
+            let _ = limiter.check_ip(Surface::Bytes, "10.0.0.1", now);
+        }
+
+        let buckets = limiter.buckets.lock().unwrap();
+        assert_eq!(buckets.map.len(), 8, "map holds at the cap");
+        assert!(
+            buckets.order.len() <= LRU_QUEUE_STALENESS * buckets.map.len() + LRU_QUEUE_MIN_SLACK,
+            "queue bounded: got {} for {} live keys",
+            buckets.order.len(),
+            buckets.map.len()
+        );
     }
 }

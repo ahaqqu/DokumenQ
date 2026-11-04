@@ -950,10 +950,21 @@ async fn byte_gate_rejections_are_byte_identical_across_all_failure_classes() {
 
     let mut cases: Vec<(&str, Response)> = Vec::new();
 
-    // 1. tampered mac (valid mint, one mac char flipped).
+    // 1. tampered mac (valid mint, one mac char flipped). R4-A2: the
+    // mutation must GUARANTEE a byte difference — a fixed replacement char
+    // is a no-op ~1/64 of the time (base64url alphabet, re-randomized per
+    // run), which silently dissolves this test's premise (the "tampered"
+    // URL verifies and serves 200). Flip against the current byte and pin
+    // the difference before sending.
     let minted = mint("doc-real", &app_id, Method::Get);
-    let tampered_url = format!("{}x", &minted.url[..minted.url.len() - 2]);
-    let tampered_url = tampered_url + &minted.url[minted.url.len() - 1..];
+    let mut tampered = minted.url.clone().into_bytes();
+    let target = tampered.len() - 2;
+    tampered[target] = if tampered[target] == b'x' { b'y' } else { b'x' };
+    let tampered_url = String::from_utf8(tampered).unwrap();
+    assert_ne!(
+        tampered_url, minted.url,
+        "the tamper must change the URL (R4-A2)"
+    );
     cases.push((
         "tampered_mac",
         request_bytes(&ta, "GET", &byte_uri(&tampered_url), &[], Vec::new()).await,
