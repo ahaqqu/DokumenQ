@@ -8,10 +8,13 @@ edition = "2024"
 repository = "https://github.com/ahaqqu/DokumenQ"
 
 [workspace.dependencies]
-axum = { version = "0.8", features = ["multipart"] }
+axum = "0.8"
 base64 = "0.22"
 hex = "0.4"
 hmac = "0.12"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+multer = "3"
 http = "1"
 http-body-util = "0.1"
 percent-encoding = "2"

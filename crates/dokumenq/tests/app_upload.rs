@@ -53,10 +53,17 @@ fn limits(
 }
 
 async fn setup() -> TestApp {
-    setup_with(limits(60, 100, 20, 16_384)).await
+    setup_full(1_000, limits(60, 100, 20, 16_384)).await
 }
 
 async fn setup_with(rate: RateLimitConfig) -> TestApp {
+    setup_full(1_000, rate).await
+}
+
+/// Full control over the per-object cap so tests can isolate one bound at a
+/// time (e.g. the metadata read bound must not be shadowed by the §5.3
+/// Content-Length pre-check).
+async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     let data_root: PathBuf = dir.path().join("root");
     let config = Config {
@@ -67,7 +74,7 @@ async fn setup_with(rate: RateLimitConfig) -> TestApp {
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
-        max_upload_bytes_default: 1_000,
+        max_upload_bytes_default,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
         log_level: "info".into(),
@@ -390,7 +397,7 @@ async fn raw_subject_looking_like_a_tag_round_trips_as_raw() {
                 id: "doc-tag-sibling",
                 app_id: &app_id,
                 collection: None,
-                owner_subject_tag: mimic,
+                owner_subject: mimic,
                 owner_subject_kind: SubjectKind::SubjectTag,
                 filename: "sibling.bin",
                 mime: "application/octet-stream",
@@ -507,6 +514,91 @@ async fn app_upload_rejects_bad_metadata_with_typed_400s_and_rows() {
         .await;
         assert_eq!(res.status(), 400, "subject {bad_subject:?} must reject");
     }
+
+    // R5-A4(a): the file part FIRST, subject after — the contract pins
+    // metadata before the file part, so the store phase starts with an
+    // incomplete metadata set and answers the typed 400; the late metadata
+    // is never read.
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\ncontent-disposition: form-data; name=\"file\"; \
+             filename=\"f.bin\"\r\ncontent-type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(payload);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(
+        format!("--{BOUNDARY}\r\ncontent-disposition: form-data; name=\"subject\"\r\n\r\nlate-subject\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    let res = ta
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/v1/documents")
+                .header("authorization", format!("Bearer {secret}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "file-first is a contract violation");
+    assert_eq!(
+        ta.store
+            .audit_action_count("document.upload")
+            .await
+            .unwrap(),
+        0,
+        "the late subject is never read, nothing manifests"
+    );
+
+    // R5-A4(b): a metadata field over the 4 KiB read bound — rejected
+    // during the field walk, before the subject policy even runs. A raised
+    // per-object cap keeps the §5.3 CL pre-check out of the way so THIS
+    // bound is what answers.
+    let ta_big = setup_full(64 * 1024, limits(60, 100, 20, 16_384)).await;
+    let (_big_app, big_secret) = register_app(&ta_big).await;
+    let res = put_multipart(
+        &ta_big,
+        Some(&big_secret),
+        &[("subject", &"s".repeat(5 * 1024))],
+        Some(("file", "f.bin", "application/octet-stream", payload)),
+        None,
+    )
+    .await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(
+        body_json(res).await["error"],
+        "multipart metadata is malformed or oversized",
+        "the bounded read fires, not the subject bound"
+    );
+
+    // R5-A4(d): a part flood past MAX_PARTS is a typed 400 (R5-A1's
+    // part-count bound; the raised cap keeps the CL pre-check out of the
+    // way so THIS bound answers).
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    for _ in 0..70 {
+        fields.push(("filler", "x"));
+    }
+    let res = put_multipart(
+        &ta_big,
+        Some(&big_secret),
+        &fields,
+        Some(("file", "f.bin", "application/octet-stream", payload)),
+        None,
+    )
+    .await;
+    assert_eq!(res.status(), 400, "the field walk is part-count bounded");
+    assert_eq!(body_json(res).await["error"], "too many multipart parts");
 
     // A collection that violates the canonical-field policy (§5.2).
     let res = put_multipart(
@@ -773,6 +865,162 @@ async fn app_upload_enforces_the_cap_before_and_while_streaming() {
     assert_eq!(res.status(), 201);
 }
 
+/// R5-A4(c): unknown fields are drained (bounded) and ignored — an upload
+/// with unknown fields before the metadata still succeeds, pinning the
+/// drain-and-ignore contract.
+#[tokio::test]
+async fn app_upload_drains_unknown_fields() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    let payload = b"drained bytes".to_vec();
+
+    let res = put_multipart(
+        &ta,
+        Some(&secret),
+        &[
+            ("client-version", "1.0"),
+            ("subject", "household:1"),
+            ("note", "ignored too"),
+        ],
+        Some(("file", "f.bin", "application/octet-stream", &payload)),
+        None,
+    )
+    .await;
+    assert_eq!(res.status(), 201, "unknown fields must not reject");
+    assert_eq!(
+        ta.store
+            .audit_action_count("document.upload")
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// R5-A2: ONE subject normalization across the three surfaces — the upload
+/// stores the trimmed value, authorize derives the byte-path tag from the
+/// trimmed value, and the list filter trims before matching, so one
+/// app-supplied string is one subject everywhere (a padded list query finds
+/// the document instead of silently matching nothing).
+#[tokio::test]
+async fn subject_normalization_is_shared_across_surfaces() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    let payload = b"padded subject bytes".to_vec();
+
+    // Upload with a padded subject: the trimmed value is what is stored
+    // (kind 'raw') and what the tag is derived from.
+    let res = put_upload(&ta, &secret, "  household:5  ", &payload).await;
+    assert_eq!(res.status(), 201);
+    let doc_id = body_json(res).await["id"].as_str().unwrap().to_string();
+    let row: (String, String) =
+        sqlx::query_as("SELECT owner_subject, subject_kind FROM documents WHERE id = ?1")
+            .bind(&doc_id)
+            .fetch_one(ta.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(row, ("household:5".to_string(), "raw".to_string()));
+    let audit: String =
+        sqlx::query("SELECT subject_tag FROM audit_log WHERE action = 'document.upload'")
+            .fetch_one(ta.store.pool())
+            .await
+            .unwrap()
+            .get("subject_tag");
+    assert_eq!(audit, ta.signer.subject_tag("household:5"));
+
+    // A padded list query finds the document (the filter trims, R3-B3
+    // style); so does the bare one.
+    for query in [
+        "/v1/documents?subject=household%3A5",
+        "/v1/documents?subject=%20household%3A5%20",
+    ] {
+        let res = ta
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(query)
+                    .header("authorization", format!("Bearer {secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let body = body_json(res).await;
+        let ids: Vec<&str> = body["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [doc_id.as_str()], "query {query}");
+    }
+
+    // Authorize derives the SAME tag for a padded subject (the byte path
+    // stores tag(trimmed) at PUT completion, so both write paths agree).
+    let res = ta
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/authorize")
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "method": "get",
+                        "doc_id": &doc_id,
+                        "subject": "  household:5  "
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "padded subject authorizes");
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+    let tag_param = url
+        .split("u=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        tag_param,
+        ta.signer.subject_tag("household:5"),
+        "the minted tag comes from the trimmed subject"
+    );
+
+    // Control characters are a client error on BOTH write paths now.
+    let res = ta
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/authorize")
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"method": "get", "doc_id": &doc_id, "subject": "bad\nsubject"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        400,
+        "authorize applies the same subject policy"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // §5.7 rate-limit interaction
 // ---------------------------------------------------------------------------
@@ -856,6 +1104,31 @@ async fn app_upload_shares_the_per_subject_bucket_with_the_byte_path() {
     );
 }
 
+/// R5-A3: the per-subject upload budget is scoped by app — the same
+/// subject string in another app draws its OWN bucket (subjects are
+/// app-owned opaque strings, §1), so one tenant can never throttle
+/// another through a guessable identifier. The cross-path unification of
+/// the budget (signed PUT + app-token upload) is preserved within an app.
+#[tokio::test]
+async fn per_subject_budget_is_app_scoped() {
+    let ta = setup_with(limits(60, 100, 1, 16_384)).await; // 1 upload/min per (app, subject)
+    let (_app_a, secret_a) = register_app(&ta).await;
+    let (_app_b, secret_b) = register_app(&ta).await;
+
+    let first = put_upload(&ta, &secret_a, "shared:1", b"app a").await;
+    assert_eq!(first.status(), 201, "app A draws its (app, subject) token");
+
+    let second_a = put_upload(&ta, &secret_a, "shared:1", b"app a again").await;
+    assert_eq!(second_a.status(), 429, "app A's budget is spent");
+
+    let from_b = put_upload(&ta, &secret_b, "shared:1", b"app b").await;
+    assert_eq!(
+        from_b.status(),
+        201,
+        "app B's same-string subject has its own bucket (no cross-tenant interference)"
+    );
+}
+
 #[tokio::test]
 async fn app_upload_is_per_ip_throttled_before_authentication() {
     // ip_per_min = 1 on the /v1/documents surface: the second request from
@@ -889,6 +1162,61 @@ async fn app_upload_is_per_ip_throttled_before_authentication() {
     assert_eq!(
         auth_rejects, 0,
         "a throttled request never reaches the auth gate, writes no reject row"
+    );
+}
+
+/// THE R5-A1 pin: a request with NO Content-Length streaming past the
+/// whole-request ceiling (per-object cap + metadata slack) is cut off by
+/// the parser's whole-stream limit — the metadata region cannot buffer
+/// unbounded bytes while awaiting a boundary, and the answer is the same
+/// typed 413 + §5.5 row as every other over-cap upload.
+#[tokio::test]
+async fn headerless_stream_is_capped_by_the_whole_request_limit() {
+    let ta = setup().await; // cap 1_000, whole-request ceiling 1_000 + 1 MiB
+    let (_app_id, secret) = register_app(&ta).await;
+
+    // Metadata region only (no file part): the stream exceeds the ceiling
+    // before any part completes — the parser cuts it off mid-flight.
+    let flood = vec![b'x'; 1_000 + 1024 * 1024 + 1];
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{BOUNDARY}\r\ncontent-disposition: form-data; name=\"subject\"\r\n\r\nhousehold:1\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(&flood);
+    let res = ta
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/v1/documents")
+                .header("authorization", format!("Bearer {secret}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                // Deliberately NO content-length header: the CL pre-check
+                // cannot judge this request (R5-A1's exact scenario).
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 413, "the whole-request ceiling fires");
+    assert_eq!(body_json(res).await["error"], "size exceeds the upload cap");
+    let row = sqlx::query("SELECT result FROM audit_log WHERE action = 'document.upload.reject'")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("result"), "too_large");
+    assert_eq!(
+        ta.store
+            .audit_action_count("document.upload")
+            .await
+            .unwrap(),
+        0,
+        "nothing manifested"
     );
 }
 

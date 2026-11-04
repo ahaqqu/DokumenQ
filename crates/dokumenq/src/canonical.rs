@@ -62,6 +62,28 @@ pub fn normalize_sha256_field(value: &str) -> Option<String> {
     Some(value.to_ascii_lowercase())
 }
 
+/// Bound for a stored subject (§1 opaque, §3.2): identifiers that cannot
+/// bloat manifest rows are also identifiers that cannot bloat the audit log
+/// (§5.5 bounding vocabulary).
+pub const SUBJECT_MAX_BYTES: usize = 128;
+
+/// Normalizes and validates an app-supplied subject (§1: opaque, app-owned;
+/// §3.2: stored on `documents.owner_subject`): trimmed, non-empty, at most
+/// [`SUBJECT_MAX_BYTES`] bytes, control-char-free. ONE normalization for
+/// every surface that touches a subject — `/v1/authorize` (the byte path's
+/// tag is derived from it), the app-token upload (stores it raw with
+/// `subject_kind='raw'`), and the documents list `subject` filter (matches
+/// both shapes) — so one app-supplied string is ONE subject everywhere
+/// (R5-A2: a trimmed store next to an untrimmed authorize or list filter
+/// would silently split identities and empty pages per path).
+pub fn normalize_subject_field(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    let fit = !trimmed.is_empty()
+        && trimmed.len() <= SUBJECT_MAX_BYTES
+        && !trimmed.chars().any(char::is_control);
+    fit.then_some(trimmed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +119,37 @@ mod tests {
         );
         assert!(!valid_canonical_field("no|pe"));
         assert!(valid_canonical_field("ok"));
+    }
+
+    /// R5-A2: one subject normalization for every surface — trimmed,
+    /// non-empty, bounded, control-free.
+    #[test]
+    fn normalize_subject_field_is_the_single_subject_policy() {
+        assert_eq!(normalize_subject_field("household:1"), Some("household:1"));
+        // Padded input normalizes to the same subject.
+        assert_eq!(
+            normalize_subject_field("  household:1  "),
+            Some("household:1")
+        );
+        assert_eq!(
+            normalize_subject_field("\thousehold:1\n"),
+            Some("household:1")
+        );
+        // Empty / whitespace-only are unusable.
+        assert_eq!(normalize_subject_field(""), None);
+        assert_eq!(normalize_subject_field("   "), None);
+        // Bounded (the cap itself is acceptable).
+        assert_eq!(
+            normalize_subject_field(&"s".repeat(SUBJECT_MAX_BYTES)),
+            Some("s".repeat(SUBJECT_MAX_BYTES).as_str())
+        );
+        assert_eq!(
+            normalize_subject_field(&"s".repeat(SUBJECT_MAX_BYTES + 1)),
+            None
+        );
+        // Control characters are client errors, not stored noise.
+        assert_eq!(normalize_subject_field("bad\nsubject"), None);
+        assert_eq!(normalize_subject_field("bad\u{7f}subject"), None);
     }
 
     /// Digest fields are exactly 64 hex chars, lowercased so the canonical

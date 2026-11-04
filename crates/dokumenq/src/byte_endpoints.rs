@@ -350,9 +350,10 @@ async fn put_object(
     // subject_tag is the key — and before any manifest/object work. A
     // tripped bucket is a bare typed 429 with Retry-After and writes no
     // audit row (R2-A4).
-    if let Err(retry_after) = state
-        .limiter
-        .check_upload_subject(&token.subject_tag, util::unix_now())
+    if let Err(retry_after) =
+        state
+            .limiter
+            .check_upload_subject(&token.app_id, &token.subject_tag, util::unix_now())
     {
         return ApiError::TooManyRequests(retry_after).into_response();
     }
@@ -574,7 +575,7 @@ async fn put_object(
         id: &doc_id,
         app_id: &token.app_id,
         collection: token.collection.as_deref(),
-        owner_subject_tag: &token.subject_tag,
+        owner_subject: &token.subject_tag,
         owner_subject_kind: SubjectKind::SubjectTag,
         filename: &filename,
         mime: &mime,

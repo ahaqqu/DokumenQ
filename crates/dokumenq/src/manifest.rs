@@ -158,16 +158,18 @@ pub enum SoftDeleteOutcome {
 }
 
 /// A completed upload to record (§3.2 `documents` + `object_refs`).
-/// `owner_subject` carries the value the path had in hand — the signed-URL
-/// subject_tag (byte path, [`SubjectKind::SubjectTag`]) or the raw opaque
-/// subject (app-token upload, [`SubjectKind::Raw`]) — and
-/// `owner_subject_kind` fixes the shape at write time (R3-A1 adjudication).
+/// `owner_subject` carries the opaque subject the path had in hand — its
+/// SHAPE is not encoded in the name: `owner_subject_kind` fixes whether it
+/// is the signed-URL subject_tag (byte path, [`SubjectKind::SubjectTag`])
+/// or the raw app-owned subject (app-token upload, [`SubjectKind::Raw`])
+/// at write time (R3-A1 adjudication), mirroring the `documents` columns
+/// it binds.
 #[derive(Debug, Clone)]
 pub struct NewDocument<'a> {
     pub id: &'a str,
     pub app_id: &'a str,
     pub collection: Option<&'a str>,
-    pub owner_subject_tag: &'a str,
+    pub owner_subject: &'a str,
     pub owner_subject_kind: SubjectKind,
     pub filename: &'a str,
     pub mime: &'a str,
@@ -504,7 +506,7 @@ impl Store {
         .bind(doc.id)
         .bind(doc.app_id)
         .bind(doc.collection)
-        .bind(doc.owner_subject_tag)
+        .bind(doc.owner_subject)
         .bind(doc.owner_subject_kind.as_str())
         .bind(doc.filename)
         .bind(doc.mime)
@@ -584,6 +586,9 @@ impl Store {
     }
 }
 
+#[cfg(test)]
+#[path = "manifest_kind_tests.rs"]
+mod kind_tests;
 #[cfg(test)]
 #[path = "manifest_tests.rs"]
 mod tests;

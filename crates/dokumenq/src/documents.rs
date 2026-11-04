@@ -52,10 +52,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::multipart::{Field, MultipartRejection};
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{DefaultBodyLimit, Multipart, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -66,21 +65,15 @@ use serde_json::json;
 
 use crate::app_auth::{AppAction, AppIdentity, DocIdentity};
 use crate::audit::{audit, audit_best_effort};
-use crate::canonical::{normalize_sha256_field, valid_canonical_field};
+use crate::canonical::{normalize_subject_field, valid_canonical_field};
 use crate::error::{ApiError, uniform_404, uniform_not_found};
 use crate::http::AppState;
-use crate::manifest::{
-    AppCredential, AuditEntry, DocumentRecord, ListFilter, NewDocument, SoftDeleteOutcome,
-    StoreError, SubjectKind,
-};
+use crate::manifest::{DocumentRecord, ListFilter, SoftDeleteOutcome, SubjectKind};
 use crate::rate_limit::Surface;
 use crate::signing::Signer;
-use crate::storage::{ObjectError, SNIFF_HEAD_BYTES};
-use crate::upload::{
-    DeclaredRejection, UploadCap, content_length_exceeds, content_mismatches, digest_mismatches,
-    resolve_declared, resolve_upload_cap,
-};
 use crate::util;
+
+mod upload;
 
 /// R3-B4 markers: each CRUD endpoint declares its reject-row action (§5.5)
 /// and its §5.7 per-IP surface for the [`crate::app_auth`] identity
@@ -105,13 +98,6 @@ pub(crate) struct DocumentDeleteAction;
 
 impl AppAction for DocumentDeleteAction {
     const REJECT_ACTION: &'static str = "document.delete.reject";
-    const SURFACE: Surface = Surface::Documents;
-}
-
-pub(crate) struct DocumentUploadAction;
-
-impl AppAction for DocumentUploadAction {
-    const REJECT_ACTION: &'static str = "document.upload.reject";
     const SURFACE: Surface = Surface::Documents;
 }
 
@@ -145,15 +131,16 @@ const CURSOR_PARAM_MAX: usize = 512;
 /// Scoped fallbacks cover every non-routed shape (wrong method, extra
 /// segments, trailing slash) with the uniform 404, so the surface never
 /// becomes a route-or-document oracle (R2-A3 style). The upload route
-/// disables axum's default body limit — the per-object cap is per-app
-/// (§2.3) and enforced by the Content-Length pre-check and streaming
-/// ([`crate::upload`], the byte-path plumbing).
+/// (`upload::upload_document`, R5-B1's own subdomain module) disables
+/// axum's default body limit — a static ceiling cannot know the per-app
+/// cap (§2.3); the whole-request bound is multer's whole-stream constraint
+/// at cap + slack, enforced inside the parser (R5-A1).
 pub(crate) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/",
             get(list_documents)
-                .put(upload_document)
+                .put(upload::upload_document)
                 .fallback(uniform_404)
                 .layer(DefaultBodyLimit::disable()),
         )
@@ -264,10 +251,14 @@ async fn list_documents(
             .await);
         }
     };
-    let subject = match params.subject.as_deref() {
+    // §6 `subject` filter — the same normalization as both write paths
+    // (R5-A2, the collection arm's R3-B3 precedent): trimmed before
+    // matching and before deriving the tag, so a padded query finds the
+    // same documents as the bare one instead of silently matching nothing.
+    let subject = match params.subject.as_deref().map(normalize_subject_field) {
         None => None,
-        Some(s) if !s.trim().is_empty() => Some(s),
-        Some(_) => {
+        Some(Some(s)) => Some(s),
+        Some(None) => {
             return Err(
                 bad_list_request(&state, &credential.app_id, &ip, "subject is required").await,
             );
@@ -311,10 +302,10 @@ async fn list_documents(
         },
     };
 
-    // §6 `subject` filter matches the stored owner_subject in either shape
-    // it can take: the raw subject and its derived subject_tag (see
-    // ListFilter). The tag is computed server-side from the app-supplied
-    // subject — the app never sees or computes tags.
+    // §6 `subject` filter matches the stored owner_subject by KIND-EXACT
+    // shape: the app-supplied (normalized) subject against kind='raw' rows
+    // and its server-derived tag against kind='subject_tag' rows (see
+    // ListFilter; R3-A1). The app never sees or computes tags.
     let subject_tag = subject.map(|s| state.signer.subject_tag(s));
     let filter = ListFilter {
         collection,
@@ -436,539 +427,6 @@ async fn delete_document(
             Ok(uniform_not_found())
         }
     }
-}
-
-/// The multipart upload contract (§6: "Server-side multipart upload —
-/// for app-backend transfers (adapter path). Same hardening as the
-/// signed-PUT path. Returns document metadata."): `multipart/form-data`
-/// with the metadata fields `subject` (required), `collection` and
-/// `sha256` (optional) followed by the `file` part carrying the bytes.
-/// Metadata fields are bounded, last value wins, unknown fields are drained
-/// and ignored; the file part is the FIRST `file` field and must declare a
-/// content type (the sniff reference, §5.3) and may carry a filename
-/// (sanitized to a basename like the byte path, §5.3).
-const FILE_FIELD: &str = "file";
-/// Per-metadata-field read bound: a malicious or buggy client must not
-/// buffer unbounded field values while the metadata is located.
-const METADATA_FIELD_MAX: usize = 4096;
-/// Bound for the stored raw subject (§1: opaque, app-owned; §3.2). Matches
-/// the repo's audit-bounding vocabulary (§5.5): identifiers that cannot
-/// bloat rows are also identifiers that cannot bloat the manifest.
-const SUBJECT_MAX_BYTES: usize = 128;
-
-/// `PUT /v1/documents` (§6): app-token server-side upload — the record AND
-/// its bytes in one flow. Order: auth + per-IP gate (extractor) → per-object
-/// cap (§2.3) → Content-Length pre-check (§5.3, before the body) → multipart
-/// metadata → §5.7 per-subject upload bucket → file streaming (per-chunk
-/// cap, §5.3) → magic-byte sniff (§5.3, reject 415 never override) →
-/// declared-digest verification (§6 `sha256?`) → manifest + object_refs +
-/// audit in ONE transaction (record_upload — the byte path's fail-closed
-/// rule, not weakened).
-///
-/// The subject is stored RAW (§3.2) with `subject_kind = 'raw'` — the
-/// write-time raw-vs-tag disambiguation (R3-A1 adjudication, migration
-/// 0002) — and never enters URLs or audit rows: the success row carries the
-/// HMAC-derived subject_tag (A1 pattern), keyed the same as the signed-PUT
-/// path so both upload surfaces draw one §5.7 per-subject budget.
-async fn upload_document(
-    State(state): State<Arc<AppState>>,
-    identity: AppIdentity<DocumentUploadAction>,
-    headers: HeaderMap,
-    multipart: Result<Multipart, MultipartRejection>,
-) -> Response {
-    let AppIdentity { credential, ip, .. } = identity;
-
-    // Per-object upload cap (§2.3) — resolved before any body byte is read
-    // so the Content-Length pre-check can run first (§5.3), exactly as the
-    // byte path orders it. A vanished credential row is corrupt state →
-    // fail closed.
-    let cap = match resolve_upload_cap(&state, &credential.app_id).await {
-        Ok(UploadCap::Ok(cap)) => cap,
-        Ok(UploadCap::AppUnknown) => {
-            tracing::error!(app_id = %credential.app_id, "credential row missing at upload");
-            upload_reject_row(&state, &credential.app_id, None, &ip, "app_unknown").await;
-            return ApiError::Unavailable("service temporarily unavailable").into_response();
-        }
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-
-    // §5.3: size cap enforced on Content-Length *before* reading the body.
-    // The multipart length covers metadata + boundaries + file, so this
-    // pre-check is conservative; the exact file bound is the streaming cap.
-    if content_length_exceeds(&headers, cap) {
-        upload_reject_row(&state, &credential.app_id, None, &ip, "too_large").await;
-        return ApiError::PayloadTooLarge("size exceeds the upload cap").into_response();
-    }
-
-    let mut multipart = match multipart {
-        Ok(multipart) => multipart,
-        Err(_) => {
-            return upload_reject_bad_request(
-                &state,
-                &credential.app_id,
-                None,
-                &ip,
-                "expected a multipart/form-data body",
-            )
-            .await;
-        }
-    };
-
-    // Walk the multipart fields: bounded metadata first; the FIRST `file`
-    // part starts the store phase (the contract pins metadata BEFORE the
-    // file part, so the accumulated metadata is complete the moment the
-    // file part appears). A multipart Field borrows the parser, so it
-    // cannot outlive this loop iteration — the store phase is a tail call
-    // from exactly here, and metadata fields after `file` are never read.
-    let mut subject: Option<String> = None;
-    let mut collection: Option<String> = None;
-    let mut declared_sha: Option<String> = None;
-    loop {
-        match multipart.next_field().await {
-            Ok(Some(field)) => match field.name() {
-                Some(FILE_FIELD) => {
-                    return store_uploaded_file(
-                        &state,
-                        &credential,
-                        &ip,
-                        cap,
-                        field,
-                        UploadMetadata {
-                            subject,
-                            collection,
-                            declared_sha,
-                        },
-                    )
-                    .await;
-                }
-                Some("subject") => match read_bounded_text(field).await {
-                    Some(value) => subject = Some(value),
-                    None => {
-                        return upload_reject_bad_request(
-                            &state,
-                            &credential.app_id,
-                            None,
-                            &ip,
-                            "multipart metadata is malformed or oversized",
-                        )
-                        .await;
-                    }
-                },
-                Some("collection") => match read_bounded_text(field).await {
-                    Some(value) => collection = Some(value),
-                    None => {
-                        return upload_reject_bad_request(
-                            &state,
-                            &credential.app_id,
-                            None,
-                            &ip,
-                            "multipart metadata is malformed or oversized",
-                        )
-                        .await;
-                    }
-                },
-                Some("sha256") => match read_bounded_text(field).await {
-                    Some(value) => declared_sha = Some(value),
-                    None => {
-                        return upload_reject_bad_request(
-                            &state,
-                            &credential.app_id,
-                            None,
-                            &ip,
-                            "multipart metadata is malformed or oversized",
-                        )
-                        .await;
-                    }
-                },
-                // Unknown fields are drained (bounded) and ignored.
-                _ => {
-                    if read_bounded_text(field).await.is_none() {
-                        return upload_reject_bad_request(
-                            &state,
-                            &credential.app_id,
-                            None,
-                            &ip,
-                            "multipart metadata is malformed or oversized",
-                        )
-                        .await;
-                    }
-                }
-            },
-            Ok(None) => break,
-            Err(_) => {
-                return upload_reject_bad_request(
-                    &state,
-                    &credential.app_id,
-                    None,
-                    &ip,
-                    "malformed multipart body",
-                )
-                .await;
-            }
-        }
-    }
-
-    // No `file` part ever arrived.
-    upload_reject_bad_request(
-        &state,
-        &credential.app_id,
-        None,
-        &ip,
-        "the file part is required",
-    )
-    .await
-}
-
-/// Metadata accumulated from the multipart fields before the `file` part
-/// (the upload contract pins metadata BEFORE the file part). Each field is
-/// the last value seen; unknown fields are drained and ignored.
-struct UploadMetadata {
-    subject: Option<String>,
-    collection: Option<String>,
-    declared_sha: Option<String>,
-}
-
-/// The store phase of `PUT /v1/documents`, running from the `file` part on:
-/// validates the accumulated metadata, draws the §5.7 per-subject upload
-/// bucket, streams the part through the same hardening as the signed-PUT
-/// path (§5.3: per-chunk cap, magic-byte sniff, digest verification), and
-/// commits documents + object_refs + audit in one transaction (§3.2, §5.5
-/// fail-closed).
-async fn store_uploaded_file(
-    state: &AppState,
-    credential: &AppCredential,
-    ip: &str,
-    cap: u64,
-    mut file: Field<'_>,
-    metadata: UploadMetadata,
-) -> Response {
-    let UploadMetadata {
-        subject,
-        collection,
-        declared_sha,
-    } = metadata;
-    // Subject (§1 opaque, §3.2 stored raw): trimmed, non-empty, bounded,
-    // control-free. A control-bearing or oversized identifier is a client
-    // error — nothing is stored.
-    let subject = match subject.as_deref().map(str::trim) {
-        Some(s)
-            if !s.is_empty()
-                && s.len() <= SUBJECT_MAX_BYTES
-                && !s.chars().any(char::is_control) =>
-        {
-            s.to_string()
-        }
-        _ => {
-            return upload_reject_bad_request(
-                state,
-                &credential.app_id,
-                None,
-                ip,
-                "subject is required (non-empty, at most 128 bytes, no control characters)",
-            )
-            .await;
-        }
-    };
-    // §5.5: the derived tag keys the upload bucket and the audit rows — the
-    // raw subject never does (A1 pattern; the signed path keys on the same
-    // tag, so one subject draws one budget across both paths).
-    let subject_tag = state.signer.subject_tag(&subject);
-
-    // `collection` rides the same canonical-field policy as authorize
-    // (§2.4/§5.2): one bound for one stored label.
-    let collection = match collection.as_deref().map(str::trim) {
-        None => None,
-        Some(c) if valid_canonical_field(c) => Some(c.to_string()),
-        Some(_) => {
-            return upload_reject_bad_request(
-                state,
-                &credential.app_id,
-                Some(&subject_tag),
-                ip,
-                "collection is not acceptable",
-            )
-            .await;
-        }
-    };
-    // §6 upload descriptor `sha256?`: normalized 64-hex, verified against
-    // the computed digest after streaming.
-    let declared_sha = match declared_sha.as_deref().map(str::trim) {
-        None => None,
-        Some(s) => match normalize_sha256_field(s) {
-            Some(digest) => Some(digest),
-            None => {
-                return upload_reject_bad_request(
-                    state,
-                    &credential.app_id,
-                    Some(&subject_tag),
-                    ip,
-                    "sha256 must be a 64-character hex digest",
-                )
-                .await;
-            }
-        },
-    };
-
-    // §5.7: per-subject upload bucket (default 20/min, matching RumaQ's
-    // vault) — after the subject is verified, before any object work. A
-    // tripped bucket is a bare typed 429 with Retry-After, no audit row
-    // (R2-A4).
-    if let Err(retry_after) = state
-        .limiter
-        .check_upload_subject(&subject_tag, util::unix_now())
-    {
-        return ApiError::TooManyRequests(retry_after).into_response();
-    }
-
-    // §5.3 allowlist: the file part's declared type must be acceptable
-    // before the bytes are streamed. R2-B1: the classified kind's canonical
-    // value is what gets recorded.
-    let (declared, mime) = match resolve_declared(file.content_type()) {
-        Ok(resolved) => resolved,
-        Err(DeclaredRejection::Missing) => {
-            upload_reject_row(
-                state,
-                &credential.app_id,
-                Some(&subject_tag),
-                ip,
-                "missing_content_type",
-            )
-            .await;
-            return ApiError::BadRequest("the file part must declare a content type".into())
-                .into_response();
-        }
-        Err(DeclaredRejection::Unsupported) => {
-            upload_reject_row(
-                state,
-                &credential.app_id,
-                Some(&subject_tag),
-                ip,
-                "unsupported_media_type",
-            )
-            .await;
-            return ApiError::UnsupportedMediaType("unsupported media type").into_response();
-        }
-    };
-
-    // §5.3: filenames stripped to sanitized basenames; the part may omit
-    // one (the byte path's fallback applies).
-    let filename = file
-        .file_name()
-        .map(util::sanitize_filename)
-        .unwrap_or_else(|| util::FALLBACK_FILENAME.to_string());
-
-    // Stream the file part into the object store: cap enforced per chunk
-    // (§5.3 "again while streaming"), sha256 computed on the way, no full
-    // buffering (§2.4); the head is collected for the sniff.
-    let mut writer = match state.objects.writer(cap).await {
-        Ok(writer) => writer,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let mut head: Vec<u8> = Vec::new();
-    loop {
-        match file.chunk().await {
-            Ok(Some(chunk)) => {
-                if head.len() < SNIFF_HEAD_BYTES {
-                    let take = (SNIFF_HEAD_BYTES - head.len()).min(chunk.len());
-                    head.extend_from_slice(&chunk[..take]);
-                }
-                if let Err(e) = writer.write(&chunk).await {
-                    return match e {
-                        ObjectError::TooLarge => {
-                            upload_reject_row(
-                                state,
-                                &credential.app_id,
-                                Some(&subject_tag),
-                                ip,
-                                "too_large",
-                            )
-                            .await;
-                            return ApiError::PayloadTooLarge("size exceeds the upload cap")
-                                .into_response();
-                        }
-                        other => ApiError::from(other).into_response(),
-                    };
-                }
-            }
-            Ok(None) => break,
-            Err(_) => {
-                tracing::warn!("multipart file part error mid-upload");
-                return ApiError::BadRequest("upload body was unreadable".into()).into_response();
-            }
-        }
-    }
-
-    // §5.3: magic-byte sniff vs declared mime — mismatch → reject (415),
-    // never override. Checked before publish so nothing lands in the object
-    // store for a rejected upload.
-    if content_mismatches(declared, &head) {
-        upload_reject_row(
-            state,
-            &credential.app_id,
-            Some(&subject_tag),
-            ip,
-            "content_mismatch",
-        )
-        .await;
-        return ApiError::UnsupportedMediaType("content does not match the declared type")
-            .into_response();
-    }
-
-    let stored = match writer.finish().await {
-        Ok(stored) => stored,
-        Err(ObjectError::Empty) => {
-            upload_reject_row(
-                state,
-                &credential.app_id,
-                Some(&subject_tag),
-                ip,
-                "empty_body",
-            )
-            .await;
-            return ApiError::BadRequest("upload body is empty".into()).into_response();
-        }
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-
-    // §6 upload descriptor `sha256?`: the computed digest must match the
-    // app-declared one.
-    if digest_mismatches(declared_sha.as_deref(), &stored.sha256) {
-        upload_reject_row(
-            state,
-            &credential.app_id,
-            Some(&subject_tag),
-            ip,
-            "sha_mismatch",
-        )
-        .await;
-        return ApiError::BadRequest("content does not match the declared digest".into())
-            .into_response();
-    }
-
-    // §3.2 + §5.5 fail-closed: documents + object_refs + audit commit in ONE
-    // transaction (record_upload — the byte path's rule, not weakened). The
-    // documents PK is the replay guard (R2-A1); a duplicate is impossible in
-    // practice (fresh ULID, §4.1) but stays a typed conflict, never a 500.
-    let doc_id = ulid::Ulid::new().to_string();
-    let created_at = util::unix_now();
-    let new_doc = NewDocument {
-        id: &doc_id,
-        app_id: &credential.app_id,
-        collection: collection.as_deref(),
-        owner_subject_tag: &subject,
-        owner_subject_kind: SubjectKind::Raw,
-        filename: &filename,
-        mime: &mime,
-        size: i64::try_from(stored.size).unwrap_or(i64::MAX),
-        sha256: &stored.sha256,
-        home_node: &state.config.node_id,
-        created_at,
-    };
-    let audit_entry = AuditEntry {
-        node: &state.config.node_id,
-        app_id: Some(&credential.app_id),
-        subject_tag: Some(&subject_tag),
-        action: "document.upload",
-        document_id: Some(&doc_id),
-        ip: Some(ip),
-        result: "ok",
-    };
-    if let Err(e) = state.store.record_upload(new_doc, audit_entry).await {
-        return match e {
-            StoreError::DuplicateDocument => {
-                upload_reject_row(
-                    state,
-                    &credential.app_id,
-                    Some(&subject_tag),
-                    ip,
-                    "conflict",
-                )
-                .await;
-                ApiError::Conflict("document already exists").into_response()
-            }
-            other => {
-                tracing::error!(error = %other, "upload manifest write failed");
-                ApiError::from(other).into_response()
-            }
-        };
-    }
-
-    // §6: "Returns document metadata" — the same body
-    // `GET /v1/documents/{id}` serves. The raw subject stays out of API
-    // responses (§2.3: the app owns that value and filters by it).
-    let record = DocumentRecord {
-        id: doc_id,
-        app_id: credential.app_id.clone(),
-        collection,
-        owner_subject: subject,
-        subject_kind: SubjectKind::Raw.as_str().to_string(),
-        filename,
-        mime,
-        size: i64::try_from(stored.size).unwrap_or(i64::MAX),
-        sha256: stored.sha256,
-        home_node: state.config.node_id.clone(),
-        created_at,
-    };
-    (StatusCode::CREATED, Json(document_json(&record))).into_response()
-}
-
-/// Best-effort reject row for the upload surface (§5.5): the outcome is
-/// already fixed, so a lost row is a warn, never a changed response.
-/// `subject_tag` is the DERIVED tag once the subject is in hand — never the
-/// raw subject (A1 pattern). The caller returns the typed response (4xx
-/// statuses differ per rejection; only the row is common).
-async fn upload_reject_row(
-    state: &AppState,
-    app_id: &str,
-    subject_tag: Option<&str>,
-    ip: &str,
-    result: &'static str,
-) {
-    reject_row(
-        state,
-        Some(app_id),
-        DocumentUploadAction::REJECT_ACTION,
-        subject_tag,
-        None,
-        ip,
-        result,
-    )
-    .await;
-}
-
-/// The reject row plus the typed 400 for a rejected upload request — the
-/// common shape (every metadata/validation rejection answers one).
-async fn upload_reject_bad_request(
-    state: &AppState,
-    app_id: &str,
-    subject_tag: Option<&str>,
-    ip: &str,
-    message: &'static str,
-) -> Response {
-    upload_reject_row(state, app_id, subject_tag, ip, "bad_request").await;
-    ApiError::BadRequest(message.into()).into_response()
-}
-
-/// Reads one multipart metadata field fully, bounded: `None` when the field
-/// exceeds [`METADATA_FIELD_MAX`], is not UTF-8, or the body errors — all
-/// client faults answered with the same 400. Unknown fields are drained
-/// through this too so the parser stays consistent.
-async fn read_bounded_text(field: Field<'_>) -> Option<String> {
-    let mut field = field;
-    let mut buf: Vec<u8> = Vec::new();
-    loop {
-        match field.chunk().await {
-            Ok(Some(chunk)) => {
-                if buf.len() + chunk.len() > METADATA_FIELD_MAX {
-                    return None;
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(_) => return None,
-        }
-    }
-    String::from_utf8(buf).ok()
 }
 
 /// Writes the best-effort reject row and returns the 400 for a rejected
