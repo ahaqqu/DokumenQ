@@ -69,10 +69,12 @@ pub fn router(state: AppState) -> Router {
 
 /// Header-read timeout for HTTP/1 connections (R5-A1): a client that
 /// trickles request headers (slowloris) must not pin a connection task
-/// indefinitely — hyper's default is no header timeout, so it is pinned
-/// here, explicitly. Request-BODY throughput is deliberately untimed
-/// (large slow uploads are legitimate traffic); body memory is bounded by
-/// the upload slice's whole-stream constraint and the streaming cap.
+/// indefinitely. hyper ≥ 1.7 already defaults `header_read_timeout` to
+/// 30 s — pinning it here states that guarantee explicitly, so a future
+/// default drift upstream cannot silently unbound the header phase.
+/// Request-BODY throughput is deliberately untimed (large slow uploads
+/// are legitimate traffic); body memory is bounded by the upload slice's
+/// whole-stream constraint and the streaming cap.
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Binds the loopback listener and serves until `shutdown` resolves. The
