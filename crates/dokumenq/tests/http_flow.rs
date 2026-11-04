@@ -1,0 +1,366 @@
+//! End-to-end flow tests over the §6 HTTP surface: healthz, admin app
+//! registration, authorize (mint) — with audited failures. Synthetic secret
+//! material only, generated in this file and never committed values (§5.9).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::Request;
+use axum::response::Response;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use dokumenq::config::{AdminToken, Config};
+use dokumenq::http::{AppState, router};
+use dokumenq::manifest::Store;
+use dokumenq::signing::{Method, Signer, SigningKey, TTL_MAX_HARD_CAP_SECS, UrlToken};
+use dokumenq::util;
+
+const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
+
+struct TestApp {
+    app: Router,
+    store: Store,
+    signer: Signer,
+    _dir: tempfile::TempDir,
+}
+
+async fn setup() -> TestApp {
+    let dir = tempfile::tempdir().unwrap();
+    let data_root: PathBuf = dir.path().join("root");
+    std::fs::create_dir_all(data_root.join("data")).unwrap();
+    std::fs::create_dir_all(data_root.join("manifest")).unwrap();
+
+    let config = Config {
+        data_root: data_root.clone(),
+        node_id: "node-test".into(),
+        registry_path: data_root.join("config").join("registry.json"),
+        signing_secret_file: data_root.join("config").join("secrets").join("signing.key"),
+        admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
+        base_url: "https://dokumenq.ahaqqu.com".into(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        max_upload_bytes_default: 1_000,
+        signed_url_ttl_max: TTL_MAX_HARD_CAP_SECS,
+        gc_grace_days: 30,
+        log_level: "info".into(),
+    };
+    config.ensure_dirs().unwrap();
+
+    let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
+    // Synthetic 32-byte key for tests only (§5.9).
+    let signer = Signer::new(
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        config.node_id.clone(),
+        config.base_url.clone(),
+        config.signed_url_ttl_max,
+    );
+    let state = AppState {
+        config: Arc::new(config),
+        store: store.clone(),
+        signer: signer.clone(),
+        admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
+    };
+    let app = router(state).layer(MockConnectInfo(
+        "127.0.0.1:4242".parse::<SocketAddr>().unwrap(),
+    ));
+    TestApp {
+        app,
+        store,
+        signer,
+        _dir: dir,
+    }
+}
+
+async fn post(app: &Router, uri: &str, bearer: Option<&str>, body: &str) -> Response {
+    let mut builder = Request::builder().method("POST").uri(uri);
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    app.clone()
+        .oneshot(
+            builder
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn get(app: &Router, uri: &str) -> Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn body_json(response: Response) -> Value {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).expect("JSON body")
+}
+
+/// Registers an app through the real endpoint; returns (app_id, secret).
+async fn register_app(ta: &TestApp) -> (String, String) {
+    let res = post(&ta.app, "/v1/internal/admin/apps", Some(ADMIN_TOKEN), "").await;
+    assert_eq!(res.status(), 201, "registration must succeed");
+    let body = body_json(res).await;
+    (
+        body["app_id"].as_str().unwrap().to_string(),
+        body["secret"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn healthz_reports_ok_with_readiness_checks() {
+    let ta = setup().await;
+    let res = get(&ta.app, "/v1/healthz").await;
+    assert_eq!(res.status(), 200);
+    let body = body_json(res).await;
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["node"], "node-test");
+    assert_eq!(body["checks"]["manifest"], true);
+    assert_eq!(body["checks"]["data_root"], true);
+}
+
+#[tokio::test]
+async fn admin_registration_requires_the_admin_token() {
+    let ta = setup().await;
+    for bearer in [None, Some("wrong-token")] {
+        let res = post(&ta.app, "/v1/internal/admin/apps", bearer, "").await;
+        assert_eq!(res.status(), 401);
+        assert_eq!(body_json(res).await["error"], "invalid admin token");
+    }
+    assert_eq!(
+        ta.store.audit_action_count("admin.reject").await.unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn registration_issues_app_id_and_secret_once() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    assert!(app_id.starts_with("app_"));
+    // 256-bit secret → 43 base64url chars, no padding.
+    assert_eq!(secret.len(), 43);
+    assert!(!secret.contains('='));
+
+    // The stored hash matches the issued secret; the plaintext is not stored.
+    let hash = util::sha256_hex(secret.as_bytes());
+    let found = ta
+        .store
+        .find_active_app_by_secret_hash(&hash)
+        .await
+        .unwrap()
+        .expect("credential registered");
+    assert_eq!(found.app_id, app_id);
+    assert_eq!(
+        ta.store
+            .audit_action_count("admin.app.registered")
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn authorize_requires_a_valid_app_token() {
+    let ta = setup().await;
+    let req = json!({"method": "put", "size": 1, "mime": "text/plain", "subject": "subject-1"});
+    for bearer in [None, Some("no-such-secret")] {
+        let res = post(&ta.app, "/v1/authorize", bearer, &req.to_string()).await;
+        assert_eq!(res.status(), 401);
+    }
+    assert_eq!(
+        ta.store
+            .audit_action_count("authorize.reject")
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        ta.store.audit_action_count("authorize.mint").await.unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn authorize_put_mints_a_verifiable_signed_url() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+
+    let req = json!({"method": "put", "size": 10, "mime": "text/plain", "subject": "household:1", "ttl": 60});
+    let res = post(&ta.app, "/v1/authorize", Some(&secret), &req.to_string()).await;
+    assert_eq!(res.status(), 200);
+    let body = body_json(res).await;
+    assert_eq!(body["node"], "node-test");
+    let url = body["url"].as_str().unwrap();
+    let doc_id = body["doc_id"].as_str().unwrap();
+    let expires_at = body["expires_at"].as_i64().unwrap();
+    assert!(url.starts_with("https://dokumenq.ahaqqu.com/v1/o/"));
+    assert!(url.contains(doc_id));
+    assert_eq!(doc_id, &body["doc_id"]);
+
+    // The minted URL verifies: signature, expiry window, method scope.
+    let (path, query) = url.split_once('?').unwrap();
+    let url_doc_id = path.rsplit('/').next().unwrap();
+    assert_eq!(url_doc_id, doc_id);
+    let token = UrlToken::parse(url_doc_id, query).unwrap();
+    assert_eq!(token.method, Method::Put);
+    assert_eq!(token.app_id, app_id);
+    let now = util::unix_now();
+    assert!(now < token.expires_at && token.expires_at - now <= 60 + 5);
+    ta.signer.verify(&token, Method::Put, now).unwrap();
+    assert_eq!(token.expires_at, expires_at);
+
+    // Raw subject never reaches the URL; the tag does.
+    assert!(!url.contains("household:1"));
+    assert_eq!(token.subject_tag, ta.signer.subject_tag("household:1"));
+    assert_eq!(
+        ta.store.audit_action_count("authorize.mint").await.unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn authorize_ttl_is_clamped_to_the_cap() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    let req =
+        json!({"method": "put", "size": 1, "mime": "text/plain", "subject": "s", "ttl": 100_000});
+    let res = post(&ta.app, "/v1/authorize", Some(&secret), &req.to_string()).await;
+    let body = body_json(res).await;
+    let now = util::unix_now();
+    assert!(
+        body["expires_at"].as_i64().unwrap() - now <= i64::try_from(TTL_MAX_HARD_CAP_SECS).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn authorize_get_resolves_through_the_manifest() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+
+    // Unknown document → 404 (§2.4: locate the object at authorize).
+    let req = json!({"method": "get", "doc_id": "01NOPE", "subject": "s"});
+    let res = post(&ta.app, "/v1/authorize", Some(&secret), &req.to_string()).await;
+    assert_eq!(res.status(), 404);
+
+    // Seed a manifest row through the store, then authorize a GET for it.
+    sqlx_insert_document(&ta.store, "doc-seeded", &app_id).await;
+    let req = json!({"method": "get", "doc_id": "doc-seeded", "subject": "s"});
+    let res = post(&ta.app, "/v1/authorize", Some(&secret), &req.to_string()).await;
+    assert_eq!(res.status(), 200);
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+    let (path, query) = url.split_once('?').unwrap();
+    let token = UrlToken::parse(path.rsplit('/').next().unwrap(), query).unwrap();
+    ta.signer
+        .verify(&token, Method::Get, util::unix_now())
+        .unwrap();
+
+    // A foreign app cannot authorize against app_a's document (§2.3).
+    let (_other_id, other_secret) = register_app(&ta).await;
+    let req = json!({"method": "get", "doc_id": "doc-seeded", "subject": "s"});
+    let res = post(
+        &ta.app,
+        "/v1/authorize",
+        Some(&other_secret),
+        &req.to_string(),
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        404,
+        "foreign app's object is indistinguishable from missing"
+    );
+}
+
+#[tokio::test]
+async fn authorize_rejects_single_use_and_malformed_intents() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+
+    let req = json!({"method": "put", "size": 1, "mime": "text/plain", "subject": "s", "single_use": true});
+    let res = post(&ta.app, "/v1/authorize", Some(&secret), &req.to_string()).await;
+    assert_eq!(res.status(), 400); // §9 Q7: single-use is off in v1
+
+    // get without doc_id
+    let res = post(
+        &ta.app,
+        "/v1/authorize",
+        Some(&secret),
+        r#"{"method":"get","subject":"s"}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 400);
+
+    // put without size
+    let res = post(
+        &ta.app,
+        "/v1/authorize",
+        Some(&secret),
+        r#"{"method":"put","mime":"text/plain","subject":"s"}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 400);
+
+    // put over the default cap (1_000 in the fixture)
+    let res = post(
+        &ta.app,
+        "/v1/authorize",
+        Some(&secret),
+        r#"{"method":"put","size":1001,"mime":"text/plain","subject":"s"}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 413);
+
+    // not JSON at all
+    let res = post(&ta.app, "/v1/authorize", Some(&secret), "not json").await;
+    assert_eq!(res.status(), 400);
+
+    assert_eq!(
+        ta.store
+            .audit_action_count("authorize.reject")
+            .await
+            .unwrap(),
+        5
+    );
+}
+
+/// Test seam: seeds a manifest row directly (document CRUD is a later M1
+/// slice; the store is the only sanctioned writer, AGENTS.md).
+async fn sqlx_insert_document(store: &Store, doc_id: &str, app_id: &str) {
+    sqlx::query(
+        "INSERT INTO documents (id, app_id, owner_subject, filename, mime, size, sha256, home_node, created_at)
+         VALUES (?1, ?2, 'subject-1', 'f.txt', 'text/plain', 3, 'aabb', 'node-test', 1)",
+    )
+    .bind(doc_id)
+    .bind(app_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn healthz_degrades_when_data_root_vanishes() {
+    let ta = setup().await;
+    // Remove the data dir behind the service's back.
+    let data = ta._dir.path().join("root").join("data");
+    std::fs::remove_dir_all(data).unwrap();
+    let res = get(&ta.app, "/v1/healthz").await;
+    assert_eq!(res.status(), 503);
+    let body = body_json(res).await;
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["checks"]["data_root"], false);
+}
