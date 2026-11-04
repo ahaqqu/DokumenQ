@@ -626,6 +626,28 @@ async fn list_is_app_scoped_paginates_and_filters() {
         .collect();
     assert_eq!(ids, ["doc-a", "doc-b"]);
 
+    // R3-B3: a padded collection matches — authorize trims before storing,
+    // so the filter trims before matching (no silent empty page).
+    let res = request(
+        &ta,
+        "GET",
+        "/v1/documents?collection=%20vault%20",
+        Some(&secret),
+    )
+    .await;
+    let body = body_json(res).await;
+    let ids: Vec<&str> = body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["doc-a", "doc-b"],
+        "padded filter trims like authorize"
+    );
+
     // The seeded rows store the tag form; the filter takes the raw subject
     // and matches anyway (ListFilter matches both shapes, §3.2/§6).
     let res = request(&ta, "GET", "/v1/documents?subject=tag1", Some(&secret)).await;
@@ -668,6 +690,73 @@ async fn list_is_app_scoped_paginates_and_filters() {
         }
     }
     assert_eq!(seen, ["doc-a", "doc-b", "doc-c", "doc-d"]);
+}
+
+/// R3-A2: the cursor is position-only — replaying app A's cursor with app
+/// B's credential must still answer app B's scope (§2.3 no-existence-leak),
+/// never app A's rows. Pins the PR-body claim that cross-app cursor reuse
+/// leaks nothing.
+#[tokio::test]
+async fn cross_app_cursor_replay_stays_app_scoped() {
+    let ta = setup().await;
+    let (app_a, secret_a) = register_app(&ta).await;
+    let (app_b, secret_b) = register_app(&ta).await;
+
+    // App A: three docs, so a limit=1 page leaves a cursor behind.
+    for (id, created_at) in [("a-1", 100), ("a-2", 200), ("a-3", 300)] {
+        seed_document(
+            &ta,
+            &app_a,
+            SeedDoc {
+                id,
+                subject: "tag-a",
+                collection: None,
+                created_at,
+                filename: "a.pdf",
+            },
+        )
+        .await;
+    }
+    // App B: one doc positioned after A's first keyset position.
+    seed_document(
+        &ta,
+        &app_b,
+        SeedDoc {
+            id: "b-1",
+            subject: "tag-b",
+            collection: None,
+            created_at: 150,
+            filename: "b.pdf",
+        },
+    )
+    .await;
+
+    // App A walks one row and holds a cursor for position (100, "a-1").
+    let res = request(&ta, "GET", "/v1/documents?limit=1", Some(&secret_a)).await;
+    assert_eq!(res.status(), 200);
+    let body = body_json(res).await;
+    assert_eq!(body["documents"][0]["id"], "a-1");
+    let cursor = body["next_cursor"]
+        .as_str()
+        .expect("page 1 leaves a cursor");
+
+    // App B replays A's cursor with its own credential.
+    let res = request(
+        &ta,
+        "GET",
+        &format!("/v1/documents?limit=10&cursor={cursor}"),
+        Some(&secret_b),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let body = body_json(res).await;
+    let ids: Vec<&str> = body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["b-1"], "only app B's rows, never app A's");
 }
 
 #[tokio::test]

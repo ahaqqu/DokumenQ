@@ -45,7 +45,7 @@ use crate::canonical::valid_canonical_field;
 use crate::error::{ApiError, uniform_404, uniform_not_found};
 use crate::http::AppState;
 use crate::manifest::{DocumentRecord, ListFilter, SoftDeleteOutcome};
-use crate::signing::Signer;
+use crate::signing::{Signer, is_subject_tag};
 use crate::util;
 
 /// Cursor payload: base64url(JSON) keyset position (created_at, id). Opaque
@@ -196,7 +196,11 @@ async fn list_documents(
             .await);
         }
     };
-    let collection = match params.collection.as_deref() {
+    // Trim before validating/matching (R3-B3): authorize trims `collection`
+    // before storing (http.rs), so the same value with surrounding
+    // whitespace must find the same documents instead of silently matching
+    // nothing.
+    let collection = match params.collection.as_deref().map(str::trim) {
         None => None,
         Some(c) if valid_canonical_field(c) => Some(c),
         Some(_) => {
@@ -443,19 +447,15 @@ async fn reject_row(
 /// (§2.4 keeps raw subjects out of signed URLs); app-token upload paths
 /// (§6 `PUT /v1/documents`, a later slice) will store the raw opaque
 /// subject (§3.2). Either shape maps to the tag here, so no CRUD audit row
-/// ever carries a raw subject.
+/// ever carries a raw subject. The shape check is the signer's own
+/// ([`crate::signing::is_subject_tag`], lowercase-only — R3-A1): an
+/// uppercase tag-shaped raw subject is derived, never copied verbatim.
 fn audit_subject_tag(signer: &Signer, owner_subject: &str) -> String {
     if is_subject_tag(owner_subject) {
         owner_subject.to_string()
     } else {
         signer.subject_tag(owner_subject)
     }
-}
-
-/// Matches the signer's tag shape: 16 lowercase hex chars (truncated HMAC,
-/// §2.4).
-fn is_subject_tag(value: &str) -> bool {
-    value.len() == 16 && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// §6 metadata body: sha256, size, mime, timestamps, home_node — plus the
@@ -485,20 +485,17 @@ fn encode_cursor(record: &DocumentRecord) -> String {
 }
 
 /// Decodes and bounds the client-supplied cursor: it only ever becomes a
-/// keyset bind, but the id is length- and separator-capped so an oversized
-/// or crafted value cannot bloat queries (canonical-field discipline,
-/// §5.2). Returns the `(created_at, id)` position.
+/// keyset bind, and the id must satisfy the shared canonical-field policy
+/// (§5.2) — the same bound every other canonical field carries (R3-B2), so
+/// an oversized or crafted value cannot bloat queries. Returns the
+/// `(created_at, id)` position.
 fn decode_cursor(raw: &str) -> Option<(i64, String)> {
     if raw.is_empty() || raw.len() > CURSOR_PARAM_MAX {
         return None;
     }
     let bytes = URL_SAFE_NO_PAD.decode(raw).ok()?;
     let state: CursorState = serde_json::from_slice(&bytes).ok()?;
-    let fit = !state.i.is_empty()
-        && state.i.len() <= crate::canonical::CANONICAL_FIELD_MAX
-        && !state.i.contains('|')
-        && !state.i.chars().any(char::is_control);
-    fit.then_some((state.c, state.i))
+    valid_canonical_field(&state.i).then_some((state.c, state.i))
 }
 
 #[cfg(test)]
@@ -559,5 +556,14 @@ mod tests {
         // App-token shape: the raw subject is derived, never copied.
         assert_eq!(audit_subject_tag(&signer, "household:1"), tag);
         assert_ne!(audit_subject_tag(&signer, "household:1"), "household:1");
+        // R3-A1: uppercase hex matches the signer's LENGTH but not its
+        // case — treated as a raw subject and derived, never stored
+        // verbatim in an audit row.
+        let uppercase = "ABCDEF0123456789";
+        assert_eq!(
+            audit_subject_tag(&signer, uppercase),
+            signer.subject_tag(uppercase)
+        );
+        assert_ne!(audit_subject_tag(&signer, uppercase), uppercase);
     }
 }

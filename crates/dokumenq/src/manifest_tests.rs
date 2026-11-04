@@ -1,0 +1,814 @@
+//! Store-level unit tests for [`crate::manifest`] — split out of
+//! manifest.rs (R3-B1): the module stays the single store API; the tests
+//! live beside it as a sibling file with zero API churn. Synthetic data
+//! only (§5.9).
+
+use super::*;
+
+async fn temp_store() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("manifest").join("dokumenq.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = Store::open(&db, 2).await.unwrap();
+    (dir, store)
+}
+
+#[tokio::test]
+async fn migrations_create_design_tables_in_wal_mode() {
+    let (_dir, store) = temp_store().await;
+    let mode: String = sqlx::query("PRAGMA journal_mode")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("journal_mode");
+    assert_eq!(mode, "wal");
+
+    for table in [
+        "documents",
+        "object_refs",
+        "app_credentials",
+        "read_grants",
+        "signed_url_nonce",
+        "audit_log",
+    ] {
+        let n: i64 = sqlx::query(
+            "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        )
+        .bind(table)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("n");
+        assert_eq!(n, 1, "table {table} must exist");
+    }
+}
+
+#[tokio::test]
+async fn readiness_probe_acquires_write_lock_without_mutating() {
+    let (_dir, store) = temp_store().await;
+    store.readiness().await.unwrap();
+    assert_eq!(store.audit_action_count("anything").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn app_credential_round_trip_and_revocation() {
+    let (_dir, store) = temp_store().await;
+    store
+        .insert_app_credential("app_a", "hash-a", 1_000)
+        .await
+        .unwrap();
+    store
+        .insert_app_credential("app_b", "hash-b", 1_000)
+        .await
+        .unwrap();
+
+    let found = store
+        .find_active_app_by_secret_hash("hash-a")
+        .await
+        .unwrap()
+        .expect("active app");
+    assert_eq!(found.app_id, "app_a");
+    assert!(
+        store
+            .find_active_app_by_secret_hash("hash-x")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Revocation is a timestamp (§2.3); revoked credentials stop matching.
+    sqlx::query("UPDATE app_credentials SET revoked_at = 2_000 WHERE app_id = 'app_a'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .find_active_app_by_secret_hash("hash-a")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn audit_is_append_only_and_counts() {
+    let (_dir, store) = temp_store().await;
+    store
+        .audit(AuditEntry {
+            node: "n1",
+            app_id: Some("app_a"),
+            subject_tag: Some("tag"),
+            action: "authorize.mint",
+            document_id: Some("doc1"),
+            ip: Some("127.0.0.1"),
+            result: "ok",
+        })
+        .await
+        .unwrap();
+    store
+        .audit(AuditEntry {
+            node: "n1",
+            action: "authorize.reject",
+            result: "unauthorized",
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.audit_action_count("authorize.mint").await.unwrap(), 1);
+    assert_eq!(
+        store.audit_action_count("authorize.reject").await.unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn document_existence_is_app_scoped() {
+    let (_dir, store) = temp_store().await;
+    sqlx::query(
+        "INSERT INTO documents (id, app_id, owner_subject, filename, mime, size, sha256, home_node, created_at)
+         VALUES ('doc1', 'app_a', 'subject', 'f.txt', 'text/plain', 1, 'aa', 'n1', 1)",
+    )
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    assert!(store.document_exists("app_a", "doc1").await.unwrap());
+    // Foreign app: 404-equivalent, no existence leak (§2.3).
+    assert!(!store.document_exists("app_b", "doc1").await.unwrap());
+}
+
+#[tokio::test]
+async fn live_document_lookup_is_app_scoped_and_hides_deletions() {
+    let (_dir, store) = temp_store().await;
+    store
+        .record_upload(
+            NewDocument {
+                id: "doc1",
+                app_id: "app_a",
+                collection: Some("vault"),
+                owner_subject_tag: "tag1",
+                filename: "f.txt",
+                mime: "text/plain",
+                size: 3,
+                sha256: &"a".repeat(64),
+                home_node: "n1",
+                created_at: 1_000,
+            },
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: Some("tag1"),
+                action: "object.put",
+                document_id: Some("doc1"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+
+    let meta = store
+        .find_live_document("app_a", "doc1")
+        .await
+        .unwrap()
+        .expect("live document");
+    assert_eq!(meta.id, "doc1");
+    assert_eq!(meta.mime, "text/plain");
+    assert_eq!(meta.size, 3);
+    assert_eq!(meta.sha256, "a".repeat(64));
+    assert_eq!(meta.filename, "f.txt");
+
+    // Foreign app → none (§2.3 no-existence-leak).
+    assert!(
+        store
+            .find_live_document("app_b", "doc1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Soft-deleted → none.
+    sqlx::query("UPDATE documents SET deleted_at = 2_000 WHERE id = 'doc1'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .find_live_document("app_a", "doc1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn record_upload_commits_documents_refs_and_audit_atomically() {
+    let (_dir, store) = temp_store().await;
+    let sha = "c".repeat(64);
+    store
+        .record_upload(
+            NewDocument {
+                id: "doc1",
+                app_id: "app_a",
+                collection: None,
+                owner_subject_tag: "tag1",
+                filename: "f.bin",
+                mime: "application/octet-stream",
+                size: 10,
+                sha256: &sha,
+                home_node: "n1",
+                created_at: 1_000,
+            },
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: Some("tag1"),
+                action: "object.put",
+                document_id: Some("doc1"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+
+    let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs WHERE sha256 = ?1")
+        .bind(&sha)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(refs, 1, "refcount by sha (§3.2)");
+    assert_eq!(store.audit_action_count("object.put").await.unwrap(), 1);
+    let owner: String = sqlx::query("SELECT owner_subject FROM documents WHERE id = 'doc1'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("owner_subject");
+    assert_eq!(owner, "tag1", "byte path records the subject_tag (§2.4)");
+    let collection: Option<String> =
+        sqlx::query("SELECT collection FROM documents WHERE id = 'doc1'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("collection");
+    assert_eq!(collection, None);
+    assert!(store.document_id_taken("doc1").await.unwrap());
+    assert!(!store.document_id_taken("doc2").await.unwrap());
+}
+
+/// R2-A1: the documents PK is the authoritative replay guard — a second
+/// record for the same doc_id (even after soft-delete) maps to the typed
+/// [`StoreError::DuplicateDocument`], and the loser's partial writes roll
+/// back so the winner's row stays untouched.
+#[tokio::test]
+async fn record_upload_maps_a_pk_collision_to_a_typed_duplicate() {
+    let (_dir, store) = temp_store().await;
+    let sha = "d".repeat(64);
+    let doc = NewDocument {
+        id: "doc1",
+        app_id: "app_a",
+        collection: None,
+        owner_subject_tag: "tag1",
+        filename: "f.bin",
+        mime: "application/octet-stream",
+        size: 4,
+        sha256: &sha,
+        home_node: "n1",
+        created_at: 1_000,
+    };
+    store
+        .record_upload(
+            doc.clone(),
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: Some("tag1"),
+                action: "object.put",
+                document_id: Some("doc1"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+
+    // The concurrent loser (fresh audit entry, different bytes path) hits
+    // the PK: typed duplicate, not a query error.
+    let err = store
+        .record_upload(
+            doc,
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: Some("tag2"),
+                action: "object.put",
+                document_id: Some("doc1"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::DuplicateDocument), "{err:?}");
+    // Winner intact; loser wrote nothing.
+    assert_eq!(store.audit_action_count("object.put").await.unwrap(), 1);
+    let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(refs, 1);
+    // The guard predicate mirrors the PK: soft-deleted ids stay taken.
+    sqlx::query("UPDATE documents SET deleted_at = 2_000 WHERE id = 'doc1'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert!(
+        store.document_id_taken("doc1").await.unwrap(),
+        "soft-deleted ids remain taken (R2-A1)"
+    );
+}
+
+/// §5.5 fail-closed for the byte-PUT completion: if the audit INSERT
+/// fails, the whole upload record rolls back — no unaudited manifest row.
+#[tokio::test]
+async fn record_upload_rolls_back_when_audit_fails() {
+    let (_dir, store) = temp_store().await;
+    sqlx::query("DROP TABLE audit_log")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let err = store
+        .record_upload(
+            NewDocument {
+                id: "doc1",
+                app_id: "app_a",
+                collection: None,
+                owner_subject_tag: "tag1",
+                filename: "f.bin",
+                mime: "application/octet-stream",
+                size: 1,
+                sha256: &"a".repeat(64),
+                home_node: "n1",
+                created_at: 1_000,
+            },
+            AuditEntry::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Query(_)));
+    let docs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM documents")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(docs, 0, "manifest row must roll back with the audit");
+    let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(refs, 0, "object_refs row must roll back with the audit");
+}
+
+#[tokio::test]
+async fn upload_cap_lookup_ignores_revocation() {
+    let (_dir, store) = temp_store().await;
+    sqlx::query(
+        "INSERT INTO app_credentials (app_id, secret_hash, max_upload_bytes, created_at, revoked_at)
+         VALUES ('app_a', 'hash', 4321, 1, 2)",
+    )
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    // Revoked credential still answers the cap lookup: in-flight signed
+    // PUTs must complete within TTL (§2.3 revocation stops authorize).
+    assert_eq!(
+        store.find_app_upload_cap("app_a").await.unwrap(),
+        AppUploadCap::Row(Some(4321))
+    );
+    sqlx::query("UPDATE app_credentials SET max_upload_bytes = NULL WHERE app_id = 'app_a'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.find_app_upload_cap("app_a").await.unwrap(),
+        AppUploadCap::Row(None),
+        "no override → config default applies"
+    );
+    assert_eq!(
+        store.find_app_upload_cap("app_z").await.unwrap(),
+        AppUploadCap::Missing,
+        "missing credential row is distinguishable from no override"
+    );
+}
+
+/// Seeds a document through the sanctioned store path; `sha` must be
+/// unique per doc unless a dedupe sibling is wanted.
+async fn seed(store: &Store, doc_id: &str, app_id: &str, subject: &str, created_at: i64) {
+    seed_with(store, doc_id, app_id, subject, created_at, Some("vault")).await;
+}
+
+async fn seed_with(
+    store: &Store,
+    doc_id: &str,
+    app_id: &str,
+    subject: &str,
+    created_at: i64,
+    collection: Option<&str>,
+) {
+    store
+        .record_upload(
+            NewDocument {
+                id: doc_id,
+                app_id,
+                collection,
+                owner_subject_tag: subject,
+                filename: "f.bin",
+                mime: "application/octet-stream",
+                size: 3,
+                sha256: &format!("{:064x}", digest_for(doc_id)),
+                home_node: "n1",
+                created_at,
+            },
+            AuditEntry {
+                node: "n1",
+                app_id: Some(app_id),
+                subject_tag: Some(subject),
+                action: "object.put",
+                document_id: Some(doc_id),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Deterministic distinct digest per doc_id (tests only).
+fn digest_for(seed: &str) -> u64 {
+    seed.bytes().fold(0xcbf29ce4u64, |acc, b| {
+        (acc ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+#[tokio::test]
+async fn list_documents_scopes_orders_and_paginates() {
+    let (_dir, store) = temp_store().await;
+    seed(&store, "doc3", "app_a", "tag1", 300).await;
+    seed(&store, "doc1", "app_a", "tag1", 100).await;
+    seed(&store, "doc4", "app_b", "tag1", 400).await;
+    seed(&store, "doc2", "app_a", "tag1", 200).await;
+
+    // Oldest first, app-scoped (§2.3), (created_at, id) keyset order.
+    let page = store
+        .list_documents("app_a", ListFilter::default(), 10)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["doc1", "doc2", "doc3"]);
+
+    // Keyset pagination: strictly after (200, doc2).
+    let page2 = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                after: Some((200, "doc2")),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    let ids2: Vec<&str> = page2.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids2, ["doc3"]);
+    assert_eq!(page2[0].created_at, 300);
+    assert_eq!(page2[0].owner_subject, "tag1", "full §3.2 record");
+
+    // Limit is honored.
+    let one = store
+        .list_documents("app_a", ListFilter::default(), 1)
+        .await
+        .unwrap();
+    assert_eq!(one.len(), 1);
+}
+
+#[tokio::test]
+async fn list_documents_applies_collection_subject_and_since_filters() {
+    let (_dir, store) = temp_store().await;
+    seed(&store, "doc-vault", "app_a", "tag1", 100).await;
+    seed_with(&store, "doc-other", "app_a", "tag1", 200, Some("notes")).await;
+    seed_with(&store, "doc-late", "app_a", "tag2", 300, None).await;
+    seed_with(&store, "doc-early", "app_a", "tag2", 50, None).await;
+
+    let by_collection = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                collection: Some("notes"),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        by_collection
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        ["doc-other"]
+    );
+
+    // §6 `subject` filter matches owner_subject in either shape: the
+    // tag form and the raw form.
+    let by_tag = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                subject_raw: Some("tag2"),
+                subject_tag: Some("other-tag"),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        by_tag.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["doc-early", "doc-late"],
+        "either stored shape matches"
+    );
+    let by_raw = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                subject_raw: Some("raw-subject"),
+                subject_tag: Some("tag2"),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        by_raw.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["doc-early", "doc-late"]
+    );
+    let no_subject_match = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                subject_raw: Some("whoever"),
+                subject_tag: Some("whoever-tag"),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(no_subject_match.is_empty());
+
+    // §6 `since` is an inclusive lower bound on created_at.
+    let since = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                since: Some(200),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        since.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["doc-other", "doc-late"]
+    );
+}
+
+#[tokio::test]
+async fn list_documents_hides_soft_deleted_rows() {
+    let (_dir, store) = temp_store().await;
+    seed(&store, "doc1", "app_a", "tag1", 100).await;
+    seed(&store, "doc2", "app_a", "tag1", 200).await;
+    sqlx::query("UPDATE documents SET deleted_at = 250 WHERE id = 'doc1'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let page = store
+        .list_documents("app_a", ListFilter::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["doc2"]
+    );
+}
+
+/// §6 DELETE: sets deleted_at, audit row in the same transaction; every
+/// later lookup treats the document as nonexistent; object_refs rows
+/// survive (refcount basis for GC, §3.2 — bytes stay reachable during
+/// the §9 Q6 grace window); the doc_id stays taken (R2-A1).
+#[tokio::test]
+async fn soft_delete_hides_document_keeps_refs_and_audits() {
+    let (_dir, store) = temp_store().await;
+    seed(&store, "doc1", "app_a", "tag1", 100).await;
+
+    let outcome = store
+        .soft_delete_document(
+            "app_a",
+            "doc1",
+            2_000,
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: Some("tag1"),
+                action: "document.delete",
+                document_id: Some("doc1"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, SoftDeleteOutcome::Deleted { deleted_at: 2_000 });
+
+    let deleted_at: Option<i64> = sqlx::query("SELECT deleted_at FROM documents WHERE id = 'doc1'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("deleted_at");
+    assert_eq!(deleted_at, Some(2_000));
+    assert!(
+        store
+            .find_live_document("app_a", "doc1")
+            .await
+            .unwrap()
+            .is_none(),
+        "later GET/list treat the doc as nonexistent (§6)"
+    );
+    assert!(
+        store
+            .find_live_document_record("app_a", "doc1")
+            .await
+            .unwrap()
+            .is_none(),
+        "CRUD lookups hide soft-deleted rows"
+    );
+    // §6: audit row written in the same transaction.
+    assert_eq!(
+        store.audit_action_count("document.delete").await.unwrap(),
+        1
+    );
+    // §3.2: refs survive soft delete — GC counts them; id stays taken.
+    let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs WHERE document_id = 'doc1'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(refs, 1, "object_refs rows survive soft delete (§3.2)");
+    assert!(
+        store.document_id_taken("doc1").await.unwrap(),
+        "id stays taken (R2-A1)"
+    );
+
+    // Already-deleted, foreign-app, and unknown ids are all NotFound —
+    // nothing mutates, no success audit row.
+    for (app, doc) in [("app_a", "doc1"), ("app_b", "doc1"), ("app_a", "nope")] {
+        let outcome = store
+            .soft_delete_document(
+                app,
+                doc,
+                3_000,
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some(app),
+                    subject_tag: None,
+                    action: "document.delete",
+                    document_id: Some(doc),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, SoftDeleteOutcome::NotFound, "{app}/{doc}");
+    }
+    assert_eq!(
+        store.audit_action_count("document.delete").await.unwrap(),
+        1,
+        "no new success rows for operations that did not happen"
+    );
+    let deleted_at: Option<i64> = sqlx::query("SELECT deleted_at FROM documents WHERE id = 'doc1'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("deleted_at");
+    assert_eq!(deleted_at, Some(2_000), "first delete timestamp wins");
+}
+
+/// §6 fail-closed: a failed audit INSERT rolls the delete back — the
+/// document stays live, no unaudited removal.
+#[tokio::test]
+async fn soft_delete_rolls_back_when_audit_fails() {
+    let (_dir, store) = temp_store().await;
+    seed(&store, "doc1", "app_a", "tag1", 100).await;
+    sqlx::query("DROP TABLE audit_log")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    let err = store
+        .soft_delete_document(
+            "app_a",
+            "doc1",
+            2_000,
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: Some("tag1"),
+                action: "document.delete",
+                document_id: Some("doc1"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Query(_)));
+
+    let deleted_at: Option<i64> = sqlx::query("SELECT deleted_at FROM documents WHERE id = 'doc1'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("deleted_at");
+    assert_eq!(deleted_at, None, "the delete must roll back with the audit");
+}
+
+/// Dedupe interlock (§3.2): a soft-deleted document's object must stay
+/// referenced while a live sibling shares the same sha256.
+#[tokio::test]
+async fn soft_delete_keeps_shared_object_referenced() {
+    let (_dir, store) = temp_store().await;
+    let sha = "e".repeat(64);
+    for (doc, app) in [("doc1", "app_a"), ("doc2", "app_a")] {
+        store
+            .record_upload(
+                NewDocument {
+                    id: doc,
+                    app_id: app,
+                    collection: None,
+                    owner_subject_tag: "tag1",
+                    filename: "f.bin",
+                    mime: "application/octet-stream",
+                    size: 3,
+                    sha256: &sha,
+                    home_node: "n1",
+                    created_at: 1_000,
+                },
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some(app),
+                    subject_tag: Some("tag1"),
+                    action: "object.put",
+                    document_id: Some(doc),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .soft_delete_document(
+            "app_a",
+            "doc1",
+            2_000,
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: None,
+                action: "document.delete",
+                document_id: Some("doc1"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+    let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs WHERE sha256 = ?1")
+        .bind(&sha)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(refs, 2, "refs count live AND soft-deleted documents");
+    assert!(
+        store
+            .find_live_document("app_a", "doc2")
+            .await
+            .unwrap()
+            .is_some(),
+        "the live sibling still resolves"
+    );
+}
