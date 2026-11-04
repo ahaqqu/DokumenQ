@@ -148,6 +148,22 @@ pub enum VerifyError {
     MethodMismatch,
 }
 
+/// Canonical-string fields must be non-empty and free of `|`: the canonical
+/// string is `|`-joined without escaping (§2.4), so a separator or an empty
+/// value could shift segments and re-align a re-parsed token's canonical
+/// string. Today's inputs are well-formed by construction (ULID doc_ids,
+/// server-generated `app_<ulid>` app_ids, hex subject_tags, fixed-alphabet
+/// methods, i64 expiries) — but the `/v1/o/{doc_id}` byte path will feed
+/// attacker-controlled doc_ids into both [`Signer::mint`] and
+/// [`UrlToken::parse`], so the invariant is enforced explicitly at both ends
+/// instead of resting on upstream alphabet constraints.
+fn validate_canonical_field(value: &str) -> Result<(), VerifyError> {
+    if value.is_empty() || value.contains('|') {
+        return Err(VerifyError::Malformed);
+    }
+    Ok(())
+}
+
 impl Signer {
     pub fn new(key: SigningKey, node_id: String, base_url: String, ttl_max: u64) -> Self {
         Self {
@@ -194,8 +210,16 @@ impl Signer {
     }
 
     /// Mints a signed URL. `doc_id` is app-supplied for GETs and a fresh
-    /// ULID for PUTs (minted at authorize time, §4.1).
-    pub fn mint(&self, req: MintRequest<'_>, now_unix: i64) -> SignedUrl {
+    /// ULID for PUTs (minted at authorize time, §4.1). Fails closed on
+    /// fields that could not survive a parse round trip (see
+    /// [`validate_canonical_field`]); `subject` needs no such check — it
+    /// enters the canonical string only as the HMAC-derived hex tag.
+    pub fn mint(&self, req: MintRequest<'_>, now_unix: i64) -> Result<SignedUrl, VerifyError> {
+        validate_canonical_field(req.doc_id)?;
+        validate_canonical_field(req.app_id)?;
+        if let Some(jti) = req.jti {
+            validate_canonical_field(jti)?;
+        }
         let ttl = req
             .ttl_secs
             .unwrap_or(DEFAULT_TTL_SECS)
@@ -226,7 +250,7 @@ impl Signer {
             url.push_str("&jti=");
             url.push_str(jti);
         }
-        SignedUrl {
+        Ok(SignedUrl {
             url,
             doc_id: token.doc_id,
             method: token.method,
@@ -234,7 +258,7 @@ impl Signer {
             node: self.node_id.clone(),
             subject_tag,
             jti: token.jti,
-        }
+        })
     }
 
     /// Verifies a token against this node. Fail-closed order: malformed →
@@ -267,8 +291,12 @@ impl Signer {
 impl UrlToken {
     /// Parses a `/v1/o/{doc_id}` request: `doc_id` from the path, the
     /// signature parameters from the query string (§2.4). The byte-path
-    /// routes will feed both from the incoming request.
+    /// routes will feed both from the incoming request, so every
+    /// canonical-string field is rejected when empty or `|`-bearing (see
+    /// [`validate_canonical_field`]); `m`/`e`/`mac` are covered by their
+    /// existing decode/parse checks.
     pub fn parse(path_doc_id: &str, query: &str) -> Result<Self, VerifyError> {
+        validate_canonical_field(path_doc_id)?;
         let mut method = None;
         let mut expires_at = None;
         let mut app_id = None;
@@ -300,6 +328,11 @@ impl UrlToken {
             .map_err(|_| VerifyError::Malformed)?;
         let app_id = app_id.ok_or(VerifyError::Malformed)?.to_string();
         let subject_tag = subject_tag.ok_or(VerifyError::Malformed)?.to_string();
+        validate_canonical_field(&app_id)?;
+        validate_canonical_field(&subject_tag)?;
+        if let Some(jti) = &jti {
+            validate_canonical_field(jti)?;
+        }
         let mac_b64 = mac.ok_or(VerifyError::Malformed)?;
         let mac = URL_SAFE_NO_PAD
             .decode(mac_b64)
@@ -333,17 +366,19 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
 
     fn mint(signer: &Signer, method: Method, ttl: Option<u64>) -> SignedUrl {
-        signer.mint(
-            MintRequest {
-                method,
-                doc_id: "01JEXAMPLEDOCID0000000000",
-                app_id: "app_test",
-                subject: "household:1",
-                ttl_secs: ttl,
-                jti: None,
-            },
-            NOW,
-        )
+        signer
+            .mint(
+                MintRequest {
+                    method,
+                    doc_id: "01JEXAMPLEDOCID0000000000",
+                    app_id: "app_test",
+                    subject: "household:1",
+                    ttl_secs: ttl,
+                    jti: None,
+                },
+                NOW,
+            )
+            .expect("mintable")
     }
 
     fn token_of(minted: &SignedUrl) -> UrlToken {
@@ -465,6 +500,76 @@ mod tests {
         }
     }
 
+    /// The canonical string is `|`-joined without escaping, so every
+    /// canonical field must be non-empty and `|`-free at parse — the
+    /// `/v1/o/{doc_id}` byte path feeds attacker-controlled values here.
+    #[test]
+    fn parse_rejects_empty_and_separator_fields() {
+        for (doc_id, query) in [
+            ("", "m=get&e=1&a=app&u=tag&mac=AAAA"), // empty path doc_id
+            ("do|c", "m=get&e=1&a=app&u=tag&mac=AAAA"), // | in path doc_id
+            ("doc", "m=get&e=1&a=&u=tag&mac=AAAA"), // empty app_id
+            ("doc", "m=get&e=1&a=ap|p&u=tag&mac=AAAA"), // | in app_id
+            ("doc", "m=get&e=1&a=app&u=&mac=AAAA"), // empty subject_tag
+            ("doc", "m=get&e=1&a=app&u=ta|g&mac=AAAA"), // | in subject_tag
+            ("doc", "m=get&e=1&a=app&u=tag&mac=AAAA&jti="), // empty jti
+            ("doc", "m=get&e=1&a=app&u=tag&mac=AAAA&jti=no|ce"), // | in jti
+        ] {
+            assert_eq!(
+                UrlToken::parse(doc_id, query).unwrap_err(),
+                VerifyError::Malformed,
+                "doc_id: {doc_id:?}, query: {query}"
+            );
+        }
+    }
+
+    /// Mirror of the parse-side check: mint refuses to sign inputs that
+    /// could not survive a parse round trip.
+    #[test]
+    fn mint_rejects_empty_and_separator_fields() {
+        let s = signer("n1", 0x42);
+        let base = MintRequest {
+            method: Method::Get,
+            doc_id: "doc",
+            app_id: "app_test",
+            subject: "household:1",
+            ttl_secs: None,
+            jti: None,
+        };
+        for bad in [
+            MintRequest {
+                doc_id: "",
+                ..base.clone()
+            },
+            MintRequest {
+                doc_id: "do|c",
+                ..base.clone()
+            },
+            MintRequest {
+                app_id: "",
+                ..base.clone()
+            },
+            MintRequest {
+                app_id: "ap|p",
+                ..base.clone()
+            },
+            MintRequest {
+                jti: Some(""),
+                ..base.clone()
+            },
+            MintRequest {
+                jti: Some("no|ce"),
+                ..base
+            },
+        ] {
+            assert_eq!(
+                s.mint(bad, NOW).unwrap_err(),
+                VerifyError::Malformed,
+                "mint must reject the input"
+            );
+        }
+    }
+
     #[test]
     fn subject_tag_is_stable_and_subject_specific() {
         let s = signer("n1", 0x42);
@@ -488,17 +593,19 @@ mod tests {
     #[test]
     fn jti_enters_canonical_and_url() {
         let s = signer("n1", 0x42);
-        let with_jti = s.mint(
-            MintRequest {
-                method: Method::Get,
-                doc_id: "doc",
-                app_id: "app",
-                subject: "subject",
-                ttl_secs: None,
-                jti: Some("nonce-1"),
-            },
-            NOW,
-        );
+        let with_jti = s
+            .mint(
+                MintRequest {
+                    method: Method::Get,
+                    doc_id: "doc",
+                    app_id: "app",
+                    subject: "subject",
+                    ttl_secs: None,
+                    jti: Some("nonce-1"),
+                },
+                NOW,
+            )
+            .expect("mintable");
         assert!(with_jti.url.contains("&jti=nonce-1"));
         let token = token_of(&with_jti);
         assert_eq!(token.jti.as_deref(), Some("nonce-1"));

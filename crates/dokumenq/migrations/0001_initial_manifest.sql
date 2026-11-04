@@ -1,6 +1,6 @@
 -- Initial manifest schema (DESIGN.md §3.2).
 -- Timestamps are unix epoch seconds (INTEGER). The migration ledger itself is
--- sqlx's `_sqlmigrations` table (version + applied_at + checksum), which fills
+-- sqlx's `_sqlx_migrations` table (version + applied_at + checksum), which fills
 -- the `schema_migrations (version, applied_at)` role from the design.
 
 CREATE TABLE documents (

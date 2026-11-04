@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use tracing_subscriber::filter::LevelFilter;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -133,6 +134,13 @@ impl Config {
             return Err(ConfigError::Invalid(format!("{ENV_NODE_ID} too long")));
         }
 
+        let log_level = lookup(ENV_LOG_LEVEL).unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string());
+        if log_level.trim().is_empty() || !valid_log_filter(&log_level) {
+            return Err(ConfigError::Invalid(format!(
+                "{ENV_LOG_LEVEL} is not a valid log filter; use one of trace, debug, info, warn, error, off (or target=level directives)"
+            )));
+        }
+
         Ok(Self {
             data_root,
             node_id,
@@ -177,6 +185,20 @@ fn parse_u64(raw: Option<String>, default: u64, name: &str) -> Result<u64, Confi
             .parse::<u64>()
             .map_err(|e| ConfigError::Invalid(format!("{name}: {e}"))),
     }
+}
+
+/// Fail-fast validation for the log filter (§7.3): an invalid
+/// `DOKUMENQ_LOG_LEVEL` is a startup error, never a silent fallback. A bare
+/// word must parse as a level — [`tracing_subscriber::EnvFilter`] would
+/// otherwise silently accept it as a *target* directive and mute the
+/// service, which is exactly the swallowed-misconfiguration this check
+/// forbids. Directive-style values (`target=level`, span syntax) go through
+/// EnvFilter's own validation.
+fn valid_log_filter(value: &str) -> bool {
+    if !value.contains('=') && !value.contains('[') {
+        return value.parse::<LevelFilter>().is_ok();
+    }
+    tracing_subscriber::EnvFilter::try_new(value).is_ok()
 }
 
 /// Validates and normalizes the base URL: http(s) only, no credentials, no
@@ -372,6 +394,35 @@ mod tests {
             Config::load(lookup_from(&vars)).unwrap().base_url,
             "https://dokumenq.ahaqqu.com"
         );
+    }
+
+    /// B6: a bogus log filter is a startup error listing the valid levels —
+    /// never a silent fallback to the default.
+    #[test]
+    fn rejects_an_invalid_log_level_instead_of_falling_back() {
+        for bad in ["bogus", "infO ", "foo=bar", ""] {
+            let mut vars = required();
+            vars.insert(ENV_LOG_LEVEL, bad.to_string());
+            let err = Config::load(lookup_from(&vars)).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(ref m)
+                    if m.contains(ENV_LOG_LEVEL)
+                        && ["trace", "debug", "info", "warn", "error", "off"]
+                            .iter()
+                            .all(|l| m.contains(l))),
+                "should reject {bad:?} with the valid levels listed"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_valid_log_levels_and_directives() {
+        for good in ["info", "INFO", "debug", "off", "dokumenq=debug,sqlx=warn"] {
+            let mut vars = required();
+            vars.insert(ENV_LOG_LEVEL, good.to_string());
+            Config::load(lookup_from(&vars))
+                .unwrap_or_else(|e| panic!("{good:?} should be a valid filter: {e}"));
+        }
     }
 
     #[test]

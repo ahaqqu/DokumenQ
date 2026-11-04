@@ -13,6 +13,7 @@ use axum::http::Request;
 use axum::response::Response;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use sqlx::Row;
 use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config};
@@ -31,6 +32,12 @@ struct TestApp {
 }
 
 async fn setup() -> TestApp {
+    setup_with_peer("127.0.0.1:4242").await
+}
+
+/// `peer` is the client address the router reports via ConnectInfo, so tests
+/// can exercise the private-interface gate (§5.8) from non-loopback peers.
+async fn setup_with_peer(peer: &str) -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     let data_root: PathBuf = dir.path().join("root");
     std::fs::create_dir_all(data_root.join("data")).unwrap();
@@ -65,9 +72,7 @@ async fn setup() -> TestApp {
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
     };
-    let app = router(state).layer(MockConnectInfo(
-        "127.0.0.1:4242".parse::<SocketAddr>().unwrap(),
-    ));
+    let app = router(state).layer(MockConnectInfo(peer.parse::<SocketAddr>().unwrap()));
     TestApp {
         app,
         store,
@@ -145,6 +150,33 @@ async fn admin_registration_requires_the_admin_token() {
         ta.store.audit_action_count("admin.reject").await.unwrap(),
         2
     );
+}
+
+#[tokio::test]
+async fn internal_admin_endpoint_is_loopback_only() {
+    // §5.8/§6: the private-interface gate is in-process, not just the
+    // default listen address. Non-loopback peers get the same empty 404 a
+    // missing route would — with or without a valid token.
+    let ta = setup_with_peer("203.0.113.9:4242").await;
+    for bearer in [None, Some(ADMIN_TOKEN)] {
+        let res = post(&ta.app, "/v1/internal/admin/apps", bearer, "").await;
+        assert_eq!(res.status(), 404);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            bytes.is_empty(),
+            "must be indistinguishable from a route miss"
+        );
+    }
+    // The guard runs before the token check: no comparison, no audit rows.
+    assert_eq!(
+        ta.store.audit_action_count("admin.reject").await.unwrap(),
+        0
+    );
+
+    // The gate is scoped to /v1/internal/*: the app surface answers
+    // normally from a non-loopback peer (401, not 404).
+    let res = post(&ta.app, "/v1/authorize", None, "{}").await;
+    assert_eq!(res.status(), 401);
 }
 
 #[tokio::test]
@@ -231,6 +263,49 @@ async fn authorize_put_mints_a_verifiable_signed_url() {
         ta.store.audit_action_count("authorize.mint").await.unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn mint_audit_rows_carry_the_subject_tag() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    let req = json!({"method": "put", "size": 1, "mime": "text/plain", "subject": "household:1"});
+    let res = post(&ta.app, "/v1/authorize", Some(&secret), &req.to_string()).await;
+    assert_eq!(res.status(), 200);
+
+    // §5.5/§2.4: the mint row correlates by subject_tag — never NULL, never
+    // the raw subject.
+    let row = sqlx::query("SELECT subject_tag FROM audit_log WHERE action = 'authorize.mint'")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    let tag: Option<String> = row.get("subject_tag");
+    assert_eq!(
+        tag.as_deref(),
+        Some(ta.signer.subject_tag("household:1").as_str())
+    );
+    assert_ne!(tag.as_deref(), Some("household:1"));
+}
+
+#[tokio::test]
+async fn mint_fails_closed_when_the_audit_write_fails() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+
+    // Break the audit path behind the service's back (pool test seam).
+    sqlx::query("DROP TABLE audit_log")
+        .execute(ta.store.pool())
+        .await
+        .unwrap();
+
+    // §5.5 fail-closed: an unaudited mint must fail the request, never
+    // hand out a URL.
+    let req = json!({"method": "put", "size": 1, "mime": "text/plain", "subject": "s"});
+    let res = post(&ta.app, "/v1/authorize", Some(&secret), &req.to_string()).await;
+    assert_eq!(res.status(), 503);
+    let body = body_json(res).await;
+    assert!(body["url"].is_null(), "no URL may escape an unaudited mint");
+    assert_eq!(body["error"], "service temporarily unavailable");
 }
 
 #[tokio::test]
