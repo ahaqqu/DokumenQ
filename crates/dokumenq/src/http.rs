@@ -259,17 +259,23 @@ async fn authorize_intent(
         }
     };
 
-    let minted = state.signer.mint(
-        MintRequest {
-            method: req.method,
-            doc_id: &doc_id,
-            app_id: &credential.app_id,
-            subject: &req.subject,
-            ttl_secs: req.ttl,
-            jti: None,
-        },
-        util::unix_now(),
-    );
+    let minted = state
+        .signer
+        .mint(
+            MintRequest {
+                method: req.method,
+                doc_id: &doc_id,
+                app_id: &credential.app_id,
+                subject: &req.subject,
+                ttl_secs: req.ttl,
+                jti: None,
+            },
+            util::unix_now(),
+        )
+        // Mint inputs are validated fail-closed (§2.4 canonical string);
+        // the only client-supplied one is the GET doc_id, so a rejection
+        // here is a bad request.
+        .map_err(|_| ApiError::BadRequest("doc_id is not acceptable".into()))?;
     Ok(minted)
 }
 
