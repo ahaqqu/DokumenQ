@@ -29,7 +29,8 @@ use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::json;
 
-use crate::error::ApiError;
+use crate::audit::{audit, audit_best_effort};
+use crate::error::{ApiError, uniform_404, uniform_not_found};
 use crate::http::{AppState, upload_cap};
 use crate::manifest::{AuditEntry, NewDocument, StoreError};
 use crate::signing::{Disposition, Method, UrlToken, VerifyError};
@@ -55,30 +56,17 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
         .fallback(uniform_404)
 }
 
-/// R-A2 (issue #5): every byte-endpoint gate rejection — malformed, tampered,
-/// expired, method-mismatched signatures, and unknown/foreign/deleted
-/// documents — maps to ONE identical response, so the endpoint is never a
-/// doc-existence oracle (§2.3: a foreign app's object is indistinguishable
-/// from a missing one; §5.2: fail closed). The distinguishing result labels
-/// go to the audit log only (§5.5).
-fn uniform_not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(json!({ "error": "document not found" })),
-    )
-        .into_response()
-}
-
-/// Handler form of [`uniform_not_found`] for route fallbacks (R2-A3).
-/// Also mounted on the outer router for the `/v1/o/` trailing-slash shape,
-/// which axum 0.8's nest does not route (empty trailing segment).
-pub(crate) async fn uniform_404() -> Response {
-    uniform_not_found()
-}
-
 /// The verified byte request, produced by the R-A2 gate (R2-B3). Carries
 /// what the handlers need beyond the state: the verified token, the
 /// (percent-decoded) doc_id, and the peer IP for audit rows.
+///
+/// R-A2 (issue #5): every byte-endpoint gate rejection — malformed,
+/// tampered, expired, method-mismatched signatures, and
+/// unknown/foreign/deleted documents — maps to ONE identical response
+/// ([`crate::error::uniform_not_found`]), so the endpoint is never a
+/// doc-existence oracle (§2.3: a foreign app's object is indistinguishable
+/// from a missing one; §5.2: fail closed). The distinguishing result labels
+/// go to the audit log only (§5.5).
 pub(crate) struct VerifiedByteToken {
     pub(crate) token: UrlToken,
     pub(crate) doc_id: String,
@@ -194,46 +182,6 @@ async fn byte_reject_audit(
         result,
     )
     .await;
-}
-
-/// Appends an audit row (§5.5). Callers that depend on the row propagate the
-/// error; rejections wrap this in [`audit_best_effort`].
-async fn audit(
-    state: &AppState,
-    app_id: Option<&str>,
-    subject_tag: Option<&str>,
-    action: &str,
-    document_id: Option<&str>,
-    ip: Option<&str>,
-    result: &str,
-) -> Result<(), StoreError> {
-    let entry = AuditEntry {
-        node: &state.config.node_id,
-        app_id,
-        subject_tag,
-        action,
-        document_id,
-        ip,
-        result,
-    };
-    state.store.audit(entry).await
-}
-
-/// Best-effort audit write for paths whose outcome is already fixed (§5.5):
-/// a rejection has already failed closed — a lost row is a warn, never a
-/// changed response.
-async fn audit_best_effort(
-    state: &AppState,
-    app_id: Option<&str>,
-    subject_tag: Option<&str>,
-    action: &str,
-    document_id: Option<&str>,
-    ip: Option<&str>,
-    result: &str,
-) {
-    if let Err(e) = audit(state, app_id, subject_tag, action, document_id, ip, result).await {
-        tracing::warn!(action, error = %e, "audit write failed");
-    }
 }
 
 /// `GET /v1/o/{doc_id}?m=get&e=…&a=…&u=…&d=…&mac=…` (§6): stream bytes.

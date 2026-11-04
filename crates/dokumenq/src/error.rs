@@ -87,3 +87,26 @@ impl IntoResponse for ApiError {
         (self.status(), Json(json!({ "error": self.message() }))).into_response()
     }
 }
+
+/// The one response every no-existence-leak gate rejection must produce
+/// (R-A2 of issue #5): unknown, foreign-app, and soft-deleted documents all
+/// map to this exact body — on the signed-URL byte path and on the
+/// app-token documents CRUD alike (§2.3: a foreign app's object is
+/// indistinguishable from a missing one; §6: soft delete makes every later
+/// GET/list treat the document as nonexistent). Never a distinct "was
+/// deleted" body: the endpoints must not become a document-existence
+/// oracle. Distinguishing result labels go to the audit log only (§5.5).
+pub fn uniform_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "document not found" })),
+    )
+        .into_response()
+}
+
+/// Handler form of [`uniform_not_found`] for route and method fallbacks
+/// (R2-A3): every non-routed shape under a gated subtree answers the same
+/// body, so a route miss is indistinguishable from a gated rejection.
+pub async fn uniform_404() -> Response {
+    uniform_not_found()
+}

@@ -3,6 +3,8 @@
 //! "Apps authorize, DokumenQ serves" (DESIGN.md §2.2). `docs/DESIGN.md` is the
 //! source of truth; module docs cite its §-numbers.
 
+mod app_auth;
+mod audit;
 mod byte_endpoints;
 mod canonical;
 pub mod config;
