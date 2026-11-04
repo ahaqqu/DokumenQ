@@ -36,8 +36,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn init_tracing(log_level: &str) {
+    // Config::load validated this filter fail-fast (§7.3) — a bogus
+    // DOKUMENQ_LOG_LEVEL never gets here, so there is no silent fallback.
     let filter = tracing_subscriber::EnvFilter::try_new(log_level)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(config::DEFAULT_LOG_LEVEL));
+        .expect("log filter validated by Config::load");
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
