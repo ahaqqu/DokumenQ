@@ -15,8 +15,8 @@ use serde_json::json;
 
 use crate::config::{AdminToken, Config};
 use crate::error::ApiError;
-use crate::manifest::{AppCredential, AuditEntry, Store};
-use crate::signing::{Method, MintRequest, Signer};
+use crate::manifest::{AppCredential, AuditEntry, Store, StoreError};
+use crate::signing::{Method, MintRequest, SignedUrl, Signer};
 use crate::util;
 
 #[derive(Clone)]
@@ -84,11 +84,10 @@ async fn register_app(
 ) -> Result<Response, ApiError> {
     let ip = addr.ip().to_string();
     if !bearer(&headers).is_some_and(|t| state.admin_token.matches(&t)) {
-        audit(
+        audit_best_effort(
             &state,
             None,
             "admin.reject",
-            None,
             Some(ip.as_str()),
             "unauthorized",
         )
@@ -103,11 +102,10 @@ async fn register_app(
         .store
         .insert_app_credential(&app_id, &secret_hash, util::unix_now())
         .await?;
-    audit(
+    audit_best_effort(
         &state,
         Some(&app_id),
         "admin.app.registered",
-        None,
         Some(ip.as_str()),
         "ok",
     )
@@ -133,11 +131,10 @@ async fn authorize(
     let credential = match authenticate_app(&state, &headers).await {
         Ok(c) => c,
         Err(e) => {
-            audit(
+            audit_best_effort(
                 &state,
                 None,
                 "authorize.reject",
-                None,
                 Some(ip.as_str()),
                 e.rejection_result(),
             )
@@ -148,15 +145,28 @@ async fn authorize(
 
     match authorize_intent(&state, &credential, &body).await {
         Ok(minted) => {
+            // §5.5/§2.4: the mint row carries the subject_tag so audit can
+            // correlate without raw identifiers (the tag is already in hand
+            // on the minted URL).
+            //
+            // Fail-closed (§5.5): the row must exist before the URL is
+            // handed out. The mint is not yet consumed by anyone, so a
+            // failed audit INSERT fails the request rather than minting an
+            // unaudited URL.
             audit(
                 &state,
                 Some(&credential.app_id),
+                Some(&minted.subject_tag),
                 "authorize.mint",
                 Some(&minted.doc_id),
                 Some(ip.as_str()),
                 "ok",
             )
-            .await;
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "mint audit write failed; failing closed (§5.5)");
+                ApiError::Unavailable("service temporarily unavailable")
+            })?;
             Ok(Json(json!({
                 "url": minted.url,
                 "doc_id": minted.doc_id,
@@ -166,11 +176,10 @@ async fn authorize(
             .into_response())
         }
         Err(e) => {
-            audit(
+            audit_best_effort(
                 &state,
                 Some(&credential.app_id),
                 "authorize.reject",
-                None,
                 Some(ip.as_str()),
                 e.rejection_result(),
             )
@@ -196,18 +205,11 @@ pub struct AuthorizeRequest {
     pub single_use: Option<bool>,
 }
 
-struct Minted {
-    url: String,
-    doc_id: String,
-    expires_at: i64,
-    node: String,
-}
-
 async fn authorize_intent(
     state: &AppState,
     credential: &AppCredential,
     body: &[u8],
-) -> Result<Minted, ApiError> {
+) -> Result<SignedUrl, ApiError> {
     let req: AuthorizeRequest = serde_json::from_slice(body)
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
     if req.single_use == Some(true) {
@@ -268,12 +270,7 @@ async fn authorize_intent(
         },
         util::unix_now(),
     );
-    Ok(Minted {
-        url: minted.url,
-        doc_id: minted.doc_id,
-        expires_at: minted.expires_at,
-        node: minted.node,
-    })
+    Ok(minted)
 }
 
 /// Resolves the app credential from the bearer secret (§6: Authorization:
@@ -304,24 +301,42 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
+/// Appends an audit row (§5.5). Callers that depend on the row — the mint,
+/// per §5.5 fail-closed — propagate the error; everything else wraps this
+/// in [`audit_best_effort`].
 async fn audit(
     state: &AppState,
     app_id: Option<&str>,
+    subject_tag: Option<&str>,
     action: &str,
     document_id: Option<&str>,
     ip: Option<&str>,
     result: &str,
-) {
+) -> Result<(), StoreError> {
     let entry = AuditEntry {
         node: &state.config.node_id,
         app_id,
-        subject_tag: None,
+        subject_tag,
         action,
         document_id,
         ip,
         result,
     };
-    if let Err(e) = state.store.audit(entry).await {
+    state.store.audit(entry).await
+}
+
+/// Best-effort audit write for paths whose outcome is already fixed: a
+/// rejection has already failed closed, and app registration has already
+/// committed its credential by the time its row is written — a lost row is
+/// a warn, never a changed response (§5.5).
+async fn audit_best_effort(
+    state: &AppState,
+    app_id: Option<&str>,
+    action: &str,
+    ip: Option<&str>,
+    result: &str,
+) {
+    if let Err(e) = audit(state, app_id, None, action, None, ip, result).await {
         tracing::warn!(action, error = %e, "audit write failed");
     }
 }
