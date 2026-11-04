@@ -342,26 +342,30 @@ mechanically:
 - RumaQ needs two new secrets (DokumenQ app token, base URL) via existing Worker secret
   mechanics — no R2 binding change until cutover, then `DOCUMENTS` binding retires.
 
-## 9. Open questions for the owner
+## 9. Open questions for the owner — RESOLVED (owner, 2026-11-04)
 
-1. **Stack**: recommendation **Bun + Hono** (owner already runs Hono on RumaQ Workers;
-   `bun build --compile` gives a single binary; ~50–80 MB idle RAM). Flagged alternatives:
-   **Go** (smallest RAM/attack surface, static binary, but a second language to maintain);
-   **Node/TS** (drop-in port if Bun misbehaves — keep storage code on web-standard streams so
-   this exit stays cheap). Decision before M1.
-2. **Signing keys per-node vs shared cluster secret**: design default is a per-node secret
-   (cleanest blast radius); the cost is the owner-redirect hop in §2.4. A shared cluster
-   secret + node *claim* removes the redirect and simplifies rotation to one key. KMS-style
-   central signing is overkill v1. Default stands unless the owner prefers simplicity.
-3. **Domain name**: `dokumenq.<owner-domain>`? Subdomain per node later (`n1.dokumenq.…`).
-4. **At-rest encryption**: accept the §5.4 baseline (permissions + LUKS-if-available +
-   encrypted off-box backups), or require per-file envelope encryption in v1?
-5. **Backup target**: which off-box destination (second VPS, cheap object storage)?
-6. **Deletion semantics**: confirm GC grace (default 30 days soft-deleted before bytes are
-   purged) — this is the "undo" window for user documents.
-7. **Single-use signed URLs**: default off (simpler, replay window = TTL) or on for RumaQ?
-8. **AGENTS.md for this repo**: charter asks the secrets-discipline rules to be encoded here —
-   recommended follow-up PR once this design is approved.
+1. **Stack**: **Rust** (owner override of the Bun+Hono recommendation). Accepted
+   trade-off: a third language in the ecosystem — in exchange, smallest footprint,
+   memory safety, single static binary. The portability principle adapts: keep the
+   HTTP/streaming layer thin so a Node/TS exit stays a port, not a rewrite.
+2. **Signing keys**: **per-node secret** (design default stands) — the §2.4
+   one-hop redirect on non-owner nodes is accepted.
+3. **Domain name**: **`dokumenq.ahaqqu.com`** (owner's domain; several apps already
+   live on its subdomains — see ahaqqu/vps). TLS via vps-repo automation (§7.4);
+   per-node subdomains later (`n1.dokumenq.ahaqqu.com…`).
+4. **At-rest encryption**: **accept the §5.4 baseline**; per-file envelope
+   encryption stays documented-not-built (v2).
+5. **Backup target**: **Cloudflare R2** (already provisioned for RumaQ vault + D1
+   backups); restic client-side encryption; the restore drill remains an MVP
+   acceptance criterion (§5.6).
+6. **Deletion semantics**: **30-day GC grace confirmed** (soft-deleted before
+   bytes purged) — the "undo" window for user documents.
+7. **Single-use signed URLs**: **off for v1** (replay window = TTL ≤ 300 s, default
+   120 s); `jti` single-use stays built-in, off by default, per-app switchable.
+8. **AGENTS.md**: **yes — first follow-up PR after this design merges**; encode the
+   §5.9 secrets-discipline rules before any code PR.
+
+Decisions also recorded on PR #1 (comment, 2026-11-04).
 
 ## Appendix — References
 
