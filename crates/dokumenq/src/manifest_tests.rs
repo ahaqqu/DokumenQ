@@ -146,6 +146,7 @@ async fn live_document_lookup_is_app_scoped_and_hides_deletions() {
                 app_id: "app_a",
                 collection: Some("vault"),
                 owner_subject_tag: "tag1",
+                owner_subject_kind: SubjectKind::SubjectTag,
                 filename: "f.txt",
                 mime: "text/plain",
                 size: 3,
@@ -210,6 +211,7 @@ async fn record_upload_commits_documents_refs_and_audit_atomically() {
                 app_id: "app_a",
                 collection: None,
                 owner_subject_tag: "tag1",
+                owner_subject_kind: SubjectKind::SubjectTag,
                 filename: "f.bin",
                 mime: "application/octet-stream",
                 size: 10,
@@ -268,6 +270,7 @@ async fn record_upload_maps_a_pk_collision_to_a_typed_duplicate() {
         app_id: "app_a",
         collection: None,
         owner_subject_tag: "tag1",
+        owner_subject_kind: SubjectKind::SubjectTag,
         filename: "f.bin",
         mime: "application/octet-stream",
         size: 4,
@@ -344,6 +347,7 @@ async fn record_upload_rolls_back_when_audit_fails() {
                 app_id: "app_a",
                 collection: None,
                 owner_subject_tag: "tag1",
+                owner_subject_kind: SubjectKind::SubjectTag,
                 filename: "f.bin",
                 mime: "application/octet-stream",
                 size: 1,
@@ -403,7 +407,8 @@ async fn upload_cap_lookup_ignores_revocation() {
 }
 
 /// Seeds a document through the sanctioned store path; `sha` must be
-/// unique per doc unless a dedupe sibling is wanted.
+/// unique per doc unless a dedupe sibling is wanted. Seeds the byte-path
+/// subject shape (subject_tag, §2.4) — the shape every pre-slice row has.
 async fn seed(store: &Store, doc_id: &str, app_id: &str, subject: &str, created_at: i64) {
     seed_with(store, doc_id, app_id, subject, created_at, Some("vault")).await;
 }
@@ -416,6 +421,28 @@ async fn seed_with(
     created_at: i64,
     collection: Option<&str>,
 ) {
+    seed_kind(
+        store,
+        doc_id,
+        app_id,
+        subject,
+        SubjectKind::SubjectTag,
+        created_at,
+        collection,
+    )
+    .await;
+}
+
+/// Seeds with an explicit subject shape (R3-A1 write-time disambiguation).
+async fn seed_kind(
+    store: &Store,
+    doc_id: &str,
+    app_id: &str,
+    subject: &str,
+    kind: SubjectKind,
+    created_at: i64,
+    collection: Option<&str>,
+) {
     store
         .record_upload(
             NewDocument {
@@ -423,6 +450,7 @@ async fn seed_with(
                 app_id,
                 collection,
                 owner_subject_tag: subject,
+                owner_subject_kind: kind,
                 filename: "f.bin",
                 mime: "application/octet-stream",
                 size: 3,
@@ -519,14 +547,16 @@ async fn list_documents_applies_collection_subject_and_since_filters() {
         ["doc-other"]
     );
 
-    // §6 `subject` filter matches owner_subject in either shape: the
-    // tag form and the raw form.
+    // §6 `subject` filter is kind-exact (R3-A1 write-time adjudication):
+    // the caller supplies the app's subject (raw clause) and its derived
+    // tag (subject_tag clause); each clause only matches rows stored in
+    // THAT shape. The seeds are tag-kind (byte-path shape).
     let by_tag = store
         .list_documents(
             "app_a",
             ListFilter {
-                subject_raw: Some("tag2"),
-                subject_tag: Some("other-tag"),
+                subject_raw: Some("nobody-raw"),
+                subject_tag: Some("tag2"),
                 ..Default::default()
             },
             10,
@@ -536,13 +566,26 @@ async fn list_documents_applies_collection_subject_and_since_filters() {
     assert_eq!(
         by_tag.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
         ["doc-early", "doc-late"],
-        "either stored shape matches"
+        "tag-kind rows match the subject_tag clause"
     );
-    let by_raw = store
+
+    // A raw-kind row stored under a value that equals a tag-kind value does
+    // NOT alias it: each clause matches only its own kind.
+    seed_kind(
+        &store,
+        "doc-raw",
+        "app_a",
+        "tag2",
+        SubjectKind::Raw,
+        400,
+        None,
+    )
+    .await;
+    let both_clauses = store
         .list_documents(
             "app_a",
             ListFilter {
-                subject_raw: Some("raw-subject"),
+                subject_raw: Some("tag2"),
                 subject_tag: Some("tag2"),
                 ..Default::default()
             },
@@ -551,9 +594,31 @@ async fn list_documents_applies_collection_subject_and_since_filters() {
         .await
         .unwrap();
     assert_eq!(
-        by_raw.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
-        ["doc-early", "doc-late"]
+        both_clauses
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        ["doc-early", "doc-late", "doc-raw"],
+        "the raw-kind row matches via the raw clause, tag rows via the tag clause"
     );
+    let raw_only = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                subject_raw: Some("tag2"),
+                subject_tag: Some("never-issued-tag"),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_only.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["doc-raw"],
+        "a raw subject mimicking a tag value never aliases tag-kind rows"
+    );
+
     let no_subject_match = store
         .list_documents(
             "app_a",
@@ -582,7 +647,8 @@ async fn list_documents_applies_collection_subject_and_since_filters() {
         .unwrap();
     assert_eq!(
         since.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
-        ["doc-other", "doc-late"]
+        ["doc-other", "doc-late", "doc-raw"],
+        "includes the raw-kind row seeded above (created_at 400)"
     );
 }
 
@@ -759,6 +825,7 @@ async fn soft_delete_keeps_shared_object_referenced() {
                     app_id: app,
                     collection: None,
                     owner_subject_tag: "tag1",
+                    owner_subject_kind: SubjectKind::SubjectTag,
                     filename: "f.bin",
                     mime: "application/octet-stream",
                     size: 3,
@@ -810,5 +877,186 @@ async fn soft_delete_keeps_shared_object_referenced() {
             .unwrap()
             .is_some(),
         "the live sibling still resolves"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// subject_kind (R3-A1 write-time disambiguation, migration 0002)
+// ---------------------------------------------------------------------------
+
+/// Fresh databases: the writer records the kind it declared — the byte path
+/// (SubjectTag) and the app-token upload (Raw) are distinguishable from the
+/// moment they land.
+#[tokio::test]
+async fn record_upload_writes_the_declared_subject_kind() {
+    let (_dir, store) = temp_store().await;
+    for (doc_id, subject, kind) in [
+        ("doc-byte", "0123456789abcdef", SubjectKind::SubjectTag),
+        ("doc-app", "0123456789abcdef", SubjectKind::Raw),
+    ] {
+        store
+            .record_upload(
+                NewDocument {
+                    id: doc_id,
+                    app_id: "app_a",
+                    collection: None,
+                    owner_subject_tag: subject,
+                    owner_subject_kind: kind,
+                    filename: "f.bin",
+                    mime: "application/octet-stream",
+                    size: 3,
+                    sha256: &format!("{:064x}", digest_for(doc_id)),
+                    home_node: "n1",
+                    created_at: 1,
+                },
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some("app_a"),
+                    subject_tag: Some("whatever"),
+                    action: "object.put",
+                    document_id: Some(doc_id),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let kinds: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, subject_kind FROM documents ORDER BY id")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        kinds,
+        [
+            ("doc-app".to_string(), "raw".to_string()),
+            ("doc-byte".to_string(), "subject_tag".to_string()),
+        ],
+        "identical owner_subject values, distinct stored kinds"
+    );
+}
+
+/// The 0002 upgrade path on an EXISTING (0001-era) database: every row
+/// written before the column existed was written by the signed-URL byte
+/// path, which only ever had the subject_tag (§2.4) — the migration's
+/// constant DEFAULT encodes exactly that backfill, and the upgraded row
+/// keeps matching tag filters (never raw filters).
+#[tokio::test]
+async fn migration_0002_backfills_subject_tag_kind_on_existing_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("manifest").join("dokumenq.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+
+    // Apply ONLY migration 0001 (the pre-upgrade schema), with the ledger
+    // row sqlx itself would have written — a subset Migrator carrying just
+    // the first embedded migration.
+    let full = sqlx::migrate!();
+    let pre_upgrade = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(vec![full.migrations[0].clone()]),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    };
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db)
+        .create_if_missing(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    pre_upgrade.run(&pool).await.unwrap();
+
+    // A pre-upgrade row, written the way the byte path wrote it: the tag in
+    // owner_subject, no kind column yet.
+    sqlx::query(
+        "INSERT INTO documents (id, app_id, owner_subject, filename, mime, size, sha256,
+                                home_node, created_at)
+         VALUES ('doc-old', 'app_a', 'abcdef0123456789', 'f.bin', 'application/octet-stream',
+                 3, 'x', 'n1', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Upgrade: Store::open applies 0002 on top of the existing database.
+    let store = Store::open(&db, 2).await.unwrap();
+    let kind: String = sqlx::query("SELECT subject_kind FROM documents WHERE id = 'doc-old'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("subject_kind");
+    assert_eq!(
+        kind, "subject_tag",
+        "existing rows are byte-path rows (§2.4); the DEFAULT is the backfill"
+    );
+
+    // The upgraded row matches the tag clause, never the raw clause — the
+    // exactness the kind column restores (a raw upload of a subject whose
+    // value equals this tag must not alias it).
+    let by_tag = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                subject_raw: Some("abcdef0123456789"),
+                subject_tag: Some("abcdef0123456789"),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        by_tag.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["doc-old"],
+        "matched via the tag clause only"
+    );
+
+    // New uploads still record their own kind on the upgraded database.
+    store
+        .record_upload(
+            NewDocument {
+                id: "doc-new",
+                app_id: "app_a",
+                collection: None,
+                owner_subject_tag: "abcdef0123456789",
+                owner_subject_kind: SubjectKind::Raw,
+                filename: "f.bin",
+                mime: "application/octet-stream",
+                size: 3,
+                sha256: &format!("{:064x}", digest_for("doc-new")),
+                home_node: "n1",
+                created_at: 2,
+            },
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: Some("derived-tag"),
+                action: "document.upload",
+                document_id: Some("doc-new"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+    let both = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                subject_raw: Some("abcdef0123456789"),
+                subject_tag: Some("abcdef0123456789"),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        both.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["doc-old", "doc-new"],
+        "post-upgrade raw upload keeps its own kind; both shapes list for their subject"
     );
 }

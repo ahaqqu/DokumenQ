@@ -38,12 +38,15 @@ use serde_json::json;
 
 use crate::audit::{audit, audit_best_effort};
 use crate::error::{ApiError, uniform_not_found};
-use crate::http::{AppState, upload_cap};
-use crate::manifest::{AuditEntry, NewDocument, StoreError};
+use crate::http::AppState;
+use crate::manifest::{AuditEntry, NewDocument, StoreError, SubjectKind};
 use crate::rate_limit::gate_ip;
 use crate::signing::{Disposition, Method, UrlToken, VerifyError};
-use crate::sniff::{self, Declared};
 use crate::storage::{ObjectError, SNIFF_HEAD_BYTES};
+use crate::upload::{
+    DeclaredRejection, UploadCap, content_length_exceeds, content_mismatches, digest_mismatches,
+    resolve_declared, resolve_upload_cap,
+};
 use crate::util;
 
 /// The byte-path subtree: mounted at `/v1/o` by the §6 router. The default
@@ -381,12 +384,11 @@ async fn put_object(
     // aggregate max_bytes/max_objects quota lever is NOT enforced yet
     // (unreachable columns, PR #4 A7 — owed by the quota slice, R2-A5). The
     // credential row of the verified app provides the per-app override; a
-    // vanished row is corrupt state → fail closed.
-    let cap = match state.store.find_app_upload_cap(&token.app_id).await {
-        Ok(crate::manifest::AppUploadCap::Row(max_upload_bytes)) => {
-            upload_cap(&max_upload_bytes, &state.config)
-        }
-        Ok(crate::manifest::AppUploadCap::Missing) => {
+    // vanished row is corrupt state → fail closed. Shared with the
+    // app-token upload via [`crate::upload`].
+    let cap = match resolve_upload_cap(&state, &token.app_id).await {
+        Ok(UploadCap::Ok(cap)) => cap,
+        Ok(UploadCap::AppUnknown) => {
             tracing::error!(app_id = %token.app_id, "credential row missing at PUT completion");
             byte_reject_audit(
                 &state,
@@ -403,12 +405,7 @@ async fn put_object(
     };
 
     // §5.3: size cap enforced on Content-Length *before* reading the body.
-    if let Some(declared) = headers
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        && declared > cap
-    {
+    if content_length_exceeds(&headers, cap) {
         byte_reject_audit(
             &state,
             &ip,
@@ -426,23 +423,22 @@ async fn put_object(
     // — this stage cannot speak about the bytes).
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if content_type.is_empty() {
-        byte_reject_audit(
-            &state,
-            &ip,
-            "object.put.reject",
-            &doc_id,
-            Some(&token),
-            "missing_content_type",
-        )
-        .await;
-        return ApiError::BadRequest("content-type is required".into()).into_response();
-    }
-    let declared = match sniff::classify_declared(content_type) {
-        Ok(declared) => declared,
-        Err(_) => {
+        .and_then(|v| v.to_str().ok());
+    let (declared, mime) = match resolve_declared(content_type) {
+        Ok(resolved) => resolved,
+        Err(DeclaredRejection::Missing) => {
+            byte_reject_audit(
+                &state,
+                &ip,
+                "object.put.reject",
+                &doc_id,
+                Some(&token),
+                "missing_content_type",
+            )
+            .await;
+            return ApiError::BadRequest("content-type is required".into()).into_response();
+        }
+        Err(DeclaredRejection::Unsupported) => {
             byte_reject_audit(
                 &state,
                 &ip,
@@ -454,14 +450,6 @@ async fn put_object(
             .await;
             return ApiError::UnsupportedMediaType("unsupported media type").into_response();
         }
-    };
-
-    // R2-B1: one source of truth for the recorded mime — the classified
-    // kind's canonical value (aliases like `image/jpg` normalize to
-    // `image/jpeg`); the passthrough keeps its declared octet-stream.
-    let mime = match declared {
-        Declared::Sniff(kind) => kind.mime().to_string(),
-        Declared::Passthrough => sniff::bare_mime(content_type).to_ascii_lowercase(),
     };
 
     // Stream the body into the object store: cap enforced per chunk while
@@ -517,9 +505,7 @@ async fn put_object(
     // §5.3: magic-byte sniff vs declared mime — mismatch → reject (415),
     // never override. Checked before publish so nothing is written to the
     // object store for a rejected upload.
-    if let Declared::Sniff(kind) = declared
-        && !sniff::sniff_matches(kind, &head)
-    {
+    if content_mismatches(declared, &head) {
         byte_reject_audit(
             &state,
             &ip,
@@ -555,9 +541,7 @@ async fn put_object(
 
     // §6 upload descriptor `sha256?`: verify the computed digest against
     // the app-declared one (carried in the signed `s=` parameter).
-    if let Some(declared_sha) = &token.sha256
-        && stored.sha256 != *declared_sha
-    {
+    if digest_mismatches(token.sha256.as_deref(), &stored.sha256) {
         byte_reject_audit(
             &state,
             &ip,
@@ -591,6 +575,7 @@ async fn put_object(
         app_id: &token.app_id,
         collection: token.collection.as_deref(),
         owner_subject_tag: &token.subject_tag,
+        owner_subject_kind: SubjectKind::SubjectTag,
         filename: &filename,
         mime: &mime,
         size: i64::try_from(stored.size).unwrap_or(i64::MAX),

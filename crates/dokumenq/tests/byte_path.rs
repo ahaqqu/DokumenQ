@@ -18,7 +18,7 @@ use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
 use dokumenq::http::{AppState, router};
-use dokumenq::manifest::{NewDocument, Store};
+use dokumenq::manifest::{NewDocument, Store, SubjectKind};
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Disposition, Method, MintRequest, Signer, SigningKey, UrlToken};
 use dokumenq::storage::ObjectStore;
@@ -747,6 +747,7 @@ async fn seed_document(ta: &TestApp, app_id: &str, doc_id: &str, payload: &[u8],
                 app_id,
                 collection: Some("vault"),
                 owner_subject_tag: "seedtag",
+                owner_subject_kind: SubjectKind::SubjectTag,
                 filename,
                 mime: "application/octet-stream",
                 size: i64::try_from(stored.size).unwrap(),

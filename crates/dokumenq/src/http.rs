@@ -26,6 +26,7 @@ use crate::error::ApiError;
 use crate::manifest::{AppCredential, Store};
 use crate::rate_limit::{RateLimiter, Surface};
 use crate::signing::{Disposition, Method, MintRequest, SignedUrl, Signer};
+use crate::upload::upload_cap;
 use crate::util;
 
 /// `/v1/authorize` bodies are small JSON intents; a bound keeps oversized
@@ -365,17 +366,6 @@ async fn authorize_intent(
         // here is a bad request.
         .map_err(|_| ApiError::BadRequest("request fields are not acceptable".into()))?;
     Ok(minted)
-}
-
-/// Per-object upload cap (§2.3): the credential override wins when positive,
-/// else the config default. Shared by authorize and PUT completion
-/// (R2-A5: only the per-object cap is enforced in this slice; the aggregate
-/// quota lever stays with the later quota slice).
-pub(crate) fn upload_cap(max_upload_bytes: &Option<i64>, config: &Config) -> u64 {
-    max_upload_bytes
-        .and_then(|v| u64::try_from(v).ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(config.max_upload_bytes_default)
 }
 
 /// 256 bits of OS randomness, base64url. The plaintext exists only in the

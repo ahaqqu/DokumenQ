@@ -80,15 +80,20 @@ pub struct DocumentMeta {
 /// A live document with its full §3.2 metadata, as needed by the
 /// documents-CRUD endpoints (§6). `owner_subject` is the opaque subject the
 /// calling app owns (§1/§3.2) — the tag for byte-path rows (§2.4 keeps raw
-/// subjects out of signed URLs), the raw subject for app-token upload rows
-/// (a later slice); callers must never copy it into URLs or audit rows
-/// (§5.5 rows carry the subject_tag only).
+/// subjects out of signed URLs), the raw subject for app-token upload rows;
+/// `subject_kind` (R3-A1 write-time adjudication) says which shape is
+/// stored, so callers never guess. Callers must never copy a raw
+/// `owner_subject` into URLs or audit rows (§5.5 rows carry the
+/// subject_tag only).
 #[derive(Debug, Clone, FromRow)]
 pub struct DocumentRecord {
     pub id: String,
     pub app_id: String,
     pub collection: Option<String>,
     pub owner_subject: String,
+    /// Which shape `owner_subject` carries (§3.2): `'subject_tag'` for
+    /// byte-path rows, `'raw'` for app-token upload rows (migration 0002).
+    pub subject_kind: String,
     pub filename: String,
     pub mime: String,
     pub size: i64,
@@ -97,12 +102,38 @@ pub struct DocumentRecord {
     pub created_at: i64,
 }
 
+/// The two shapes `documents.owner_subject` can carry (§3.2, §2.4), fixed
+/// at WRITE time (the R3-A1 adjudication of issue #5): a raw subject can
+/// deliberately mimic the tag's hex shape, so disambiguation is a stored
+/// column (`documents.subject_kind`, migration 0002), never a read-time
+/// shape guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectKind {
+    /// The §2.4 truncated-HMAC tag (byte path). May be copied into audit
+    /// rows verbatim (§5.5 A1 pattern).
+    SubjectTag,
+    /// The app's raw opaque subject (app-token upload). Never copied into
+    /// URLs or audit rows — always HMAC-derived first.
+    Raw,
+}
+
+impl SubjectKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SubjectTag => "subject_tag",
+            Self::Raw => "raw",
+        }
+    }
+}
+
 /// Filters for [`Store::list_documents`] (§6: `collection`, `subject`,
-/// `since`, plus the keyset cursor). `subject_raw` and `subject_tag` match
-/// the stored `owner_subject` in either shape it can take — the raw opaque
-/// subject (§3.2, app-token paths) or its derived subject_tag (§2.4, the
-/// byte path only ever holds the tag) — so a list filtered by the subject
-/// an app supplied at authorize finds its documents either way.
+/// `since`, plus the keyset cursor). The `subject` filter is kind-exact
+/// (R3-A1 write-time adjudication): `subject_raw` matches rows stored with
+/// `subject_kind = 'raw'`, `subject_tag` matches rows stored with
+/// `subject_kind = 'subject_tag'` — the caller (who owns the signer)
+/// supplies the app's subject as `subject_raw` and its derived tag as
+/// `subject_tag`, so a raw subject that mimics the tag shape can never
+/// alias the other shape's rows.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ListFilter<'a> {
     pub collection: Option<&'a str>,
@@ -127,14 +158,17 @@ pub enum SoftDeleteOutcome {
 }
 
 /// A completed upload to record (§3.2 `documents` + `object_refs`).
-/// `owner_subject` carries the signed-URL subject_tag — the byte path only
-/// ever sees the tag (§2.4 keeps raw subjects out of URLs).
+/// `owner_subject` carries the value the path had in hand — the signed-URL
+/// subject_tag (byte path, [`SubjectKind::SubjectTag`]) or the raw opaque
+/// subject (app-token upload, [`SubjectKind::Raw`]) — and
+/// `owner_subject_kind` fixes the shape at write time (R3-A1 adjudication).
 #[derive(Debug, Clone)]
 pub struct NewDocument<'a> {
     pub id: &'a str,
     pub app_id: &'a str,
     pub collection: Option<&'a str>,
     pub owner_subject_tag: &'a str,
+    pub owner_subject_kind: SubjectKind,
     pub filename: &'a str,
     pub mime: &'a str,
     pub size: i64,
@@ -284,8 +318,8 @@ impl Store {
         doc_id: &str,
     ) -> Result<Option<DocumentRecord>, StoreError> {
         Ok(sqlx::query_as::<_, DocumentRecord>(
-            "SELECT id, app_id, collection, owner_subject, filename, mime, size, sha256,
-                    home_node, created_at
+            "SELECT id, app_id, collection, owner_subject, subject_kind, filename, mime, size,
+                    sha256, home_node, created_at
              FROM documents
              WHERE id = ?1 AND app_id = ?2 AND deleted_at IS NULL",
         )
@@ -308,28 +342,39 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<DocumentRecord>, StoreError> {
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT id, app_id, collection, owner_subject, filename, mime, size, sha256,
-                    home_node, created_at
+            "SELECT id, app_id, collection, owner_subject, subject_kind, filename, mime, size,
+                    sha256, home_node, created_at
              FROM documents WHERE app_id = ",
         );
         qb.push_bind(app_id).push(" AND deleted_at IS NULL");
         if let Some(collection) = filter.collection {
             qb.push(" AND collection = ").push_bind(collection);
         }
-        let mut subject_values: Vec<&str> = Vec::with_capacity(2);
+        // Kind-exact subject matching (R3-A1 write-time adjudication): each
+        // supplied subject shape only matches rows stored in THAT shape —
+        // `subject_raw` against `subject_kind = 'raw'` rows, `subject_tag`
+        // against `subject_kind = 'subject_tag'` rows. A raw subject that
+        // mimics the tag's hex shape therefore cannot alias tag rows (and
+        // vice versa), which the previous `owner_subject IN (…)` match could
+        // not guarantee.
+        let mut subject_shapes: Vec<(&str, &str)> = Vec::with_capacity(2);
         if let Some(raw) = filter.subject_raw {
-            subject_values.push(raw);
+            subject_shapes.push(("raw", raw));
         }
         if let Some(tag) = filter.subject_tag {
-            subject_values.push(tag);
+            subject_shapes.push(("subject_tag", tag));
         }
-        if !subject_values.is_empty() {
-            qb.push(" AND owner_subject IN (");
-            for (i, value) in subject_values.iter().enumerate() {
+        if !subject_shapes.is_empty() {
+            qb.push(" AND (");
+            for (i, (kind, value)) in subject_shapes.iter().enumerate() {
                 if i > 0 {
-                    qb.push(", ");
+                    qb.push(" OR ");
                 }
-                qb.push_bind(*value);
+                qb.push("(subject_kind = ")
+                    .push_bind(*kind)
+                    .push(" AND owner_subject = ")
+                    .push_bind(*value)
+                    .push(")");
             }
             qb.push(")");
         }
@@ -431,6 +476,12 @@ impl Store {
     /// transaction, so an upload can never be manifested without its audit
     /// row (§5.5 fail-closed, mirroring the mint rule from PR #6 A2).
     ///
+    /// The subject shape is fixed at write time (`subject_kind`, R3-A1
+    /// adjudication): the byte path records [`SubjectKind::SubjectTag`], the
+    /// app-token upload records [`SubjectKind::Raw`] — read-time matching
+    /// (list filter, audit-tag derivation) is then exact, never a shape
+    /// guess.
+    ///
     /// The `documents.id` primary key is the authoritative replay guard
     /// (R2-A1): two concurrent uploads of the same doc_id can both pass the
     /// advisory [`Store::document_id_taken`] pre-check, so the PK violation
@@ -446,14 +497,15 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
-            "INSERT INTO documents (id, app_id, collection, owner_subject, filename, mime, size,
-                                   sha256, home_node, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO documents (id, app_id, collection, owner_subject, subject_kind, filename,
+                                   mime, size, sha256, home_node, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .bind(doc.id)
         .bind(doc.app_id)
         .bind(doc.collection)
         .bind(doc.owner_subject_tag)
+        .bind(doc.owner_subject_kind.as_str())
         .bind(doc.filename)
         .bind(doc.mime)
         .bind(doc.size)
