@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use dokumenq::config::{self, Config};
 use dokumenq::http::{self, AppState};
+use dokumenq::rate_limit::RateLimiter;
 use dokumenq::{manifest, signing, storage};
 
 #[tokio::main]
@@ -26,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.signed_url_ttl_max,
     );
     let state = AppState {
+        limiter: Arc::new(RateLimiter::new(config.rate_limits)),
         config: Arc::new(config),
         store,
         signer,

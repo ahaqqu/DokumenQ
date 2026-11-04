@@ -16,9 +16,10 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use tower::ServiceExt;
 
-use dokumenq::config::{AdminToken, Config};
+use dokumenq::config::{AdminToken, Config, RateLimitConfig};
 use dokumenq::http::{AppState, router};
 use dokumenq::manifest::{NewDocument, Store};
+use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Disposition, Method, MintRequest, Signer, SigningKey, UrlToken};
 use dokumenq::storage::ObjectStore;
 use dokumenq::util;
@@ -51,6 +52,7 @@ async fn setup() -> TestApp {
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
         log_level: "info".into(),
+        rate_limits: RateLimitConfig::default(),
     };
     config.ensure_dirs().unwrap();
 
@@ -62,6 +64,7 @@ async fn setup() -> TestApp {
         config.signed_url_ttl_max,
     );
     let objects = ObjectStore::new(&data_root);
+    let limiter = Arc::new(RateLimiter::new(config.rate_limits));
     let state = AppState {
         config: Arc::new(config),
         store: store.clone(),
@@ -69,6 +72,7 @@ async fn setup() -> TestApp {
         admin_token: AdminToken::from_bytes(b"synthetic-admin-token-0123456789abcdef".to_vec())
             .unwrap(),
         objects: objects.clone(),
+        limiter,
     };
     let app = router(state).layer(MockConnectInfo(
         "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),

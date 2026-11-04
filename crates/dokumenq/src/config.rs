@@ -29,6 +29,11 @@ pub const ENV_MAX_UPLOAD_BYTES: &str = "DOKUMENQ_MAX_UPLOAD_BYTES_DEFAULT";
 pub const ENV_TTL_MAX: &str = "DOKUMENQ_SIGNED_URL_TTL_MAX";
 pub const ENV_GC_GRACE_DAYS: &str = "DOKUMENQ_GC_GRACE_DAYS";
 pub const ENV_LOG_LEVEL: &str = "DOKUMENQ_LOG_LEVEL";
+pub const ENV_RATE_LIMIT_AUTHORIZE_APP_PER_MIN: &str = "DOKUMENQ_RATE_LIMIT_AUTHORIZE_APP_PER_MIN";
+pub const ENV_RATE_LIMIT_IP_PER_MIN: &str = "DOKUMENQ_RATE_LIMIT_IP_PER_MIN";
+pub const ENV_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN: &str =
+    "DOKUMENQ_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN";
+pub const ENV_RATE_LIMIT_BUCKETS_MAX: &str = "DOKUMENQ_RATE_LIMIT_BUCKETS_MAX";
 
 /// Data root — the single self-contained root (§7.2).
 pub const DEFAULT_DATA_ROOT: &str = "/srv/dokumenq";
@@ -38,6 +43,49 @@ pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
 /// Soft-delete → hard-delete window (§9 Q6: 30 days confirmed).
 pub const DEFAULT_GC_GRACE_DAYS: u32 = 30;
 pub const DEFAULT_LOG_LEVEL: &str = "info";
+/// `/v1/authorize` per-app token bucket (§5.7: "default 60/min").
+pub const DEFAULT_RATE_LIMIT_AUTHORIZE_APP_PER_MIN: u32 = 60;
+/// Per-IP token-bucket rate shared by the §5.7 surfaces (authorize,
+/// documents CRUD, byte endpoints), each surface carrying its own bucket.
+/// §5.7 names no default; 100/min mirrors RumaQ's per-IP API posture (the
+/// first consumer, `RATE_LIMIT_MAX_REQUESTS` default 100/60 s, applied
+/// before auth so unauthenticated bursts are throttled too).
+pub const DEFAULT_RATE_LIMIT_IP_PER_MIN: u32 = 100;
+/// Per-subject signed-PUT upload bucket (§5.7: 20/min, matching RumaQ's
+/// vault).
+pub const DEFAULT_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN: u32 = 20;
+/// LRU cap on tracked buckets (§5.7 memory guard): 16 Ki buckets keep the
+/// limiter heap at a few MB worst case regardless of key-flood size.
+pub const DEFAULT_RATE_LIMIT_BUCKETS_MAX: u32 = 16_384;
+/// Upper bound for every per-minute rate: a rate of zero would silently
+/// disable a limit, and anything past a million is a misconfiguration.
+const MAX_RATE_LIMIT_PER_MIN: u64 = 1_000_000;
+/// Upper bound for the tracked-bucket cap (the LRU guard exists to bound
+/// memory; a cap past this is indistinguishable from none).
+const MAX_RATE_LIMIT_BUCKETS: u64 = 1_000_000;
+
+/// Rate-limit values (§5.7, §7.3). Every value is validated fail-fast:
+/// 0 would disable a limit outright, so the accepted range is 1..=max.
+/// Token-bucket burst capacity is the per-minute rate itself (one minute's
+/// worth of burst), the single §7.3 knob — no separate capacity variables.
+#[derive(Debug, Clone, Copy)]
+pub struct RateLimitConfig {
+    pub authorize_app_per_min: u32,
+    pub ip_per_min: u32,
+    pub upload_subject_per_min: u32,
+    pub buckets_max: u32,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            authorize_app_per_min: DEFAULT_RATE_LIMIT_AUTHORIZE_APP_PER_MIN,
+            ip_per_min: DEFAULT_RATE_LIMIT_IP_PER_MIN,
+            upload_subject_per_min: DEFAULT_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN,
+            buckets_max: DEFAULT_RATE_LIMIT_BUCKETS_MAX,
+        }
+    }
+}
 
 /// HMAC signing keys must carry at least 256 bits (§5.2).
 const MIN_SIGNING_KEY_BYTES: usize = 32;
@@ -58,6 +106,8 @@ pub struct Config {
     pub signed_url_ttl_max: u64,
     pub gc_grace_days: u32,
     pub log_level: String,
+    /// §5.7 rate-limit values (see [`RateLimitConfig`]).
+    pub rate_limits: RateLimitConfig,
 }
 
 impl Config {
@@ -141,6 +191,33 @@ impl Config {
             )));
         }
 
+        let rate_limits = RateLimitConfig {
+            authorize_app_per_min: parse_rate_limit(
+                lookup(ENV_RATE_LIMIT_AUTHORIZE_APP_PER_MIN),
+                DEFAULT_RATE_LIMIT_AUTHORIZE_APP_PER_MIN,
+                ENV_RATE_LIMIT_AUTHORIZE_APP_PER_MIN,
+                MAX_RATE_LIMIT_PER_MIN,
+            )?,
+            ip_per_min: parse_rate_limit(
+                lookup(ENV_RATE_LIMIT_IP_PER_MIN),
+                DEFAULT_RATE_LIMIT_IP_PER_MIN,
+                ENV_RATE_LIMIT_IP_PER_MIN,
+                MAX_RATE_LIMIT_PER_MIN,
+            )?,
+            upload_subject_per_min: parse_rate_limit(
+                lookup(ENV_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN),
+                DEFAULT_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN,
+                ENV_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN,
+                MAX_RATE_LIMIT_PER_MIN,
+            )?,
+            buckets_max: parse_rate_limit(
+                lookup(ENV_RATE_LIMIT_BUCKETS_MAX),
+                DEFAULT_RATE_LIMIT_BUCKETS_MAX,
+                ENV_RATE_LIMIT_BUCKETS_MAX,
+                MAX_RATE_LIMIT_BUCKETS,
+            )?,
+        };
+
         Ok(Self {
             data_root,
             node_id,
@@ -153,6 +230,7 @@ impl Config {
             signed_url_ttl_max,
             gc_grace_days,
             log_level: lookup(ENV_LOG_LEVEL).unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string()),
+            rate_limits,
         })
     }
 
@@ -185,6 +263,21 @@ fn parse_u64(raw: Option<String>, default: u64, name: &str) -> Result<u64, Confi
             .parse::<u64>()
             .map_err(|e| ConfigError::Invalid(format!("{name}: {e}"))),
     }
+}
+
+/// Parses a rate-limit value with its safe default, rejecting 0 (which would
+/// silently disable the limit) and values past `max` (§7.3 fail-fast).
+fn parse_rate_limit(
+    raw: Option<String>,
+    default: u32,
+    name: &str,
+    max: u64,
+) -> Result<u32, ConfigError> {
+    let value = parse_u64(raw, u64::from(default), name)?;
+    if value == 0 || value > max {
+        return Err(ConfigError::Invalid(format!("{name} must be in 1..={max}")));
+    }
+    u32::try_from(value).map_err(|_| ConfigError::Invalid(format!("{name} out of range")))
 }
 
 /// Fail-fast validation for the log filter (§7.3): an invalid
@@ -344,6 +437,10 @@ mod tests {
         assert_eq!(cfg.signed_url_ttl_max, TTL_MAX_HARD_CAP_SECS);
         assert_eq!(cfg.gc_grace_days, 30);
         assert_eq!(cfg.log_level, "info");
+        assert_eq!(cfg.rate_limits.authorize_app_per_min, 60);
+        assert_eq!(cfg.rate_limits.ip_per_min, 100);
+        assert_eq!(cfg.rate_limits.upload_subject_per_min, 20);
+        assert_eq!(cfg.rate_limits.buckets_max, DEFAULT_RATE_LIMIT_BUCKETS_MAX);
         assert_eq!(
             cfg.manifest_db_path(),
             PathBuf::from(DEFAULT_DATA_ROOT)
@@ -431,5 +528,45 @@ mod tests {
         assert!(token.matches("synthetic-fixture-token-0123456789"));
         assert!(!token.matches("synthetic-fixture-token-012345678"));
         assert!(!token.matches(""));
+    }
+
+    /// §7.3 fail-fast: a rate limit of 0 would silently disable the limit,
+    /// and absurd values are misconfigurations — both are startup errors
+    /// naming the variable.
+    #[test]
+    fn rejects_invalid_rate_limits() {
+        let cases: [(&'static str, [&'static str; 2]); 4] = [
+            (ENV_RATE_LIMIT_AUTHORIZE_APP_PER_MIN, ["0", "1000001"]),
+            (ENV_RATE_LIMIT_IP_PER_MIN, ["0", "1000001"]),
+            (ENV_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN, ["0", "1000001"]),
+            (ENV_RATE_LIMIT_BUCKETS_MAX, ["0", "1000001"]),
+        ];
+        for (name, bad_values) in cases {
+            for bad in bad_values {
+                let mut vars = required();
+                vars.insert(name, bad.to_string());
+                let err = Config::load(lookup_from(&vars)).unwrap_err();
+                assert!(
+                    matches!(err, ConfigError::Invalid(ref m) if m.contains(name)),
+                    "should reject {name}={bad}"
+                );
+            }
+        }
+
+        // Boundary values are accepted.
+        let mut vars = required();
+        for (name, ok) in [
+            (ENV_RATE_LIMIT_AUTHORIZE_APP_PER_MIN, "1"),
+            (ENV_RATE_LIMIT_IP_PER_MIN, "1000000"),
+            (ENV_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN, "1"),
+            (ENV_RATE_LIMIT_BUCKETS_MAX, "1"),
+        ] {
+            vars.insert(name, ok.to_string());
+        }
+        let cfg = Config::load(lookup_from(&vars)).unwrap();
+        assert_eq!(cfg.rate_limits.authorize_app_per_min, 1);
+        assert_eq!(cfg.rate_limits.ip_per_min, 1_000_000);
+        assert_eq!(cfg.rate_limits.upload_subject_per_min, 1);
+        assert_eq!(cfg.rate_limits.buckets_max, 1);
     }
 }

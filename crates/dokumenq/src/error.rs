@@ -2,12 +2,15 @@
 //! details go to the structured log; clients get a short message.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::manifest::StoreError;
 use crate::storage::ObjectError;
+
+/// `Retry-After` response header (RFC 9110 §10.2.3), set on 429s (§5.7).
+const RETRY_AFTER: HeaderName = HeaderName::from_static("retry-after");
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -20,6 +23,11 @@ pub enum ApiError {
     /// Signed-PUT replay: the doc_id already names a live document.
     Conflict(&'static str),
     PayloadTooLarge(&'static str),
+    /// §5.7: a rate limit was exceeded. Carries the Retry-After hint in
+    /// seconds (≥ 1). Rate-limited requests are NOT audited (R2-A4: bounded
+    /// audit is the point of the limiter) — this variant exists so the 429
+    /// is typed and response-shaped like every other rejection.
+    TooManyRequests(u64),
     Unavailable(&'static str),
     Internal(String),
 }
@@ -33,6 +41,7 @@ impl ApiError {
             Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -47,12 +56,15 @@ impl ApiError {
             | Self::Conflict(m)
             | Self::PayloadTooLarge(m)
             | Self::Unavailable(m) => m,
+            Self::TooManyRequests(_) => "rate limit exceeded",
             // Never reflect internal details to the client (§2.2).
             Self::Internal(_) => "internal error",
         }
     }
 
     /// Coarse result label for audit rows on rejected requests (§5.5).
+    /// NOTE: no caller writes a row for [`Self::TooManyRequests`] — the
+    /// label exists to keep the mapping total.
     pub fn rejection_result(&self) -> &'static str {
         match self {
             Self::BadRequest(_) => "bad_request",
@@ -61,6 +73,7 @@ impl ApiError {
             Self::UnsupportedMediaType(_) => "unsupported_media_type",
             Self::Conflict(_) => "conflict",
             Self::PayloadTooLarge(_) => "too_large",
+            Self::TooManyRequests(_) => "rate_limited",
             Self::Unavailable(_) => "unavailable",
             Self::Internal(_) => "error",
         }
@@ -84,7 +97,14 @@ impl IntoResponse for ApiError {
         if let Self::Internal(detail) = &self {
             tracing::error!(detail, "internal error");
         }
-        (self.status(), Json(json!({ "error": self.message() }))).into_response()
+        let mut response =
+            (self.status(), Json(json!({ "error": self.message() }))).into_response();
+        if let Self::TooManyRequests(retry_after) = &self
+            && let Ok(value) = HeaderValue::from_str(&retry_after.to_string())
+        {
+            response.headers_mut().insert(RETRY_AFTER, value);
+        }
+        response
     }
 }
 

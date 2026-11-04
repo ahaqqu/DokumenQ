@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::app_auth::{authenticate_app, bearer};
+use crate::app_auth::{AppAction, AppIdentity, bearer};
 use crate::audit::{audit, audit_best_effort};
 use crate::byte_endpoints;
 use crate::canonical::valid_canonical_field;
@@ -24,6 +24,7 @@ use crate::config::{AdminToken, Config};
 use crate::documents;
 use crate::error::ApiError;
 use crate::manifest::{AppCredential, Store};
+use crate::rate_limit::{RateLimiter, Surface};
 use crate::signing::{Disposition, Method, MintRequest, SignedUrl, Signer};
 use crate::util;
 
@@ -40,6 +41,8 @@ pub struct AppState {
     pub admin_token: AdminToken,
     /// Content-addressed object store (§3.1, §5.4 baseline).
     pub objects: crate::storage::ObjectStore,
+    /// §5.7 in-memory rate limiter (token buckets, LRU-capped).
+    pub limiter: Arc<RateLimiter>,
 }
 
 /// Builds the §6 router. Unauthenticated surface: `GET /v1/healthz` plus the
@@ -164,32 +167,34 @@ async fn register_app(
         .into_response())
 }
 
+/// R3-B4 marker: `/v1/authorize`'s reject-row label (§5.5) and its §5.7
+/// per-IP surface, consumed by [`crate::app_auth::AppIdentity`].
+pub(crate) struct AuthorizeAction;
+
+impl AppAction for AuthorizeAction {
+    const REJECT_ACTION: &'static str = "authorize.reject";
+    const SURFACE: Surface = Surface::Authorize;
+}
+
 /// `POST /v1/authorize` (§2.4, §6): verify token → validate intent → mint a
-/// short-TTL signed URL → audit the mint.
+/// short-TTL signed URL → audit the mint. The per-IP gate and the
+/// authentication (with its reject row) live in the [`AppIdentity`]
+/// extractor (R3-B4).
 async fn authorize(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+    identity: AppIdentity<AuthorizeAction>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let ip = addr.ip().to_string();
+    let AppIdentity { credential, ip, .. } = identity;
 
-    let credential = match authenticate_app(&state, &headers).await {
-        Ok(c) => c,
-        Err(e) => {
-            audit_best_effort(
-                &state,
-                None,
-                None,
-                "authorize.reject",
-                None,
-                Some(ip.as_str()),
-                e.rejection_result(),
-            )
-            .await;
-            return Err(e);
-        }
-    };
+    // §5.7: the per-app authorize bucket (default 60/min), keyed on the
+    // authenticated app_id. Runs after the per-IP gate (AppIdentity) and
+    // before any intent validation; a tripped bucket is a bare typed 429
+    // with Retry-After and writes no audit row (R2-A4).
+    state
+        .limiter
+        .check_authorize_app(&credential.app_id, util::unix_now())
+        .map_err(ApiError::TooManyRequests)?;
 
     match authorize_intent(&state, &credential, &body).await {
         Ok(minted) => {

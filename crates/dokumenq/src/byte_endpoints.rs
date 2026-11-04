@@ -10,6 +10,11 @@
 //! handler taking the token cannot return anything else and cannot reach
 //! the manifest before the signature verifies.
 //!
+//! Order on the surface (§5.7): the [`ByteIpLimit`] extractor runs first —
+//! a per-IP-throttled request answers a typed 429 (Retry-After) with no
+//! audit row (R2-A4) — then the signature gate, then (signed PUT only) the
+//! per-subject upload bucket inside the handler.
+//!
 //! Non-routed shapes under `/v1/o` (wrong method, extra segments) fall to
 //! the scoped fallbacks (R2-A3), so every `/v1/o/…` shape answers the same
 //! uniform body.
@@ -33,6 +38,7 @@ use crate::audit::{audit, audit_best_effort};
 use crate::error::{ApiError, uniform_404, uniform_not_found};
 use crate::http::{AppState, upload_cap};
 use crate::manifest::{AuditEntry, NewDocument, StoreError};
+use crate::rate_limit::Surface;
 use crate::signing::{Disposition, Method, UrlToken, VerifyError};
 use crate::sniff::{self, Declared};
 use crate::storage::{ObjectError, SNIFF_HEAD_BYTES};
@@ -54,6 +60,31 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
         )
         .route("/", any(uniform_404))
         .fallback(uniform_404)
+}
+
+/// §5.7 per-IP byte-endpoint gate as an extractor (the R2-B3 shape): it
+/// runs before [`VerifiedByteToken`], so a throttled request answers the
+/// typed 429 with Retry-After and never reaches the signature gate, the
+/// manifest, or the audit log (R2-A4: the reject-audit growth window this
+/// slice closes). The check is ConnectInfo-keyed — per-IP, per §5.7.
+pub(crate) struct ByteIpLimit;
+
+impl FromRequestParts<Arc<AppState>> for ByteIpLimit {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Response> {
+        let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::Internal("missing peer address".into()).into_response())?;
+        state
+            .limiter
+            .check_ip(Surface::Bytes, &addr.ip().to_string(), util::unix_now())
+            .map_err(|retry_after| ApiError::TooManyRequests(retry_after).into_response())?;
+        Ok(Self)
+    }
 }
 
 /// The verified byte request, produced by the R-A2 gate (R2-B3). Carries
@@ -189,6 +220,7 @@ async fn byte_reject_audit(
 /// no-store`; audited.
 async fn get_object(
     State(state): State<Arc<AppState>>,
+    _limit: ByteIpLimit,
     VerifiedByteToken { token, doc_id, ip }: VerifiedByteToken,
 ) -> Response {
     // App-scoped, live-only lookup (§5.2, §2.3): missing, foreign, or
@@ -296,10 +328,23 @@ async fn get_object(
 /// sniff on completion; manifest row created; audited.
 async fn put_object(
     State(state): State<Arc<AppState>>,
+    _limit: ByteIpLimit,
     VerifiedByteToken { token, doc_id, ip }: VerifiedByteToken,
     headers: HeaderMap,
     request: Request,
 ) -> Response {
+    // §5.7: per-subject upload bucket (default 20/min, matching RumaQ's
+    // vault). It runs right after the signature gate — the verified
+    // subject_tag is the key — and before any manifest/object work. A
+    // tripped bucket is a bare typed 429 with Retry-After and writes no
+    // audit row (R2-A4).
+    if let Err(retry_after) = state
+        .limiter
+        .check_upload_subject(&token.subject_tag, util::unix_now())
+    {
+        return ApiError::TooManyRequests(retry_after).into_response();
+    }
+
     // Replay guard: doc_ids are fresh ULIDs minted per authorize (§4.1), so
     // a live-or-deleted row for the id means a replayed URL (the predicate
     // mirrors the PK, R2-A1). Post-gate rejection — distinguishable only to
