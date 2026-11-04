@@ -16,10 +16,14 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::app_auth::{authenticate_app, bearer};
+use crate::audit::{audit, audit_best_effort};
 use crate::byte_endpoints;
+use crate::canonical::valid_canonical_field;
 use crate::config::{AdminToken, Config};
+use crate::documents;
 use crate::error::ApiError;
-use crate::manifest::{AppCredential, AuditEntry, Store, StoreError};
+use crate::manifest::{AppCredential, Store};
 use crate::signing::{Disposition, Method, MintRequest, SignedUrl, Signer};
 use crate::util;
 
@@ -41,9 +45,9 @@ pub struct AppState {
 /// Builds the §6 router. Unauthenticated surface: `GET /v1/healthz` plus the
 /// signed-URL byte endpoints under `/v1/o` (§6 sanctions these; the listener
 /// is loopback-bound and nginx restricts what it forwards, §5.8). The
-/// explicit `/v1/o/` route covers the trailing-slash shape that axum's nest
-/// leaves unrouted, so every `/v1/o/…` shape answers the uniform response
-/// (R2-A3).
+/// explicit trailing-slash routes cover the shapes axum's nest leaves
+/// unrouted, so every `/v1/o/…` and `/v1/documents/…` shape answers the
+/// uniform response (R2-A3).
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/healthz", get(healthz))
@@ -52,8 +56,10 @@ pub fn router(state: AppState) -> Router {
             post(authorize).layer(DefaultBodyLimit::max(AUTHORIZE_BODY_LIMIT)),
         )
         .route("/v1/internal/admin/apps", post(register_app))
+        .nest("/v1/documents", documents::router())
+        .route("/v1/documents/", any(crate::error::uniform_404))
         .nest("/v1/o", byte_endpoints::router())
-        .route("/v1/o/", any(byte_endpoints::uniform_404))
+        .route("/v1/o/", any(crate::error::uniform_404))
         .with_state(Arc::new(state))
 }
 
@@ -280,7 +286,7 @@ async fn authorize_intent(
     };
     let collection = req.collection.as_deref().map(str::trim);
     if let Some(collection) = collection
-        && !crate::signing::valid_canonical_field(collection)
+        && !valid_canonical_field(collection)
     {
         return Err(ApiError::BadRequest("collection is not acceptable".into()));
     }
@@ -365,76 +371,6 @@ pub(crate) fn upload_cap(max_upload_bytes: &Option<i64>, config: &Config) -> u64
         .and_then(|v| u64::try_from(v).ok())
         .filter(|v| *v > 0)
         .unwrap_or(config.max_upload_bytes_default)
-}
-
-/// Resolves the app credential from the bearer secret (§6: Authorization:
-/// Bearer <app secret>). Unknown or revoked → 401 (§2.3).
-async fn authenticate_app(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<AppCredential, ApiError> {
-    let token = bearer(headers).ok_or(ApiError::Unauthorized("missing app token"))?;
-    let secret_hash = util::sha256_hex(token.as_bytes());
-    state
-        .store
-        .find_active_app_by_secret_hash(&secret_hash)
-        .await?
-        .ok_or(ApiError::Unauthorized("invalid app token"))
-}
-
-fn bearer(headers: &HeaderMap) -> Option<String> {
-    let value = headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-    let token = value.strip_prefix("Bearer ")?;
-    if token.is_empty() {
-        None
-    } else {
-        Some(token.to_string())
-    }
-}
-
-/// Appends an audit row (§5.5). Callers that depend on the row — the mint,
-/// per §5.5 fail-closed — propagate the error; everything else wraps this
-/// in [`audit_best_effort`].
-async fn audit(
-    state: &AppState,
-    app_id: Option<&str>,
-    subject_tag: Option<&str>,
-    action: &str,
-    document_id: Option<&str>,
-    ip: Option<&str>,
-    result: &str,
-) -> Result<(), StoreError> {
-    let entry = AuditEntry {
-        node: &state.config.node_id,
-        app_id,
-        subject_tag,
-        action,
-        document_id,
-        ip,
-        result,
-    };
-    state.store.audit(entry).await
-}
-
-/// Best-effort audit write for paths whose outcome is already fixed: a
-/// rejection has already failed closed, and app registration has already
-/// committed its credential by the time its row is written — a lost row is
-/// a warn, never a changed response (§5.5).
-async fn audit_best_effort(
-    state: &AppState,
-    app_id: Option<&str>,
-    subject_tag: Option<&str>,
-    action: &str,
-    document_id: Option<&str>,
-    ip: Option<&str>,
-    result: &str,
-) {
-    if let Err(e) = audit(state, app_id, subject_tag, action, document_id, ip, result).await {
-        tracing::warn!(action, error = %e, "audit write failed");
-    }
 }
 
 /// 256 bits of OS randomness, base64url. The plaintext exists only in the
