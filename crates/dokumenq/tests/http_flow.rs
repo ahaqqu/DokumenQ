@@ -415,8 +415,8 @@ async fn authorize_rejects_single_use_and_malformed_intents() {
     );
 }
 
-/// Test seam: seeds a manifest row directly (document CRUD is a later M1
-/// slice; the store is the only sanctioned writer, AGENTS.md).
+/// Test seam: seeds a manifest row directly (the store is the only
+/// sanctioned writer, AGENTS.md).
 async fn sqlx_insert_document(store: &Store, doc_id: &str, app_id: &str) {
     sqlx::query(
         "INSERT INTO documents (id, app_id, owner_subject, filename, mime, size, sha256, home_node, created_at)

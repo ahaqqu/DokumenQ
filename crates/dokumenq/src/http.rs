@@ -21,6 +21,7 @@ use crate::audit::{audit, audit_best_effort};
 use crate::byte_endpoints;
 use crate::canonical::valid_canonical_field;
 use crate::config::{AdminToken, Config};
+use crate::documents;
 use crate::error::ApiError;
 use crate::manifest::{AppCredential, Store};
 use crate::signing::{Disposition, Method, MintRequest, SignedUrl, Signer};
@@ -44,9 +45,9 @@ pub struct AppState {
 /// Builds the §6 router. Unauthenticated surface: `GET /v1/healthz` plus the
 /// signed-URL byte endpoints under `/v1/o` (§6 sanctions these; the listener
 /// is loopback-bound and nginx restricts what it forwards, §5.8). The
-/// explicit `/v1/o/` route covers the trailing-slash shape that axum's nest
-/// leaves unrouted, so every `/v1/o/…` shape answers the uniform response
-/// (R2-A3).
+/// explicit trailing-slash routes cover the shapes axum's nest leaves
+/// unrouted, so every `/v1/o/…` and `/v1/documents/…` shape answers the
+/// uniform response (R2-A3).
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/healthz", get(healthz))
@@ -55,6 +56,8 @@ pub fn router(state: AppState) -> Router {
             post(authorize).layer(DefaultBodyLimit::max(AUTHORIZE_BODY_LIMIT)),
         )
         .route("/v1/internal/admin/apps", post(register_app))
+        .nest("/v1/documents", documents::router())
+        .route("/v1/documents/", any(crate::error::uniform_404))
         .nest("/v1/o", byte_endpoints::router())
         .route("/v1/o/", any(crate::error::uniform_404))
         .with_state(Arc::new(state))

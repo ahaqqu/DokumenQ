@@ -77,6 +77,55 @@ pub struct DocumentMeta {
     pub filename: String,
 }
 
+/// A live document with its full §3.2 metadata, as needed by the
+/// documents-CRUD endpoints (§6). `owner_subject` is the opaque subject the
+/// calling app owns (§1/§3.2) — the tag for byte-path rows (§2.4 keeps raw
+/// subjects out of signed URLs), the raw subject for app-token upload rows
+/// (a later slice); callers must never copy it into URLs or audit rows
+/// (§5.5 rows carry the subject_tag only).
+#[derive(Debug, Clone, FromRow)]
+pub struct DocumentRecord {
+    pub id: String,
+    pub app_id: String,
+    pub collection: Option<String>,
+    pub owner_subject: String,
+    pub filename: String,
+    pub mime: String,
+    pub size: i64,
+    pub sha256: String,
+    pub home_node: String,
+    pub created_at: i64,
+}
+
+/// Filters for [`Store::list_documents`] (§6: `collection`, `subject`,
+/// `since`, plus the keyset cursor). `subject_raw` and `subject_tag` match
+/// the stored `owner_subject` in either shape it can take — the raw opaque
+/// subject (§3.2, app-token paths) or its derived subject_tag (§2.4, the
+/// byte path only ever holds the tag) — so a list filtered by the subject
+/// an app supplied at authorize finds its documents either way.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListFilter<'a> {
+    pub collection: Option<&'a str>,
+    pub subject_raw: Option<&'a str>,
+    pub subject_tag: Option<&'a str>,
+    /// Inclusive lower bound on `created_at` (unix epoch seconds, §6 `since`).
+    pub since: Option<i64>,
+    /// Exclusive keyset position `(created_at, id)` — the next page starts
+    /// strictly after this row.
+    pub after: Option<(i64, &'a str)>,
+}
+
+/// Outcome of [`Store::soft_delete_document`] (§6): `Deleted` carries the
+/// timestamp that was set; `NotFound` covers unknown, foreign-app, and
+/// already-deleted documents — the caller maps all three to the same
+/// uniform 404, never a distinct "was deleted" body (§2.3, no existence
+/// oracle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoftDeleteOutcome {
+    Deleted { deleted_at: i64 },
+    NotFound,
+}
+
 /// A completed upload to record (§3.2 `documents` + `object_refs`).
 /// `owner_subject` carries the signed-URL subject_tag — the byte path only
 /// ever sees the tag (§2.4 keeps raw subjects out of URLs).
@@ -222,6 +271,142 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?
             .is_some())
+    }
+
+    /// App-scoped lookup of a live document with full §3.2 metadata for the
+    /// documents-CRUD endpoints (§6). Scoped by `app_id` and excluding
+    /// soft-deleted rows for the same reason as [`Store::find_live_document`]
+    /// (§2.3): a foreign app's or deleted document is indistinguishable from
+    /// a missing one.
+    pub async fn find_live_document_record(
+        &self,
+        app_id: &str,
+        doc_id: &str,
+    ) -> Result<Option<DocumentRecord>, StoreError> {
+        Ok(sqlx::query_as::<_, DocumentRecord>(
+            "SELECT id, app_id, collection, owner_subject, filename, mime, size, sha256,
+                    home_node, created_at
+             FROM documents
+             WHERE id = ?1 AND app_id = ?2 AND deleted_at IS NULL",
+        )
+        .bind(doc_id)
+        .bind(app_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Lists the app's live documents for `GET /v1/documents` (§6): oldest
+    /// first, ordered by `(created_at, id)`, keyset-paginated — at most
+    /// `limit` rows strictly after the `filter.after` position. App-scoped
+    /// and soft-delete-hiding (§2.3, §6): a deleted or foreign document is
+    /// never returned. `limit` is caller-bounded; this method passes it
+    /// through untouched.
+    pub async fn list_documents(
+        &self,
+        app_id: &str,
+        filter: ListFilter<'_>,
+        limit: i64,
+    ) -> Result<Vec<DocumentRecord>, StoreError> {
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT id, app_id, collection, owner_subject, filename, mime, size, sha256,
+                    home_node, created_at
+             FROM documents WHERE app_id = ",
+        );
+        qb.push_bind(app_id).push(" AND deleted_at IS NULL");
+        if let Some(collection) = filter.collection {
+            qb.push(" AND collection = ").push_bind(collection);
+        }
+        let mut subject_values: Vec<&str> = Vec::with_capacity(2);
+        if let Some(raw) = filter.subject_raw {
+            subject_values.push(raw);
+        }
+        if let Some(tag) = filter.subject_tag {
+            subject_values.push(tag);
+        }
+        if !subject_values.is_empty() {
+            qb.push(" AND owner_subject IN (");
+            for (i, value) in subject_values.iter().enumerate() {
+                if i > 0 {
+                    qb.push(", ");
+                }
+                qb.push_bind(*value);
+            }
+            qb.push(")");
+        }
+        if let Some(since) = filter.since {
+            qb.push(" AND created_at >= ").push_bind(since);
+        }
+        if let Some((after_created_at, after_id)) = filter.after {
+            qb.push(" AND (created_at > ")
+                .push_bind(after_created_at)
+                .push(" OR (created_at = ")
+                .push_bind(after_created_at)
+                .push(" AND id > ")
+                .push_bind(after_id)
+                .push("))");
+        }
+        qb.push(" ORDER BY created_at ASC, id ASC LIMIT ")
+            .push_bind(limit);
+        Ok(qb
+            .build_query_as::<DocumentRecord>()
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Soft-deletes a document (§6): sets `deleted_at` and writes the §5.5
+    /// audit row in the SAME transaction — §6 pins "audit row written in the
+    /// same transaction; audit outlives the document", so a failed audit
+    /// INSERT rolls the delete back (fail-closed) and a delete can never
+    /// happen unaudited.
+    ///
+    /// Refcount accounting (§3.2): the `object_refs` row SURVIVES the soft
+    /// delete. Refcounted GC counts refs to decide when bytes may be purged;
+    /// during the §9 Q6 grace window the document (live *or* soft-deleted)
+    /// still references its object, so only the later hard-delete drops the
+    /// ref — bytes remain reachable for undo and for sibling documents that
+    /// dedupe to the same sha256.
+    ///
+    /// `NotFound` covers unknown, foreign-app, and already-deleted documents;
+    /// nothing mutates and no audit row is written for an operation that did
+    /// not happen (the caller writes its own best-effort reject row and
+    /// answers the uniform 404, §2.3).
+    pub async fn soft_delete_document(
+        &self,
+        app_id: &str,
+        doc_id: &str,
+        deleted_at: i64,
+        audit: AuditEntry<'_>,
+    ) -> Result<SoftDeleteOutcome, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE documents SET deleted_at = ?1
+             WHERE id = ?2 AND app_id = ?3 AND deleted_at IS NULL",
+        )
+        .bind(deleted_at)
+        .bind(doc_id)
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            // Tx drops → rollback; nothing was mutated.
+            return Ok(SoftDeleteOutcome::NotFound);
+        }
+        sqlx::query(
+            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(util::unix_now())
+        .bind(audit.app_id)
+        .bind(audit.subject_tag)
+        .bind(audit.action)
+        .bind(audit.document_id)
+        .bind(audit.node)
+        .bind(audit.ip)
+        .bind(audit.result)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(SoftDeleteOutcome::Deleted { deleted_at })
     }
 
     /// Per-app upload cap (§2.3: per-app `max_upload_bytes` override wins
@@ -745,6 +930,421 @@ mod tests {
             store.find_app_upload_cap("app_z").await.unwrap(),
             AppUploadCap::Missing,
             "missing credential row is distinguishable from no override"
+        );
+    }
+
+    /// Seeds a document through the sanctioned store path; `sha` must be
+    /// unique per doc unless a dedupe sibling is wanted.
+    async fn seed(store: &Store, doc_id: &str, app_id: &str, subject: &str, created_at: i64) {
+        seed_with(store, doc_id, app_id, subject, created_at, Some("vault")).await;
+    }
+
+    async fn seed_with(
+        store: &Store,
+        doc_id: &str,
+        app_id: &str,
+        subject: &str,
+        created_at: i64,
+        collection: Option<&str>,
+    ) {
+        store
+            .record_upload(
+                NewDocument {
+                    id: doc_id,
+                    app_id,
+                    collection,
+                    owner_subject_tag: subject,
+                    filename: "f.bin",
+                    mime: "application/octet-stream",
+                    size: 3,
+                    sha256: &format!("{:064x}", digest_for(doc_id)),
+                    home_node: "n1",
+                    created_at,
+                },
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some(app_id),
+                    subject_tag: Some(subject),
+                    action: "object.put",
+                    document_id: Some(doc_id),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Deterministic distinct digest per doc_id (tests only).
+    fn digest_for(seed: &str) -> u64 {
+        seed.bytes().fold(0xcbf29ce4u64, |acc, b| {
+            (acc ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+    }
+
+    #[tokio::test]
+    async fn list_documents_scopes_orders_and_paginates() {
+        let (_dir, store) = temp_store().await;
+        seed(&store, "doc3", "app_a", "tag1", 300).await;
+        seed(&store, "doc1", "app_a", "tag1", 100).await;
+        seed(&store, "doc4", "app_b", "tag1", 400).await;
+        seed(&store, "doc2", "app_a", "tag1", 200).await;
+
+        // Oldest first, app-scoped (§2.3), (created_at, id) keyset order.
+        let page = store
+            .list_documents("app_a", ListFilter::default(), 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = page.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["doc1", "doc2", "doc3"]);
+
+        // Keyset pagination: strictly after (200, doc2).
+        let page2 = store
+            .list_documents(
+                "app_a",
+                ListFilter {
+                    after: Some((200, "doc2")),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        let ids2: Vec<&str> = page2.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids2, ["doc3"]);
+        assert_eq!(page2[0].created_at, 300);
+        assert_eq!(page2[0].owner_subject, "tag1", "full §3.2 record");
+
+        // Limit is honored.
+        let one = store
+            .list_documents("app_a", ListFilter::default(), 1)
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_documents_applies_collection_subject_and_since_filters() {
+        let (_dir, store) = temp_store().await;
+        seed(&store, "doc-vault", "app_a", "tag1", 100).await;
+        seed_with(&store, "doc-other", "app_a", "tag1", 200, Some("notes")).await;
+        seed_with(&store, "doc-late", "app_a", "tag2", 300, None).await;
+        seed_with(&store, "doc-early", "app_a", "tag2", 50, None).await;
+
+        let by_collection = store
+            .list_documents(
+                "app_a",
+                ListFilter {
+                    collection: Some("notes"),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            by_collection
+                .iter()
+                .map(|d| d.id.as_str())
+                .collect::<Vec<_>>(),
+            ["doc-other"]
+        );
+
+        // §6 `subject` filter matches owner_subject in either shape: the
+        // tag form and the raw form.
+        let by_tag = store
+            .list_documents(
+                "app_a",
+                ListFilter {
+                    subject_raw: Some("tag2"),
+                    subject_tag: Some("other-tag"),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            by_tag.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["doc-early", "doc-late"],
+            "either stored shape matches"
+        );
+        let by_raw = store
+            .list_documents(
+                "app_a",
+                ListFilter {
+                    subject_raw: Some("raw-subject"),
+                    subject_tag: Some("tag2"),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            by_raw.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["doc-early", "doc-late"]
+        );
+        let no_subject_match = store
+            .list_documents(
+                "app_a",
+                ListFilter {
+                    subject_raw: Some("whoever"),
+                    subject_tag: Some("whoever-tag"),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(no_subject_match.is_empty());
+
+        // §6 `since` is an inclusive lower bound on created_at.
+        let since = store
+            .list_documents(
+                "app_a",
+                ListFilter {
+                    since: Some(200),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            since.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["doc-other", "doc-late"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_documents_hides_soft_deleted_rows() {
+        let (_dir, store) = temp_store().await;
+        seed(&store, "doc1", "app_a", "tag1", 100).await;
+        seed(&store, "doc2", "app_a", "tag1", 200).await;
+        sqlx::query("UPDATE documents SET deleted_at = 250 WHERE id = 'doc1'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let page = store
+            .list_documents("app_a", ListFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["doc2"]
+        );
+    }
+
+    /// §6 DELETE: sets deleted_at, audit row in the same transaction; every
+    /// later lookup treats the document as nonexistent; object_refs rows
+    /// survive (refcount basis for GC, §3.2 — bytes stay reachable during
+    /// the §9 Q6 grace window); the doc_id stays taken (R2-A1).
+    #[tokio::test]
+    async fn soft_delete_hides_document_keeps_refs_and_audits() {
+        let (_dir, store) = temp_store().await;
+        seed(&store, "doc1", "app_a", "tag1", 100).await;
+
+        let outcome = store
+            .soft_delete_document(
+                "app_a",
+                "doc1",
+                2_000,
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some("app_a"),
+                    subject_tag: Some("tag1"),
+                    action: "document.delete",
+                    document_id: Some("doc1"),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, SoftDeleteOutcome::Deleted { deleted_at: 2_000 });
+
+        let deleted_at: Option<i64> =
+            sqlx::query("SELECT deleted_at FROM documents WHERE id = 'doc1'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+                .get("deleted_at");
+        assert_eq!(deleted_at, Some(2_000));
+        assert!(
+            store
+                .find_live_document("app_a", "doc1")
+                .await
+                .unwrap()
+                .is_none(),
+            "later GET/list treat the doc as nonexistent (§6)"
+        );
+        assert!(
+            store
+                .find_live_document_record("app_a", "doc1")
+                .await
+                .unwrap()
+                .is_none(),
+            "CRUD lookups hide soft-deleted rows"
+        );
+        // §6: audit row written in the same transaction.
+        assert_eq!(
+            store.audit_action_count("document.delete").await.unwrap(),
+            1
+        );
+        // §3.2: refs survive soft delete — GC counts them; id stays taken.
+        let refs: i64 =
+            sqlx::query("SELECT COUNT(*) AS n FROM object_refs WHERE document_id = 'doc1'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+                .get("n");
+        assert_eq!(refs, 1, "object_refs rows survive soft delete (§3.2)");
+        assert!(
+            store.document_id_taken("doc1").await.unwrap(),
+            "id stays taken (R2-A1)"
+        );
+
+        // Already-deleted, foreign-app, and unknown ids are all NotFound —
+        // nothing mutates, no success audit row.
+        for (app, doc) in [("app_a", "doc1"), ("app_b", "doc1"), ("app_a", "nope")] {
+            let outcome = store
+                .soft_delete_document(
+                    app,
+                    doc,
+                    3_000,
+                    AuditEntry {
+                        node: "n1",
+                        app_id: Some(app),
+                        subject_tag: None,
+                        action: "document.delete",
+                        document_id: Some(doc),
+                        ip: Some("127.0.0.1"),
+                        result: "ok",
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome, SoftDeleteOutcome::NotFound, "{app}/{doc}");
+        }
+        assert_eq!(
+            store.audit_action_count("document.delete").await.unwrap(),
+            1,
+            "no new success rows for operations that did not happen"
+        );
+        let deleted_at: Option<i64> =
+            sqlx::query("SELECT deleted_at FROM documents WHERE id = 'doc1'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+                .get("deleted_at");
+        assert_eq!(deleted_at, Some(2_000), "first delete timestamp wins");
+    }
+
+    /// §6 fail-closed: a failed audit INSERT rolls the delete back — the
+    /// document stays live, no unaudited removal.
+    #[tokio::test]
+    async fn soft_delete_rolls_back_when_audit_fails() {
+        let (_dir, store) = temp_store().await;
+        seed(&store, "doc1", "app_a", "tag1", 100).await;
+        sqlx::query("DROP TABLE audit_log")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let err = store
+            .soft_delete_document(
+                "app_a",
+                "doc1",
+                2_000,
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some("app_a"),
+                    subject_tag: Some("tag1"),
+                    action: "document.delete",
+                    document_id: Some("doc1"),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Query(_)));
+
+        let deleted_at: Option<i64> =
+            sqlx::query("SELECT deleted_at FROM documents WHERE id = 'doc1'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+                .get("deleted_at");
+        assert_eq!(deleted_at, None, "the delete must roll back with the audit");
+    }
+
+    /// Dedupe interlock (§3.2): a soft-deleted document's object must stay
+    /// referenced while a live sibling shares the same sha256.
+    #[tokio::test]
+    async fn soft_delete_keeps_shared_object_referenced() {
+        let (_dir, store) = temp_store().await;
+        let sha = "e".repeat(64);
+        for (doc, app) in [("doc1", "app_a"), ("doc2", "app_a")] {
+            store
+                .record_upload(
+                    NewDocument {
+                        id: doc,
+                        app_id: app,
+                        collection: None,
+                        owner_subject_tag: "tag1",
+                        filename: "f.bin",
+                        mime: "application/octet-stream",
+                        size: 3,
+                        sha256: &sha,
+                        home_node: "n1",
+                        created_at: 1_000,
+                    },
+                    AuditEntry {
+                        node: "n1",
+                        app_id: Some(app),
+                        subject_tag: Some("tag1"),
+                        action: "object.put",
+                        document_id: Some(doc),
+                        ip: Some("127.0.0.1"),
+                        result: "ok",
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .soft_delete_document(
+                "app_a",
+                "doc1",
+                2_000,
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some("app_a"),
+                    subject_tag: None,
+                    action: "document.delete",
+                    document_id: Some("doc1"),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+        let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs WHERE sha256 = ?1")
+            .bind(&sha)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(refs, 2, "refs count live AND soft-deleted documents");
+        assert!(
+            store
+                .find_live_document("app_a", "doc2")
+                .await
+                .unwrap()
+                .is_some(),
+            "the live sibling still resolves"
         );
     }
 }

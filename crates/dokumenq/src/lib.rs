@@ -8,6 +8,7 @@ mod audit;
 mod byte_endpoints;
 mod canonical;
 pub mod config;
+mod documents;
 pub mod error;
 pub mod http;
 pub mod manifest;
