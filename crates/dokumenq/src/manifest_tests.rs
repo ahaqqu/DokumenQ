@@ -5,7 +5,7 @@
 
 use super::*;
 
-async fn temp_store() -> (tempfile::TempDir, Store) {
+pub(super) async fn temp_store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("manifest").join("dokumenq.db");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -145,7 +145,8 @@ async fn live_document_lookup_is_app_scoped_and_hides_deletions() {
                 id: "doc1",
                 app_id: "app_a",
                 collection: Some("vault"),
-                owner_subject_tag: "tag1",
+                owner_subject: "tag1",
+                owner_subject_kind: SubjectKind::SubjectTag,
                 filename: "f.txt",
                 mime: "text/plain",
                 size: 3,
@@ -209,7 +210,8 @@ async fn record_upload_commits_documents_refs_and_audit_atomically() {
                 id: "doc1",
                 app_id: "app_a",
                 collection: None,
-                owner_subject_tag: "tag1",
+                owner_subject: "tag1",
+                owner_subject_kind: SubjectKind::SubjectTag,
                 filename: "f.bin",
                 mime: "application/octet-stream",
                 size: 10,
@@ -267,7 +269,8 @@ async fn record_upload_maps_a_pk_collision_to_a_typed_duplicate() {
         id: "doc1",
         app_id: "app_a",
         collection: None,
-        owner_subject_tag: "tag1",
+        owner_subject: "tag1",
+        owner_subject_kind: SubjectKind::SubjectTag,
         filename: "f.bin",
         mime: "application/octet-stream",
         size: 4,
@@ -343,7 +346,8 @@ async fn record_upload_rolls_back_when_audit_fails() {
                 id: "doc1",
                 app_id: "app_a",
                 collection: None,
-                owner_subject_tag: "tag1",
+                owner_subject: "tag1",
+                owner_subject_kind: SubjectKind::SubjectTag,
                 filename: "f.bin",
                 mime: "application/octet-stream",
                 size: 1,
@@ -403,7 +407,8 @@ async fn upload_cap_lookup_ignores_revocation() {
 }
 
 /// Seeds a document through the sanctioned store path; `sha` must be
-/// unique per doc unless a dedupe sibling is wanted.
+/// unique per doc unless a dedupe sibling is wanted. Seeds the byte-path
+/// subject shape (subject_tag, §2.4) — the shape every pre-slice row has.
 async fn seed(store: &Store, doc_id: &str, app_id: &str, subject: &str, created_at: i64) {
     seed_with(store, doc_id, app_id, subject, created_at, Some("vault")).await;
 }
@@ -416,13 +421,36 @@ async fn seed_with(
     created_at: i64,
     collection: Option<&str>,
 ) {
+    seed_kind(
+        store,
+        doc_id,
+        app_id,
+        subject,
+        SubjectKind::SubjectTag,
+        created_at,
+        collection,
+    )
+    .await;
+}
+
+/// Seeds with an explicit subject shape (R3-A1 write-time disambiguation).
+async fn seed_kind(
+    store: &Store,
+    doc_id: &str,
+    app_id: &str,
+    subject: &str,
+    kind: SubjectKind,
+    created_at: i64,
+    collection: Option<&str>,
+) {
     store
         .record_upload(
             NewDocument {
                 id: doc_id,
                 app_id,
                 collection,
-                owner_subject_tag: subject,
+                owner_subject: subject,
+                owner_subject_kind: kind,
                 filename: "f.bin",
                 mime: "application/octet-stream",
                 size: 3,
@@ -445,7 +473,7 @@ async fn seed_with(
 }
 
 /// Deterministic distinct digest per doc_id (tests only).
-fn digest_for(seed: &str) -> u64 {
+pub(super) fn digest_for(seed: &str) -> u64 {
     seed.bytes().fold(0xcbf29ce4u64, |acc, b| {
         (acc ^ u64::from(b)).wrapping_mul(0x100000001b3)
     })
@@ -519,14 +547,16 @@ async fn list_documents_applies_collection_subject_and_since_filters() {
         ["doc-other"]
     );
 
-    // §6 `subject` filter matches owner_subject in either shape: the
-    // tag form and the raw form.
+    // §6 `subject` filter is kind-exact (R3-A1 write-time adjudication):
+    // the caller supplies the app's subject (raw clause) and its derived
+    // tag (subject_tag clause); each clause only matches rows stored in
+    // THAT shape. The seeds are tag-kind (byte-path shape).
     let by_tag = store
         .list_documents(
             "app_a",
             ListFilter {
-                subject_raw: Some("tag2"),
-                subject_tag: Some("other-tag"),
+                subject_raw: Some("nobody-raw"),
+                subject_tag: Some("tag2"),
                 ..Default::default()
             },
             10,
@@ -536,13 +566,26 @@ async fn list_documents_applies_collection_subject_and_since_filters() {
     assert_eq!(
         by_tag.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
         ["doc-early", "doc-late"],
-        "either stored shape matches"
+        "tag-kind rows match the subject_tag clause"
     );
-    let by_raw = store
+
+    // A raw-kind row stored under a value that equals a tag-kind value does
+    // NOT alias it: each clause matches only its own kind.
+    seed_kind(
+        &store,
+        "doc-raw",
+        "app_a",
+        "tag2",
+        SubjectKind::Raw,
+        400,
+        None,
+    )
+    .await;
+    let both_clauses = store
         .list_documents(
             "app_a",
             ListFilter {
-                subject_raw: Some("raw-subject"),
+                subject_raw: Some("tag2"),
                 subject_tag: Some("tag2"),
                 ..Default::default()
             },
@@ -551,9 +594,31 @@ async fn list_documents_applies_collection_subject_and_since_filters() {
         .await
         .unwrap();
     assert_eq!(
-        by_raw.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
-        ["doc-early", "doc-late"]
+        both_clauses
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        ["doc-early", "doc-late", "doc-raw"],
+        "the raw-kind row matches via the raw clause, tag rows via the tag clause"
     );
+    let raw_only = store
+        .list_documents(
+            "app_a",
+            ListFilter {
+                subject_raw: Some("tag2"),
+                subject_tag: Some("never-issued-tag"),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_only.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["doc-raw"],
+        "a raw subject mimicking a tag value never aliases tag-kind rows"
+    );
+
     let no_subject_match = store
         .list_documents(
             "app_a",
@@ -582,7 +647,8 @@ async fn list_documents_applies_collection_subject_and_since_filters() {
         .unwrap();
     assert_eq!(
         since.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
-        ["doc-other", "doc-late"]
+        ["doc-other", "doc-late", "doc-raw"],
+        "includes the raw-kind row seeded above (created_at 400)"
     );
 }
 
@@ -758,7 +824,8 @@ async fn soft_delete_keeps_shared_object_referenced() {
                     id: doc,
                     app_id: app,
                     collection: None,
-                    owner_subject_tag: "tag1",
+                    owner_subject: "tag1",
+                    owner_subject_kind: SubjectKind::SubjectTag,
                     filename: "f.bin",
                     mime: "application/octet-stream",
                     size: 3,

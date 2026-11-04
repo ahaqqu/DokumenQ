@@ -11,7 +11,13 @@
 //!   signature gate.
 //! - Signed PUT: per-subject upload bucket (default 20/min, matching
 //!   RumaQ's vault), checked after the signature gate — the subject_tag
-//!   only exists on a verified URL.
+//!   only exists on a verified URL. The app-token upload
+//!   (`PUT /v1/documents`, §6) draws the same bucket kind: keyed on
+//!   `(app_id, subject_tag)`, one per-subject budget across BOTH upload
+//!   paths within an app — subjects are app-owned opaque strings (§1), so
+//!   the same string in two apps is two subjects and must not share a
+//!   budget (R5-A3: a global tag key would let one tenant throttle
+//!   another through a guessable identifier).
 //! - Documents CRUD: the same pre-auth per-IP bucket. §5.7 does not name
 //!   this surface, but R2-A4 (issue #5) is exactly its unbounded
 //!   reject-audit growth per unauthenticated request; bounded audit is the
@@ -59,13 +65,16 @@ pub(crate) enum Surface {
 }
 
 /// One key in the bucket map. Variants are the §5.7 bucket kinds; the inner
-/// string is the bucket identity within its kind (peer IP, `app_id`,
-/// `subject_tag`).
+/// strings are the bucket identity within its kind (peer IP, `app_id`,
+/// `(app_id, subject_tag)`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum BucketKey {
     Ip(Surface, String),
     AuthorizeApp(String),
-    UploadSubject(String),
+    /// Per-subject upload budget, scoped by app: subjects are app-owned
+    /// opaque strings (§1), so the tag alone would couple tenants whose
+    /// subjects coincide (R5-A3).
+    UploadSubject(String, String),
 }
 
 /// Token bucket (§5.7): `capacity` tokens of burst, refilling continuously
@@ -277,12 +286,20 @@ impl RateLimiter {
         )
     }
 
-    /// §5.7 per-subject upload bucket on the signed PUT path (default
-    /// 20/min, matching RumaQ's vault). Checked after the signature gate —
-    /// the verified `subject_tag` is the key.
-    pub(crate) fn check_upload_subject(&self, subject_tag: &str, now: i64) -> Result<(), u64> {
+    /// §5.7 per-subject upload bucket (default 20/min, matching RumaQ's
+    /// vault), shared by the signed PUT path (checked after the signature
+    /// gate — the verified `subject_tag` is the key) and the app-token
+    /// upload (checked after the subject is verified). Keyed on
+    /// `(app_id, subject_tag)`: one per-subject budget across BOTH upload
+    /// paths within an app, never across apps (R5-A3).
+    pub(crate) fn check_upload_subject(
+        &self,
+        app_id: &str,
+        subject_tag: &str,
+        now: i64,
+    ) -> Result<(), u64> {
         self.take(
-            BucketKey::UploadSubject(subject_tag.to_string()),
+            BucketKey::UploadSubject(app_id.to_string(), subject_tag.to_string()),
             self.limits.upload_subject_per_min,
             now,
         )
@@ -393,10 +410,16 @@ mod tests {
         // Per-subject isolation, and the subject bucket is distinct from the
         // authorize-app bucket even for identical strings.
         let limiter = new_limiter(100, 100, 1, 1024);
-        assert_eq!(limiter.check_upload_subject("tag1", now), Ok(()));
-        assert!(limiter.check_upload_subject("tag1", now).is_err());
-        assert_eq!(limiter.check_upload_subject("tag2", now), Ok(()));
+        assert_eq!(limiter.check_upload_subject("app_a", "tag1", now), Ok(()));
+        assert!(limiter.check_upload_subject("app_a", "tag1", now).is_err());
+        assert_eq!(limiter.check_upload_subject("app_a", "tag2", now), Ok(()));
         assert_eq!(limiter.check_authorize_app("tag1", now), Ok(()));
+
+        // R5-A3: the per-subject budget is app-scoped — the same subject
+        // string in another app draws its OWN bucket (no cross-tenant
+        // interference through a guessable subject).
+        assert_eq!(limiter.check_upload_subject("app_b", "tag1", now), Ok(()));
+        assert!(limiter.check_upload_subject("app_b", "tag1", now).is_err());
     }
 
     /// The tracked-bucket set is capped: flooding distinct keys evicts the

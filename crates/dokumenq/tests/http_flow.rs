@@ -445,3 +445,124 @@ async fn healthz_degrades_when_data_root_vanishes() {
     assert_eq!(body["status"], "degraded");
     assert_eq!(body["checks"]["data_root"], false);
 }
+
+// ---------------------------------------------------------------------------
+// The serve loop (R5-A1): hyper-util connections with ConnectInfo per socket
+// and the pinned header-read timeout.
+// ---------------------------------------------------------------------------
+
+/// Builds an AppState whose listener binds a specific port (the serve-loop
+/// smoke test needs to know the port; `0` is unobservable).
+async fn state_with_listen(addr: &str) -> (tempfile::TempDir, AppState) {
+    let dir = tempfile::tempdir().unwrap();
+    let data_root: PathBuf = dir.path().join("root");
+    std::fs::create_dir_all(data_root.join("data")).unwrap();
+    std::fs::create_dir_all(data_root.join("manifest")).unwrap();
+
+    let config = Config {
+        data_root: data_root.clone(),
+        node_id: "node-test".into(),
+        registry_path: data_root.join("config").join("registry.json"),
+        signing_secret_file: data_root.join("config").join("secrets").join("signing.key"),
+        admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
+        base_url: "https://dokumenq.ahaqqu.com".into(),
+        listen_addr: addr.parse().unwrap(),
+        max_upload_bytes_default: 1_000,
+        signed_url_ttl_max: TTL_MAX_HARD_CAP_SECS,
+        gc_grace_days: 30,
+        log_level: "info".into(),
+        rate_limits: RateLimitConfig::default(),
+    };
+    config.ensure_dirs().unwrap();
+
+    let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
+    let signer = Signer::new(
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        config.node_id.clone(),
+        config.base_url.clone(),
+        config.signed_url_ttl_max,
+    );
+    let state = AppState {
+        config: Arc::new(config),
+        store,
+        signer,
+        admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
+        objects: ObjectStore::new(&data_root),
+        limiter: Arc::new(RateLimiter::new(RateLimitConfig::default())),
+    };
+    (dir, state)
+}
+
+/// The serve loop serves real HTTP: healthz answers over a raw socket, the
+/// ConnectInfo extension reaches the handlers (the admin gate's loopback
+/// check runs — a missing ConnectInfo would fail the extractor, not 401),
+/// and shutdown terminates cleanly.
+#[tokio::test]
+async fn serve_loop_serves_requests_and_shuts_down() {
+    // Reserve a port so the test knows where to connect.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let (_dir, state) = state_with_listen(&format!("127.0.0.1:{port}")).await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(dokumenq::http::serve(state, async move {
+        let _ = shutdown_rx.await;
+    }));
+
+    // Connect with retries — serve binds inside its own task.
+    let mut stream = loop {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(s) => break s,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+        }
+    };
+
+    // healthz: the response body proves the full stack (parse → route →
+    // store readiness → serialize → write).
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream
+        .write_all(b"GET /v1/healthz HTTP/1.1\r\nhost: dokumenq.test\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let response = String::from_utf8_lossy(&buf);
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK"),
+        "healthz over the serve loop: {response}"
+    );
+    assert!(response.contains("\"status\":\"ok\""), "{response}");
+
+    // ConnectInfo reaches the handler: the admin gate reads the peer from
+    // ConnectInfo and answers its token check (401 for a wrong token) —
+    // a missing ConnectInfo would fail the extractor with a 500 instead.
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let request = concat!(
+        "POST /v1/internal/admin/apps HTTP/1.1\r\n",
+        "host: dokumenq.test\r\n",
+        "authorization: Bearer wrong-token\r\n",
+        "content-length: 2\r\n",
+        "connection: close\r\n",
+        "\r\n",
+        "{}",
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let response = String::from_utf8_lossy(&buf);
+    assert!(
+        response.starts_with("HTTP/1.1 401 Unauthorized"),
+        "the admin gate answered through ConnectInfo: {response}"
+    );
+
+    // Shutdown: dropping the sender resolves the serve future.
+    drop(shutdown_tx);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("serve must terminate on shutdown")
+        .unwrap();
+    assert!(result.is_ok());
+}

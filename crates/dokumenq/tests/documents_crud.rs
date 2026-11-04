@@ -19,7 +19,7 @@ use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
 use dokumenq::http::{AppState, router};
-use dokumenq::manifest::{AuditEntry, NewDocument, Store};
+use dokumenq::manifest::{AuditEntry, NewDocument, Store, SubjectKind};
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Method, Signer, SigningKey, UrlToken};
 use dokumenq::storage::ObjectStore;
@@ -161,6 +161,10 @@ async fn register_app(ta: &TestApp) -> (String, String) {
 struct SeedDoc<'a> {
     id: &'a str,
     subject: &'a str,
+    /// Which shape `owner_subject` carries (R3-A1 write-time
+    /// disambiguation): SubjectTag mirrors the byte path, Raw mirrors the
+    /// app-token upload.
+    kind: SubjectKind,
     collection: Option<&'a str>,
     created_at: i64,
     filename: &'a str,
@@ -173,7 +177,8 @@ async fn seed_document(ta: &TestApp, app_id: &str, s: SeedDoc<'_>) {
                 id: s.id,
                 app_id,
                 collection: s.collection,
-                owner_subject_tag: s.subject,
+                owner_subject: s.subject,
+                owner_subject_kind: s.kind,
                 filename: s.filename,
                 mime: "application/pdf",
                 size: 7,
@@ -209,6 +214,7 @@ async fn crud_requires_a_valid_app_token() {
         SeedDoc {
             id: "doc-auth",
             subject: "tag1",
+            kind: SubjectKind::SubjectTag,
             collection: Some("vault"),
             created_at: 100,
             filename: "f.pdf",
@@ -271,6 +277,7 @@ async fn get_metadata_returns_the_design_fields() {
         SeedDoc {
             id: "doc-meta",
             subject: &tag,
+            kind: SubjectKind::SubjectTag,
             collection: Some("vault"),
             created_at: 1_234,
             filename: "report.pdf",
@@ -320,6 +327,7 @@ async fn get_metadata_404s_uniformly_across_failure_classes() {
         SeedDoc {
             id: "doc-mine",
             subject: "tag1",
+            kind: SubjectKind::SubjectTag,
             collection: None,
             created_at: 100,
             filename: "f.pdf",
@@ -377,6 +385,7 @@ async fn get_fails_closed_when_the_audit_write_fails() {
         SeedDoc {
             id: "doc-x",
             subject: "tag1",
+            kind: SubjectKind::SubjectTag,
             collection: None,
             created_at: 100,
             filename: "f.pdf",
@@ -411,6 +420,7 @@ async fn delete_is_soft_and_the_document_disappears_everywhere() {
         SeedDoc {
             id: "doc-gone",
             subject: "tag1",
+            kind: SubjectKind::SubjectTag,
             collection: Some("vault"),
             created_at: 100,
             filename: "f.pdf",
@@ -423,6 +433,7 @@ async fn delete_is_soft_and_the_document_disappears_everywhere() {
         SeedDoc {
             id: "doc-stays",
             subject: "tag1",
+            kind: SubjectKind::SubjectTag,
             collection: Some("vault"),
             created_at: 200,
             filename: "f.pdf",
@@ -498,14 +509,16 @@ async fn delete_is_soft_and_the_document_disappears_everywhere() {
 async fn delete_audit_row_carries_the_subject_tag_not_the_raw_subject() {
     let ta = setup().await;
     let (app_id, secret) = register_app(&ta).await;
-    // Seed with a RAW (non-tag-shaped) owner subject: the derivation must
-    // HMAC it, never copy it (§5.5, A1 pattern).
+    // Seed a RAW owner_subject (kind 'raw', the app-token upload shape):
+    // the derivation must HMAC it, never copy it (§5.5, A1 pattern; the
+    // kind column makes the shape exact, R3-A1).
     seed_document(
         &ta,
         &app_id,
         SeedDoc {
             id: "doc-d",
             subject: "household:1",
+            kind: SubjectKind::Raw,
             collection: None,
             created_at: 100,
             filename: "f.pdf",
@@ -537,6 +550,7 @@ async fn delete_fails_closed_when_the_audit_write_fails() {
         SeedDoc {
             id: "doc-y",
             subject: "tag1",
+            kind: SubjectKind::SubjectTag,
             collection: None,
             created_at: 100,
             filename: "f.pdf",
@@ -582,6 +596,7 @@ async fn list_is_app_scoped_paginates_and_filters() {
             SeedDoc {
                 id,
                 subject,
+                kind: SubjectKind::SubjectTag,
                 collection,
                 created_at,
                 filename: "f.pdf",
@@ -652,9 +667,59 @@ async fn list_is_app_scoped_paginates_and_filters() {
         "padded filter trims like authorize"
     );
 
-    // The seeded rows store the tag form; the filter takes the raw subject
-    // and matches anyway (ListFilter matches both shapes, §3.2/§6).
-    let res = request(&ta, "GET", "/v1/documents?subject=tag1", Some(&secret)).await;
+    // §6 `subject` filter, kind-exact (R3-A1 write-time adjudication): the
+    // app filters by ITS subject; the server matches that subject's raw
+    // rows (kind 'raw') AND its byte-path rows via the derived tag (kind
+    // 'subject_tag'). Seed both shapes for one subject.
+    let subject = "household:9";
+    let tag = ta.signer.subject_tag(subject);
+    ta.store
+        .record_upload(
+            NewDocument {
+                id: "doc-tag",
+                app_id: &app_id,
+                collection: None,
+                owner_subject: &tag,
+                owner_subject_kind: SubjectKind::SubjectTag,
+                filename: "f.pdf",
+                mime: "application/pdf",
+                size: 7,
+                sha256: &util::sha256_hex(b"doc-tag"),
+                home_node: "node-test",
+                created_at: 500,
+            },
+            AuditEntry {
+                node: "node-test",
+                app_id: Some(&app_id),
+                subject_tag: Some(&tag),
+                action: "object.put",
+                document_id: Some("doc-tag"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+    seed_document(
+        &ta,
+        &app_id,
+        SeedDoc {
+            id: "doc-raw",
+            subject,
+            kind: SubjectKind::Raw,
+            collection: None,
+            created_at: 600,
+            filename: "f.pdf",
+        },
+    )
+    .await;
+    let res = request(
+        &ta,
+        "GET",
+        "/v1/documents?subject=household%3A9",
+        Some(&secret),
+    )
+    .await;
     let body = body_json(res).await;
     let ids: Vec<&str> = body["documents"]
         .as_array()
@@ -662,7 +727,21 @@ async fn list_is_app_scoped_paginates_and_filters() {
         .iter()
         .map(|d| d["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["doc-a", "doc-c"]);
+    assert_eq!(
+        ids,
+        ["doc-tag", "doc-raw"],
+        "one subject, found across both stored shapes"
+    );
+
+    // The either-shape IN match is gone: a subject value that only equals
+    // another row's stored tag value does not alias it — the filter matches
+    // the subject's own raw rows and its own tag rows only.
+    let res = request(&ta, "GET", "/v1/documents?subject=tag1", Some(&secret)).await;
+    let body = body_json(res).await;
+    assert!(
+        body["documents"].as_array().unwrap().is_empty(),
+        "a subject value never aliases rows stored under a different subject's tag"
+    );
 
     let res = request(&ta, "GET", "/v1/documents?since=200", Some(&secret)).await;
     let body = body_json(res).await;
@@ -672,7 +751,7 @@ async fn list_is_app_scoped_paginates_and_filters() {
         .iter()
         .map(|d| d["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["doc-b", "doc-c", "doc-d"]);
+    assert_eq!(ids, ["doc-b", "doc-c", "doc-d", "doc-tag", "doc-raw"]);
 
     // Cursor pagination: walk with limit=2, no duplicates, ends exhausted.
     let mut seen: Vec<String> = Vec::new();
@@ -693,7 +772,10 @@ async fn list_is_app_scoped_paginates_and_filters() {
             None => break,
         }
     }
-    assert_eq!(seen, ["doc-a", "doc-b", "doc-c", "doc-d"]);
+    assert_eq!(
+        seen,
+        ["doc-a", "doc-b", "doc-c", "doc-d", "doc-tag", "doc-raw"]
+    );
 }
 
 /// R3-A2: the cursor is position-only — replaying app A's cursor with app
@@ -714,6 +796,7 @@ async fn cross_app_cursor_replay_stays_app_scoped() {
             SeedDoc {
                 id,
                 subject: "tag-a",
+                kind: SubjectKind::SubjectTag,
                 collection: None,
                 created_at,
                 filename: "a.pdf",
@@ -728,6 +811,7 @@ async fn cross_app_cursor_replay_stays_app_scoped() {
         SeedDoc {
             id: "b-1",
             subject: "tag-b",
+            kind: SubjectKind::SubjectTag,
             collection: None,
             created_at: 150,
             filename: "b.pdf",
@@ -776,6 +860,7 @@ async fn list_subject_filter_matches_byte_path_subject_tags() {
         SeedDoc {
             id: "doc-tagged",
             subject: &tag,
+            kind: SubjectKind::SubjectTag,
             collection: None,
             created_at: 100,
             filename: "f.pdf",
