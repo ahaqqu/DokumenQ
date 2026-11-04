@@ -23,6 +23,12 @@ pub enum StoreError {
     Open(String),
     #[error("manifest migration failed: {0}")]
     Migrate(String),
+    /// A `documents.id` primary-key collision inside [`Store::record_upload`]
+    /// (R2-A1): the replay guard checked before the transaction cannot close
+    /// the interleaving where two concurrent uploads of the same doc_id both
+    /// pass it. Mapped to a typed conflict by the caller — never a 500.
+    #[error("document id already taken")]
+    DuplicateDocument,
     #[error("manifest query failed: {0}")]
     Query(String),
 }
@@ -200,19 +206,22 @@ impl Store {
         .await?)
     }
 
-    /// Whether any live document already uses this doc_id, regardless of
-    /// app (doc_id is the global primary key). Guards the signed-PUT path
-    /// against replayed URLs: a second upload for the same id must be
-    /// rejected, never silently overwrite the first (§2.4 mints fresh ULIDs
-    /// per authorize, so a duplicate is a replay).
+    /// Whether any document — live *or* soft-deleted — already uses this
+    /// doc_id, regardless of app (doc_id is the global primary key, so the
+    /// predicate mirrors the PK exactly: soft-deleted rows keep the id
+    /// reserved; R2-A1). Guards the signed-PUT path against replayed URLs:
+    /// a second upload for the same id must be rejected, never silently
+    /// overwrite the first (§2.4 mints fresh ULIDs per authorize, so a
+    /// duplicate is a replay). The check is advisory — the authoritative
+    /// enforcement is the PK, mapped by [`Store::record_upload`] to
+    /// [`StoreError::DuplicateDocument`] for the concurrent interleaving
+    /// this pre-check cannot close.
     pub async fn document_id_taken(&self, doc_id: &str) -> Result<bool, StoreError> {
-        Ok(
-            sqlx::query("SELECT 1 FROM documents WHERE id = ?1 AND deleted_at IS NULL")
-                .bind(doc_id)
-                .fetch_optional(&self.pool)
-                .await?
-                .is_some(),
-        )
+        Ok(sqlx::query("SELECT 1 FROM documents WHERE id = ?1")
+            .bind(doc_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
     }
 
     /// Per-app upload cap (§2.3: per-app `max_upload_bytes` override wins
@@ -236,13 +245,22 @@ impl Store {
     /// (refcount by sha256 — §3.2) and the §5.5 audit row commit in one
     /// transaction, so an upload can never be manifested without its audit
     /// row (§5.5 fail-closed, mirroring the mint rule from PR #6 A2).
+    ///
+    /// The `documents.id` primary key is the authoritative replay guard
+    /// (R2-A1): two concurrent uploads of the same doc_id can both pass the
+    /// advisory [`Store::document_id_taken`] pre-check, so the PK violation
+    /// of the loser is mapped to [`StoreError::DuplicateDocument`] — the
+    /// caller turns it into the typed conflict (409) with its own audit row,
+    /// never a 500. Any other unique violation is impossible here: the
+    /// `documents` insert runs first and the remaining tables carry no
+    /// unique constraint the two inserts could collide on.
     pub async fn record_upload(
         &self,
         doc: NewDocument<'_>,
         audit: AuditEntry<'_>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO documents (id, app_id, collection, owner_subject, filename, mime, size,
                                    sha256, home_node, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -258,7 +276,16 @@ impl Store {
         .bind(doc.home_node)
         .bind(doc.created_at)
         .execute(&mut *tx)
-        .await?;
+        .await;
+        if let Err(e) = &result
+            && e.as_database_error()
+                .is_some_and(|db| db.is_unique_violation())
+        {
+            // Typed replay outcome (R2-A1): the tx rolls back on return, the
+            // caller reports the conflict and writes the loser's audit row.
+            return Err(StoreError::DuplicateDocument);
+        }
+        result.map_err(StoreError::from)?;
         sqlx::query("INSERT INTO object_refs (app_id, document_id, sha256) VALUES (?1, ?2, ?3)")
             .bind(doc.app_id)
             .bind(doc.id)
@@ -572,6 +599,79 @@ mod tests {
         assert_eq!(collection, None);
         assert!(store.document_id_taken("doc1").await.unwrap());
         assert!(!store.document_id_taken("doc2").await.unwrap());
+    }
+
+    /// R2-A1: the documents PK is the authoritative replay guard — a second
+    /// record for the same doc_id (even after soft-delete) maps to the typed
+    /// [`StoreError::DuplicateDocument`], and the loser's partial writes roll
+    /// back so the winner's row stays untouched.
+    #[tokio::test]
+    async fn record_upload_maps_a_pk_collision_to_a_typed_duplicate() {
+        let (_dir, store) = temp_store().await;
+        let sha = "d".repeat(64);
+        let doc = NewDocument {
+            id: "doc1",
+            app_id: "app_a",
+            collection: None,
+            owner_subject_tag: "tag1",
+            filename: "f.bin",
+            mime: "application/octet-stream",
+            size: 4,
+            sha256: &sha,
+            home_node: "n1",
+            created_at: 1_000,
+        };
+        store
+            .record_upload(
+                doc.clone(),
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some("app_a"),
+                    subject_tag: Some("tag1"),
+                    action: "object.put",
+                    document_id: Some("doc1"),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+
+        // The concurrent loser (fresh audit entry, different bytes path) hits
+        // the PK: typed duplicate, not a query error.
+        let err = store
+            .record_upload(
+                doc,
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some("app_a"),
+                    subject_tag: Some("tag2"),
+                    action: "object.put",
+                    document_id: Some("doc1"),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::DuplicateDocument), "{err:?}");
+        // Winner intact; loser wrote nothing.
+        assert_eq!(store.audit_action_count("object.put").await.unwrap(), 1);
+        let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(refs, 1);
+        // The guard predicate mirrors the PK: soft-deleted ids stay taken.
+        sqlx::query("UPDATE documents SET deleted_at = 2_000 WHERE id = 'doc1'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(
+            store.document_id_taken("doc1").await.unwrap(),
+            "soft-deleted ids remain taken (R2-A1)"
+        );
     }
 
     /// §5.5 fail-closed for the byte-PUT completion: if the audit INSERT

@@ -8,6 +8,14 @@
 //! `text/html` — is rejected as unsupported. A declared-but-different
 //! content is rejected as a mismatch; the declared type is never overridden
 //! by what the bytes look like.
+//!
+//! Two stages, two exact contracts (R2-B4): [`classify_declared`] only ever
+//! fails with [`Unsupported`] (declaration not on the allowlist — checked
+//! before the body is read); [`sniff_matches`] only ever answers the byte
+//! comparison. Aliases (`image/jpg` → `image/jpeg`) normalize at this single
+//! source of truth (R2-B1): the manifest records [`SniffKind::mime`] for
+//! sniffable declarations, so what was verified is what gets stored and
+//! served.
 
 /// Sniffable media types: each has a deterministic magic-byte signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +30,9 @@ pub enum SniffKind {
 }
 
 impl SniffKind {
-    /// The canonical MIME type this kind verifies against.
+    /// The canonical MIME type this kind verifies against — the single
+    /// source of truth for what a sniffable declaration is recorded and
+    /// served as (R2-B1: the `image/jpg` alias normalizes to `image/jpeg`).
     pub fn mime(self) -> &'static str {
         match self {
             Self::Jpeg => "image/jpeg",
@@ -45,14 +55,16 @@ pub enum Declared {
     Passthrough,
 }
 
+/// The declaration-stage failure (R2-B4): the declared type is not on the
+/// §5.3 allowlist. Rejected before the body is read. The sniff stage has no
+/// error — [`sniff_matches`] answers the comparison directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SniffError {
-    /// Declared type is not on the §5.3 allowlist — reject before reading
-    /// the body.
-    Unsupported,
-    /// Declared type is allowlisted but the bytes do not match it — reject
-    /// (415), never override.
-    Mismatch,
+pub struct Unsupported;
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("declared media type is not on the allowlist")
+    }
 }
 
 /// Strips parameters (`; charset=…`) and trims the bare MIME type from a
@@ -63,8 +75,10 @@ pub fn bare_mime(content_type: &str) -> &str {
 }
 
 /// Classifies a declared Content-Type header value against the §5.3
-/// allowlist. Unknown/unparsable declarations are unsupported.
-pub fn classify_declared(content_type: &str) -> Result<Declared, SniffError> {
+/// allowlist. Unknown/unparsable declarations are [`Unsupported`]. This
+/// inspects only the declared string — it can never speak about the bytes
+/// (that is [`sniff_matches`]' job), which is why its error type is exact.
+pub fn classify_declared(content_type: &str) -> Result<Declared, Unsupported> {
     match bare_mime(content_type).to_ascii_lowercase().as_str() {
         "image/jpeg" | "image/jpg" => Ok(Declared::Sniff(SniffKind::Jpeg)),
         "image/png" => Ok(Declared::Sniff(SniffKind::Png)),
@@ -74,7 +88,7 @@ pub fn classify_declared(content_type: &str) -> Result<Declared, SniffError> {
         "application/zip" => Ok(Declared::Sniff(SniffKind::Zip)),
         "text/plain" => Ok(Declared::Sniff(SniffKind::PlainText)),
         "application/octet-stream" => Ok(Declared::Passthrough),
-        _ => Err(SniffError::Unsupported),
+        _ => Err(Unsupported),
     }
 }
 
@@ -148,8 +162,37 @@ mod tests {
         ] {
             assert_eq!(
                 classify_declared(value),
-                Err(SniffError::Unsupported),
+                Err(Unsupported),
                 "{value:?} must be rejected"
+            );
+        }
+    }
+
+    /// R2-B1: the canonical mime is the single source of truth for what a
+    /// sniffable declaration is recorded and served as — aliases normalize
+    /// through [`SniffKind::mime`].
+    #[test]
+    fn canonical_mime_normalizes_aliases() {
+        assert_eq!(
+            classify_declared("image/jpg").unwrap(),
+            Declared::Sniff(SniffKind::Jpeg)
+        );
+        assert_eq!(SniffKind::Jpeg.mime(), "image/jpeg");
+        for kind in [
+            SniffKind::Jpeg,
+            SniffKind::Png,
+            SniffKind::Gif,
+            SniffKind::Webp,
+            SniffKind::Pdf,
+            SniffKind::Zip,
+            SniffKind::PlainText,
+        ] {
+            // Every canonical mime classifies back to its own kind — the
+            // recorded value can never itself be an alias.
+            assert_eq!(
+                classify_declared(kind.mime()),
+                Ok(Declared::Sniff(kind)),
+                "{kind:?} mime must round-trip"
             );
         }
     }

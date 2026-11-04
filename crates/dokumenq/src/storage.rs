@@ -214,6 +214,15 @@ impl ObjectWriter {
         }
         self.inner.file.sync_all().await?;
         tokio::fs::rename(&self.inner.tmp_path, &fanout.join(&sha256)).await?;
+        // R2-A2: rename durability requires fsyncing the containing
+        // directory — without it a power loss can keep the rename volatile
+        // while the manifest commit survives, leaving a live document row
+        // pointing at missing bytes (permanent object_missing). The parent
+        // fanout level is synced too: create_dir_all may have created both
+        // levels, and a lost intermediate dirent would orphan the leaf.
+        for dir in [&fanout, fanout.parent().expect("fanout has a parent")] {
+            tokio::fs::File::open(dir).await?.sync_all().await?;
+        }
         Ok(StoredObject {
             sha256,
             size: self.inner.count,

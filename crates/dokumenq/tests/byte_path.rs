@@ -547,6 +547,114 @@ async fn signed_put_accepts_the_allowlist_and_verifies_declared_sha256() {
     assert!(!doc_id.is_empty());
 }
 
+/// R2-B1: the classified kind is the single source of truth for the recorded
+/// mime — the `image/jpg` alias normalizes to `image/jpeg` in the response
+/// and the manifest, so what was sniffed is what gets stored and served.
+#[tokio::test]
+async fn signed_put_records_the_canonical_mime_for_aliased_declarations() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    let (url, doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": JPEG.len(), "mime": "image/jpg", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[("content-type", "image/jpg")],
+        JPEG.to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 201);
+    let created = body_json(res).await;
+    assert_eq!(
+        created["mime"], "image/jpeg",
+        "alias normalizes at the classifier"
+    );
+    let stored_mime: (String,) = sqlx::query_as("SELECT mime FROM documents WHERE id = ?1")
+        .bind(&doc_id)
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored_mime.0, "image/jpeg");
+}
+
+/// R2-A1: two concurrent PUTs of the same signed URL — the pre-check cannot
+/// close that interleaving, so the documents PK is the authoritative guard:
+/// exactly one 201 and one typed 409, each with its audit row, never a 500.
+#[tokio::test]
+async fn concurrent_replays_yield_one_201_and_one_typed_409_with_audit_rows() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    let payload = b"raced bytes".to_vec();
+    let (url, doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({
+            "method": "put",
+            "size": payload.len(),
+            "mime": "application/octet-stream",
+            "subject": "s"
+        }),
+    )
+    .await;
+    let uri = byte_uri(&url);
+    let headers = [("content-type", "application/octet-stream")];
+
+    let (a, b) = tokio::join!(
+        request_bytes(&ta, "PUT", &uri, &headers, payload.clone()),
+        request_bytes(&ta, "PUT", &uri, &headers, payload.clone()),
+    );
+    let mut statuses = [a.status(), b.status()];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [
+            axum::http::StatusCode::CREATED,
+            axum::http::StatusCode::CONFLICT
+        ],
+        "exactly one winner, one typed conflict — no 500"
+    );
+
+    // The winner's manifest row stands; the loser rolled back cleanly.
+    let row: (String, i64) = sqlx::query_as("SELECT sha256, size FROM documents WHERE id = ?1")
+        .bind(&doc_id)
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.0, util::sha256_hex(&payload));
+    assert_eq!(row.1, payload.len() as i64);
+    let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs WHERE document_id = ?1")
+        .bind(&doc_id)
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(refs, 1);
+
+    // Audit rows for both outcomes (§5.5): one ok, one conflict.
+    let ok: i64 = sqlx::query(
+        "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'object.put' AND result = 'ok'",
+    )
+    .fetch_one(ta.store.pool())
+    .await
+    .unwrap()
+    .get("n");
+    let conflicts: i64 = sqlx::query(
+        "SELECT COUNT(*) AS n FROM audit_log
+         WHERE action = 'object.put.reject' AND result = 'conflict'",
+    )
+    .fetch_one(ta.store.pool())
+    .await
+    .unwrap()
+    .get("n");
+    assert_eq!((ok, conflicts), (1, 1), "both outcomes audited");
+}
+
 #[tokio::test]
 async fn signed_put_rejects_replayed_urls_and_missing_content_type_and_empty_bodies() {
     let ta = setup().await;
@@ -990,12 +1098,30 @@ async fn byte_endpoints_reject_unauthenticated_requests_without_leaking_state() 
         "/v1/o/doc-locked?m=get",
         "/v1/o/doc-locked?m=get&e=1&a=app&u=tag&d=inline&mac=AAAA",
         "/v1/o/",
+        "/v1/o",             // no doc_id at all
+        "/v1/o/doc-locked/", // trailing slash → two segments, R2-A3
+        "/v1/o/doc-locked/x/y",
     ] {
         let res = request_bytes(&ta, "GET", uri, &[], Vec::new()).await;
         assert_eq!(
             (res.status(), body_bytes(res).await),
             baseline,
             "{uri} must be indistinguishable"
+        );
+    }
+    // Wrong-method shapes answer the same uniform body too (R2-A3): PATCH on
+    // both the {doc_id} route and the subtree root.
+    for (method, uri) in [
+        ("PATCH", "/v1/o/doc-locked"),
+        ("PATCH", "/v1/o/"),
+        ("POST", "/v1/o/doc-locked"),
+        ("DELETE", "/v1/o/doc-locked"),
+    ] {
+        let res = request_bytes(&ta, method, uri, &[], Vec::new()).await;
+        assert_eq!(
+            (res.status(), body_bytes(res).await),
+            baseline,
+            "{method} {uri} must be indistinguishable"
         );
     }
     // PUT with a GET signature → same uniform response.
