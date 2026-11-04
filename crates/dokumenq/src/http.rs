@@ -74,6 +74,16 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+/// §6/§5.8: internal endpoints are gated by an admin token *and* the
+/// private interface. The token check lives in the handler; this is the
+/// in-process half of the private-interface gate — never trust the default
+/// listen address alone (a single env change would otherwise expose the
+/// route). Behind nginx the direct peer is always loopback, so the check is
+/// free in the deployed topology.
+fn private_interface(addr: &SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
 /// `POST /v1/internal/admin/apps` (§6): issues `app_id` + 256-bit secret
 /// once. The response body is the only plaintext secret that ever exists
 /// (§2.3); the manifest keeps the SHA-256 hash.
@@ -82,6 +92,13 @@ async fn register_app(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // Non-loopback peers get the same empty 404 a missing route would —
+    // indistinguishable, per the §2.3 no-existence-leak style — and the
+    // token is never even compared (before any audit work, too: a route
+    // miss leaves no rows).
+    if !private_interface(&addr) {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
     let ip = addr.ip().to_string();
     if !bearer(&headers).is_some_and(|t| state.admin_token.matches(&t)) {
         audit_best_effort(
