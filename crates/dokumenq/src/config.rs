@@ -1,0 +1,384 @@
+//! Configuration surface (DESIGN.md §7.3).
+//!
+//! The service reads env var **names** with safe defaults and fails fast,
+//! collecting *all* missing required variables into one error. Secret values
+//! never appear in configuration (§5.9): secrets live in root-owned 0600
+//! files whose *paths* are given by env var, and are loaded via
+//! [`Secrets::load`] into zeroizing memory.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::signing::{SigningKey, TTL_MAX_HARD_CAP_SECS};
+use crate::util;
+
+pub const ENV_DATA_ROOT: &str = "DOKUMENQ_DATA_ROOT";
+pub const ENV_NODE_ID: &str = "DOKUMENQ_NODE_ID";
+pub const ENV_REGISTRY_PATH: &str = "DOKUMENQ_REGISTRY_PATH";
+pub const ENV_SIGNING_SECRET_FILE: &str = "DOKUMENQ_SIGNING_SECRET_FILE";
+pub const ENV_ADMIN_TOKEN_FILE: &str = "DOKUMENQ_ADMIN_TOKEN_FILE";
+pub const ENV_BASE_URL: &str = "DOKUMENQ_BASE_URL";
+pub const ENV_LISTEN_ADDR: &str = "DOKUMENQ_LISTEN_ADDR";
+pub const ENV_MAX_UPLOAD_BYTES: &str = "DOKUMENQ_MAX_UPLOAD_BYTES_DEFAULT";
+pub const ENV_TTL_MAX: &str = "DOKUMENQ_SIGNED_URL_TTL_MAX";
+pub const ENV_GC_GRACE_DAYS: &str = "DOKUMENQ_GC_GRACE_DAYS";
+pub const ENV_LOG_LEVEL: &str = "DOKUMENQ_LOG_LEVEL";
+
+/// Data root — the single self-contained root (§7.2).
+pub const DEFAULT_DATA_ROOT: &str = "/srv/dokumenq";
+/// Loopback listener for the reverse proxy (§7.3); TLS terminates at nginx.
+pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
+/// Soft-delete → hard-delete window (§9 Q6: 30 days confirmed).
+pub const DEFAULT_GC_GRACE_DAYS: u32 = 30;
+pub const DEFAULT_LOG_LEVEL: &str = "info";
+
+/// HMAC signing keys must carry at least 256 bits (§5.2).
+const MIN_SIGNING_KEY_BYTES: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub data_root: PathBuf,
+    pub node_id: String,
+    pub registry_path: PathBuf,
+    pub signing_secret_file: PathBuf,
+    pub admin_token_file: PathBuf,
+    /// Public base URL used inside signed URLs (§2.4), normalized without a
+    /// trailing slash.
+    pub base_url: String,
+    pub listen_addr: SocketAddr,
+    pub max_upload_bytes_default: u64,
+    /// Cap on client-requested TTL; must satisfy TTL ≤ 300 s (§5.2, §7.3).
+    pub signed_url_ttl_max: u64,
+    pub gc_grace_days: u32,
+    pub log_level: String,
+}
+
+impl Config {
+    /// Reads the process environment (§7.3). Fails fast, listing every
+    /// missing required variable at once.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::load(|name| std::env::var(name).ok())
+    }
+
+    /// Pure loader: `lookup` abstracts the environment so tests never touch
+    /// process-global env state.
+    pub fn load(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let mut missing: Vec<&'static str> = Vec::new();
+        let mut get = |name: &'static str| match lookup(name) {
+            Some(v) if !v.trim().is_empty() => Some(v),
+            _ => {
+                missing.push(name);
+                None
+            }
+        };
+
+        let node_id = get(ENV_NODE_ID);
+        let signing_secret_file = get(ENV_SIGNING_SECRET_FILE);
+        let admin_token_file = get(ENV_ADMIN_TOKEN_FILE);
+        let base_url = get(ENV_BASE_URL);
+        if !missing.is_empty() {
+            return Err(ConfigError::Missing(missing.join(", ")));
+        }
+
+        let data_root = lookup(ENV_DATA_ROOT)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_ROOT));
+
+        let registry_path = lookup(ENV_REGISTRY_PATH)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_root.join("config").join("registry.json"));
+
+        let listen_addr = lookup(ENV_LISTEN_ADDR)
+            .unwrap_or_else(|| DEFAULT_LISTEN_ADDR.to_string())
+            .parse()
+            .map_err(|e| ConfigError::Invalid(format!("{ENV_LISTEN_ADDR}: {e}")))?;
+
+        let base_url = normalize_base_url(&base_url.unwrap())
+            .map_err(|e| ConfigError::Invalid(format!("{ENV_BASE_URL}: {e}")))?;
+
+        let signed_url_ttl_max = parse_u64(lookup(ENV_TTL_MAX), DEFAULT_TTL_MAX_SECS, ENV_TTL_MAX)?;
+        if signed_url_ttl_max == 0 || signed_url_ttl_max > TTL_MAX_HARD_CAP_SECS {
+            return Err(ConfigError::Invalid(format!(
+                "{ENV_TTL_MAX} must be in 1..={TTL_MAX_HARD_CAP_SECS} (§5.2: TTL ≤ 300 s)"
+            )));
+        }
+
+        let max_upload_bytes_default = parse_u64(
+            lookup(ENV_MAX_UPLOAD_BYTES),
+            DEFAULT_MAX_UPLOAD_BYTES,
+            ENV_MAX_UPLOAD_BYTES,
+        )?;
+        if max_upload_bytes_default == 0 {
+            return Err(ConfigError::Invalid(format!(
+                "{ENV_MAX_UPLOAD_BYTES} must be > 0"
+            )));
+        }
+
+        let gc_grace_days = parse_u64(
+            lookup(ENV_GC_GRACE_DAYS),
+            u64::from(DEFAULT_GC_GRACE_DAYS),
+            ENV_GC_GRACE_DAYS,
+        )?;
+        let gc_grace_days = u32::try_from(gc_grace_days)
+            .map_err(|_| ConfigError::Invalid(format!("{ENV_GC_GRACE_DAYS} out of range")))?;
+
+        let node_id = node_id.unwrap();
+        if node_id.len() > 128 {
+            return Err(ConfigError::Invalid(format!("{ENV_NODE_ID} too long")));
+        }
+
+        Ok(Self {
+            data_root,
+            node_id,
+            registry_path,
+            signing_secret_file: PathBuf::from(signing_secret_file.unwrap()),
+            admin_token_file: PathBuf::from(admin_token_file.unwrap()),
+            base_url,
+            listen_addr,
+            max_upload_bytes_default,
+            signed_url_ttl_max,
+            gc_grace_days,
+            log_level: lookup(ENV_LOG_LEVEL).unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string()),
+        })
+    }
+
+    /// Creates the state directories the service owns (§7.2). State dirs are
+    /// never hand-edited (AGENTS.md); the service creates them itself.
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(self.data_root.join("data"))?;
+        std::fs::create_dir_all(self.data_root.join("manifest"))?;
+        Ok(())
+    }
+
+    /// Readiness probe: data root reachable (§6).
+    pub fn data_root_reachable(&self) -> bool {
+        self.data_root.join("data").is_dir() && self.data_root.join("manifest").is_dir()
+    }
+
+    /// SQLite manifest location (§7.2).
+    pub fn manifest_db_path(&self) -> PathBuf {
+        self.data_root.join("manifest").join("dokumenq.db")
+    }
+}
+
+pub const DEFAULT_TTL_MAX_SECS: u64 = TTL_MAX_HARD_CAP_SECS;
+
+fn parse_u64(raw: Option<String>, default: u64, name: &str) -> Result<u64, ConfigError> {
+    match raw {
+        None => Ok(default),
+        Some(v) => v
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| ConfigError::Invalid(format!("{name}: {e}"))),
+    }
+}
+
+/// Validates and normalizes the base URL: http(s) only, no credentials, no
+/// query or fragment (they would corrupt signed-URL minting, §2.4).
+fn normalize_base_url(raw: &str) -> Result<String, String> {
+    let parsed = Url::parse(raw).map_err(|e| e.to_string())?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err("must be http(s)".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("credentials in the base URL are not allowed".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("query or fragment not allowed".to_string());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+/// Secrets loaded from root-owned files (§5.9). Held in zeroizing memory;
+/// never logged, never serialized, never in fixtures.
+#[derive(Debug)]
+pub struct Secrets {
+    pub signing_key: SigningKey,
+    pub admin_token: AdminToken,
+}
+
+impl Secrets {
+    pub fn load(config: &Config) -> Result<Self, SecretsError> {
+        Ok(Self {
+            signing_key: SigningKey::from_file(&config.signing_secret_file)?,
+            admin_token: AdminToken::from_file(&config.admin_token_file)?,
+        })
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("missing required environment variables: {0}")]
+    Missing(String),
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Error)]
+pub enum SecretsError {
+    #[error("signing secret file unreadable ({0}): {1}")]
+    SigningSecretRead(String, String),
+    #[error("signing secret must be at least {MIN_SIGNING_KEY_BYTES} bytes (256-bit key, §5.2)")]
+    SigningSecretTooShort,
+    #[error("admin token file unreadable ({0}): {1}")]
+    AdminTokenRead(String, String),
+    #[error("admin token file is empty")]
+    AdminTokenEmpty,
+}
+
+fn read_trimmed(path: &Path) -> Result<Vec<u8>, (String, String)> {
+    std::fs::read(path)
+        .map_err(|e| (path.display().to_string(), e.to_string()))
+        .map(|mut bytes| {
+            while bytes.last().is_some_and(|b| b.is_ascii_whitespace()) {
+                bytes.pop();
+            }
+            bytes
+        })
+}
+
+/// Admin bearer token, loaded from its 0600 file (§5.9). Comparisons are
+/// constant-time over SHA-256 digests to avoid timing and length leaks.
+/// The Debug impl is redacted on purpose.
+#[derive(Clone)]
+pub struct AdminToken(Zeroizing<Vec<u8>>);
+
+impl std::fmt::Debug for AdminToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdminToken(<redacted>)")
+    }
+}
+
+impl AdminToken {
+    pub fn from_file(path: &Path) -> Result<Self, SecretsError> {
+        let bytes = read_trimmed(path).map_err(|(p, e)| SecretsError::AdminTokenRead(p, e))?;
+        Self::from_bytes(bytes)
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, SecretsError> {
+        if bytes.is_empty() {
+            return Err(SecretsError::AdminTokenEmpty);
+        }
+        Ok(Self(Zeroizing::new(bytes)))
+    }
+
+    pub fn matches(&self, presented: &str) -> bool {
+        let expected = util::sha256_digest(&self.0);
+        let actual = util::sha256_digest(presented.as_bytes());
+        bool::from(expected.ct_eq(&actual))
+    }
+
+    /// Test/fixture helper: a synthetic token. Real tokens come from files.
+    #[cfg(test)]
+    pub fn synthetic(value: &str) -> Self {
+        Self::from_bytes(value.as_bytes().to_vec()).expect("non-empty")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup_from<'a>(
+        map: &'a HashMap<&'static str, String>,
+    ) -> impl Fn(&str) -> Option<String> + use<'a> {
+        move |name| map.get(name).cloned()
+    }
+
+    fn required() -> HashMap<&'static str, String> {
+        HashMap::from([
+            (ENV_NODE_ID, "n1".to_string()),
+            (
+                ENV_SIGNING_SECRET_FILE,
+                "/srv/dokumenq/config/secrets/signing.key".to_string(),
+            ),
+            (
+                ENV_ADMIN_TOKEN_FILE,
+                "/srv/dokumenq/config/secrets/admin.token".to_string(),
+            ),
+            (ENV_BASE_URL, "https://dokumenq.ahaqqu.com".to_string()),
+        ])
+    }
+
+    #[test]
+    fn applies_safe_defaults() {
+        let cfg = Config::load(lookup_from(&required())).unwrap();
+        assert_eq!(cfg.data_root, PathBuf::from(DEFAULT_DATA_ROOT));
+        assert_eq!(
+            cfg.registry_path,
+            PathBuf::from(DEFAULT_DATA_ROOT)
+                .join("config")
+                .join("registry.json")
+        );
+        assert_eq!(cfg.listen_addr.to_string(), DEFAULT_LISTEN_ADDR);
+        assert_eq!(cfg.max_upload_bytes_default, DEFAULT_MAX_UPLOAD_BYTES);
+        assert_eq!(cfg.signed_url_ttl_max, TTL_MAX_HARD_CAP_SECS);
+        assert_eq!(cfg.gc_grace_days, 30);
+        assert_eq!(cfg.log_level, "info");
+        assert_eq!(
+            cfg.manifest_db_path(),
+            PathBuf::from(DEFAULT_DATA_ROOT)
+                .join("manifest")
+                .join("dokumenq.db")
+        );
+    }
+
+    #[test]
+    fn fails_fast_listing_all_missing_required() {
+        let err = Config::load(|_| None).unwrap_err();
+        assert!(matches!(err, ConfigError::Missing(ref list)
+            if list.contains(ENV_NODE_ID)
+                && list.contains(ENV_SIGNING_SECRET_FILE)
+                && list.contains(ENV_ADMIN_TOKEN_FILE)
+                && list.contains(ENV_BASE_URL)));
+    }
+
+    #[test]
+    fn rejects_ttl_cap_over_hard_limit() {
+        let mut vars = required();
+        vars.insert(ENV_TTL_MAX, "301".to_string());
+        let err = Config::load(lookup_from(&vars)).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(ref m) if m.contains(ENV_TTL_MAX)));
+    }
+
+    #[test]
+    fn rejects_invalid_base_url() {
+        for bad in [
+            "ftp://x.example",
+            "https://u:p@x.example",
+            "https://x.example/?q=1",
+        ] {
+            let mut vars = required();
+            vars.insert(ENV_BASE_URL, bad.to_string());
+            assert!(
+                matches!(Config::load(lookup_from(&vars)), Err(ConfigError::Invalid(ref m)) if m.contains(ENV_BASE_URL)),
+                "should reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_base_url_trailing_slash() {
+        let mut vars = required();
+        vars.insert(ENV_BASE_URL, "https://dokumenq.ahaqqu.com/".to_string());
+        assert_eq!(
+            Config::load(lookup_from(&vars)).unwrap().base_url,
+            "https://dokumenq.ahaqqu.com"
+        );
+    }
+
+    #[test]
+    fn admin_token_match_is_exact() {
+        let token = AdminToken::synthetic("synthetic-fixture-token-0123456789");
+        assert!(token.matches("synthetic-fixture-token-0123456789"));
+        assert!(!token.matches("synthetic-fixture-token-012345678"));
+        assert!(!token.matches(""));
+    }
+}

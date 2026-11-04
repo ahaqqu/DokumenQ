@@ -1,0 +1,31 @@
+[package]
+name = "dokumenq"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "DokumenQ — standalone self-hosted document/attachment service (apps authorize, DokumenQ serves)"
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+hex.workspace = true
+hmac.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ulid.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+http.workspace = true
+http-body-util.workspace = true
+tempfile.workspace = true
+tower.workspace = true

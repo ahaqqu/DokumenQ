@@ -1,0 +1,10 @@
+# Rust build artifacts
+/target/
+
+# Local state — the manifest DB and objects are state, not code (AGENTS.md).
+# Never commit databases or data roots.
+*.db
+*.db-wal
+*.db-shm
+/data/
+/manifest/
