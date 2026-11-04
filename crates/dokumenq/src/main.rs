@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use dokumenq::config::{self, Config};
 use dokumenq::http::{self, AppState};
-use dokumenq::{manifest, signing};
+use dokumenq::{manifest, signing, storage};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -17,6 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let secrets = config::Secrets::load(&config)?;
     config.ensure_dirs()?;
     let store = manifest::Store::open(&config.manifest_db_path(), 8).await?;
+    let objects = storage::ObjectStore::new(&config.data_root);
 
     let signer = signing::Signer::new(
         secrets.signing_key,
@@ -29,6 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store,
         signer,
         admin_token: secrets.admin_token,
+        objects,
     };
 
     http::serve(state, shutdown_signal()).await?;

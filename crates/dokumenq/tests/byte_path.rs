@@ -1,0 +1,1155 @@
+//! End-to-end byte-path tests over the §6 signed-URL surface: signed PUT
+//! (streaming upload, size cap, magic-byte sniff, manifest + audit records)
+//! and signed GET (uniform-response gate, disposition, streaming response).
+//! Synthetic secret material only, generated in this file (§5.9).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::{HeaderValue, Request};
+use axum::response::Response;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::Row;
+use tower::ServiceExt;
+
+use dokumenq::config::{AdminToken, Config};
+use dokumenq::http::{AppState, router};
+use dokumenq::manifest::{NewDocument, Store};
+use dokumenq::signing::{Disposition, Method, MintRequest, Signer, SigningKey, UrlToken};
+use dokumenq::storage::ObjectStore;
+use dokumenq::util;
+
+/// The one response every byte-endpoint gate rejection must produce
+/// (R-A2 of issue #5).
+const UNIFORM_404_BODY: &[u8] = br#"{"error":"document not found"}"#;
+
+struct TestApp {
+    app: Router,
+    store: Store,
+    signer: Signer,
+    objects: ObjectStore,
+    data_root: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+async fn setup() -> TestApp {
+    let dir = tempfile::tempdir().unwrap();
+    let data_root: PathBuf = dir.path().join("root");
+    let config = Config {
+        data_root: data_root.clone(),
+        node_id: "node-test".into(),
+        registry_path: data_root.join("config").join("registry.json"),
+        signing_secret_file: data_root.join("config").join("secrets").join("signing.key"),
+        admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
+        base_url: "https://dokumenq.ahaqqu.com".into(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        max_upload_bytes_default: 1_000,
+        signed_url_ttl_max: 300,
+        gc_grace_days: 30,
+        log_level: "info".into(),
+    };
+    config.ensure_dirs().unwrap();
+
+    let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
+    let signer = Signer::new(
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        config.node_id.clone(),
+        config.base_url.clone(),
+        config.signed_url_ttl_max,
+    );
+    let objects = ObjectStore::new(&data_root);
+    let state = AppState {
+        config: Arc::new(config),
+        store: store.clone(),
+        signer: signer.clone(),
+        admin_token: AdminToken::from_bytes(b"synthetic-admin-token-0123456789abcdef".to_vec())
+            .unwrap(),
+        objects: objects.clone(),
+    };
+    let app = router(state).layer(MockConnectInfo(
+        "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    TestApp {
+        app,
+        store,
+        signer,
+        objects,
+        data_root,
+        _dir: dir,
+    }
+}
+
+const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
+
+async fn post_json(ta: &TestApp, uri: &str, bearer: Option<&str>, body: &Value) -> Response {
+    let mut builder = Request::builder().method("POST").uri(uri);
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    ta.app
+        .clone()
+        .oneshot(
+            builder
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn request_bytes(
+    ta: &TestApp,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    ta.app
+        .clone()
+        .oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn body_bytes(response: Response) -> Vec<u8> {
+    response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec()
+}
+
+async fn body_json(response: Response) -> Value {
+    let bytes = body_bytes(response).await;
+    serde_json::from_slice(&bytes).expect("JSON body")
+}
+
+/// Registers an app through the real endpoint.
+async fn register_app(ta: &TestApp) -> (String, String) {
+    let res = post_json(ta, "/v1/internal/admin/apps", Some(ADMIN_TOKEN), &json!({})).await;
+    assert_eq!(res.status(), 201, "registration must succeed");
+    let body = body_json(res).await;
+    (
+        body["app_id"].as_str().unwrap().to_string(),
+        body["secret"].as_str().unwrap().to_string(),
+    )
+}
+
+/// Authorizes an upload (§6 put intent) and returns (url, doc_id).
+async fn authorize_put(ta: &TestApp, secret: &str, intent: Value) -> (String, String) {
+    let res = post_json(ta, "/v1/authorize", Some(secret), &intent).await;
+    assert_eq!(res.status(), 200, "authorize must succeed: {intent}");
+    let body = body_json(res).await;
+    (
+        body["url"].as_str().unwrap().to_string(),
+        body["doc_id"].as_str().unwrap().to_string(),
+    )
+}
+
+/// Extracts the path?query part of an absolute minted URL for router calls.
+fn byte_uri(url: &str) -> String {
+    url.split_once("/v1/o/")
+        .map(|(_, rest)| format!("/v1/o/{rest}"))
+        .expect("minted URL carries the byte path")
+}
+
+/// Standard PUT headers for a payload.
+fn put_headers(content_type: &str, payload_len: usize) -> Vec<(&'static str, String)> {
+    vec![
+        ("content-type", content_type.to_string()),
+        ("content-length", payload_len.to_string()),
+    ]
+}
+
+fn owned(headers: &[(&'static str, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Signed PUT round trip (§2.4 step 4, §5.3, §3.2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn signed_put_round_trip_records_manifest_object_refs_and_audit() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    let payload = b"hello dokumenq".to_vec();
+    let intent = json!({
+        "method": "put",
+        "size": payload.len(),
+        "mime": "application/octet-stream",
+        "collection": "vault docs",
+        "subject": "household:1",
+        "ttl": 60,
+    });
+    let (url, doc_id) = authorize_put(&ta, &secret, intent).await;
+
+    let mut headers = put_headers("application/octet-stream", payload.len());
+    headers.push((
+        "content-disposition",
+        "attachment; filename=\"../../evil notes.txt\"".to_string(),
+    ));
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &owned(&headers)
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect::<Vec<_>>(),
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(res.status(), 201, "upload must complete");
+    let created = body_json(res).await;
+    let expected_sha = util::sha256_hex(&payload);
+    assert_eq!(created["doc_id"], doc_id);
+    assert_eq!(created["sha256"], expected_sha);
+    assert_eq!(created["size"], payload.len());
+    assert_eq!(created["mime"], "application/octet-stream");
+
+    // §3.1: object at the content-addressed path, mode 0600, byte-identical.
+    let object_path = ta.objects.object_path(&expected_sha).unwrap();
+    let stored = std::fs::read(&object_path).unwrap();
+    assert_eq!(stored, payload);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&object_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // §3.2: documents row (mime/size/sha/filename sanitized; collection and
+    // subject_tag came through the signed URL).
+    let row = sqlx::query("SELECT app_id, collection, owner_subject, filename, mime, size, sha256, home_node FROM documents WHERE id = ?1")
+        .bind(&doc_id)
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("app_id"), app_id);
+    assert_eq!(row.get::<String, _>("collection"), "vault docs");
+    assert_eq!(
+        row.get::<String, _>("owner_subject"),
+        ta.signer.subject_tag("household:1"),
+        "byte path records the subject_tag, never a raw subject (§2.4)"
+    );
+    assert_eq!(row.get::<String, _>("filename"), "evil notes.txt");
+    assert_eq!(row.get::<String, _>("mime"), "application/octet-stream");
+    assert_eq!(row.get::<i64, _>("size"), payload.len() as i64);
+    assert_eq!(row.get::<String, _>("sha256"), expected_sha);
+    assert_eq!(row.get::<String, _>("home_node"), "node-test");
+
+    // §3.2: object_refs row (refcount by sha).
+    let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs WHERE sha256 = ?1")
+        .bind(&expected_sha)
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(refs, 1);
+
+    // §5.5: audited, with app + subject_tag + doc + node + ip.
+    let audit = sqlx::query(
+        "SELECT app_id, subject_tag, document_id, node, ip, result FROM audit_log
+         WHERE action = 'object.put'",
+    )
+    .fetch_one(ta.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(audit.get::<String, _>("app_id"), app_id);
+    assert_eq!(
+        audit.get::<String, _>("subject_tag"),
+        ta.signer.subject_tag("household:1")
+    );
+    assert_ne!(audit.get::<String, _>("subject_tag"), "household:1");
+    assert_eq!(audit.get::<String, _>("document_id"), doc_id);
+    assert_eq!(audit.get::<String, _>("node"), "node-test");
+    assert_eq!(audit.get::<String, _>("ip"), "127.0.0.1");
+    assert_eq!(audit.get::<String, _>("result"), "ok");
+}
+
+#[tokio::test]
+async fn signed_put_enforces_the_cap_again_while_streaming() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    // Authorize a legitimate small size (authorize enforces the cap itself,
+    // §2.3), then send 1_500 actual bytes with no Content-Length header:
+    // only the streaming cap can catch this (§5.3 "again while streaming").
+    let (url, doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 100, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    // No Content-Length header: only the streaming cap can catch this.
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[("content-type", "application/octet-stream")],
+        vec![b'x'; 1_500],
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        413,
+        "streaming cap must abort the upload (§5.3)"
+    );
+    assert_eq!(body_json(res).await["error"], "size exceeds the upload cap");
+    // No manifest row and no leftover temp files.
+    assert!(!ta.store.document_id_taken(&doc_id).await.unwrap());
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(ta.data_root.join("data").join("tmp"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(tmp_leftovers.is_empty(), "temp files must be cleaned up");
+    let audit = sqlx::query("SELECT result FROM audit_log WHERE action = 'object.put.reject'")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(audit.get::<String, _>("result"), "too_large");
+}
+
+#[tokio::test]
+async fn authorize_rejects_intents_over_the_upload_cap() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    let res = post_json(
+        &ta,
+        "/v1/authorize",
+        Some(&secret),
+        &json!({"method": "put", "size": 4000, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    assert_eq!(res.status(), 413, "§2.3: quota enforced at authorize");
+    assert_eq!(
+        ta.store.audit_action_count("authorize.mint").await.unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn signed_put_rejects_a_lying_content_length_before_reading_the_body() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    let (url, _doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 10, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    // Content-Length declares 1_001 (> cap 1_000) — rejected before the body.
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[
+            ("content-type", "application/octet-stream"),
+            ("content-length", "1001"),
+        ],
+        b"tiny".to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 413, "Content-Length pre-check (§5.3)");
+    assert_eq!(
+        ta.store.audit_action_count("object.put").await.unwrap(),
+        0,
+        "rejected upload must not manifest"
+    );
+}
+
+#[tokio::test]
+async fn signed_put_rejects_wrong_content_type_with_typed_errors() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+
+    // Declared PNG, text bytes → mismatch, 415, never override (§5.3).
+    let (url, _doc) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 5, "mime": "image/png", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[("content-type", "image/png")],
+        b"hello".to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 415);
+    assert_eq!(
+        body_json(res).await["error"],
+        "content does not match the declared type"
+    );
+    // Nothing may leak into the object store for a rejected upload (§5.3).
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(ta.data_root.join("data").join("tmp"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(tmp_leftovers.is_empty());
+    let audit = sqlx::query("SELECT result FROM audit_log WHERE action = 'object.put.reject'")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(audit.get::<String, _>("result"), "content_mismatch");
+
+    // Declared text/plain, PNG bytes → mismatch too.
+    let (url, _doc) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 12, "mime": "text/plain", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[("content-type", "text/plain")],
+        PNG.to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 415);
+
+    // Declared text/html → not on the allowlist, unsupported (§5.3).
+    let (url, _doc) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 5, "mime": "text/html", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[("content-type", "text/html")],
+        b"hello".to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 415);
+    assert_eq!(body_json(res).await["error"], "unsupported media type");
+    let audits: i64 = sqlx::query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'object.put.reject' AND result = 'unsupported_media_type'")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(audits, 1);
+
+    // No document survived any of the three rejects.
+    assert_eq!(ta.store.audit_action_count("object.put").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn signed_put_accepts_the_allowlist_and_verifies_declared_sha256() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    const PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I',
+    ];
+    let good_sha = util::sha256_hex(PNG);
+
+    // Declared PNG with real PNG bytes → accepted (§5.3 allowlist).
+    let (url, doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({
+            "method": "put",
+            "size": PNG.len(),
+            "mime": "image/png",
+            "sha256": good_sha,
+            "subject": "s"
+        }),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[("content-type", "image/png")],
+        PNG.to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 201);
+    assert_eq!(body_json(res).await["sha256"], good_sha);
+
+    // octet-stream passthrough accepts arbitrary binary (no magic to check).
+    let (url, _doc) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[("content-type", "APPLICATION/OCTET-STREAM; charset=binary")],
+        vec![0x00, 0xFF, 0x10, 0x80],
+    )
+    .await;
+    assert_eq!(res.status(), 201, "octet-stream is the untyped passthrough");
+    let created = body_json(res).await;
+    assert_eq!(
+        created["mime"], "application/octet-stream",
+        "mime normalized"
+    );
+
+    // Declared sha256 that doesn't match the bytes → typed rejection (§6).
+    let (url, _doc) = authorize_put(
+        &ta,
+        &secret,
+        json!({
+            "method": "put",
+            "size": PNG.len(),
+            "mime": "image/png",
+            "sha256": "a".repeat(64),
+            "subject": "s"
+        }),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[("content-type", "image/png")],
+        PNG.to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(
+        body_json(res).await["error"],
+        "content does not match the declared digest"
+    );
+    assert_eq!(
+        ta.store.audit_action_count("object.put").await.unwrap(),
+        2,
+        "only the two honest uploads manifested"
+    );
+    assert!(!doc_id.is_empty());
+}
+
+#[tokio::test]
+async fn signed_put_rejects_replayed_urls_and_missing_content_type_and_empty_bodies() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    let payload = b"once".to_vec();
+    let (url, doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    let headers = [("content-type", "application/octet-stream")];
+    let first = request_bytes(&ta, "PUT", &byte_uri(&url), &headers, payload.clone()).await;
+    assert_eq!(first.status(), 201);
+
+    // Replay within the TTL: the doc_id already names a live document (§4.1
+    // fresh-ULID mint) → typed conflict, no overwrite.
+    let replay = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &headers,
+        b"different!".to_vec(),
+    )
+    .await;
+    assert_eq!(replay.status(), 409);
+    assert_eq!(body_json(replay).await["error"], "document already exists");
+    let row: (String,) = sqlx::query_as("SELECT sha256 FROM documents WHERE id = ?1")
+        .bind(&doc_id)
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.0, util::sha256_hex(&payload), "first upload wins");
+    let conflicts: i64 = sqlx::query(
+        "SELECT COUNT(*) AS n FROM audit_log
+         WHERE action = 'object.put.reject' AND result = 'conflict'",
+    )
+    .fetch_one(ta.store.pool())
+    .await
+    .unwrap()
+    .get("n");
+    assert_eq!(conflicts, 1, "replay is audited");
+
+    // Missing Content-Type → 400 (nothing to verify the declaration against).
+    let (url2, _doc) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(&ta, "PUT", &byte_uri(&url2), &[], payload.clone()).await;
+    assert_eq!(res.status(), 400);
+
+    // Empty body → 400.
+    let (url3, _doc) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url3),
+        &[("content-type", "application/octet-stream")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(body_json(res).await["error"], "upload body is empty");
+}
+
+// ---------------------------------------------------------------------------
+// Signed GET round trip (§6)
+// ---------------------------------------------------------------------------
+
+/// Seeds a document + object through the sanctioned store APIs.
+async fn seed_document(ta: &TestApp, app_id: &str, doc_id: &str, payload: &[u8], filename: &str) {
+    let mut writer = ta.objects.writer(1_000).await.unwrap();
+    writer.write(payload).await.unwrap();
+    let stored = writer.finish().await.unwrap();
+    ta.store
+        .record_upload(
+            NewDocument {
+                id: doc_id,
+                app_id,
+                collection: Some("vault"),
+                owner_subject_tag: "seedtag",
+                filename,
+                mime: "application/octet-stream",
+                size: i64::try_from(stored.size).unwrap(),
+                sha256: &stored.sha256,
+                home_node: "node-test",
+                created_at: 1,
+            },
+            dokumenq::manifest::AuditEntry {
+                node: "node-test",
+                app_id: Some(app_id),
+                subject_tag: Some("seedtag"),
+                action: "object.put",
+                document_id: Some(doc_id),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn signed_get_round_trip_streams_bytes_with_correct_headers() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    let payload = b"served bytes \xF0\x9F\x93\x84".to_vec();
+    seed_document(&ta, &app_id, "doc-roundtrip", &payload, "report.pdf").await;
+
+    let res = post_json(
+        &ta,
+        "/v1/authorize",
+        Some(&secret),
+        &json!({"method": "get", "doc_id": "doc-roundtrip", "subject": "household:9"}),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(body_bytes(res).await, payload);
+
+    // Re-request to inspect headers (body was consumed above).
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    let headers = res.headers().clone();
+    assert_eq!(body_bytes(res).await, payload);
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        HeaderValue::from_static("application/octet-stream")
+    );
+    assert_eq!(
+        headers.get("content-length").unwrap(),
+        &payload.len().to_string()
+    );
+    assert_eq!(
+        headers.get("cache-control").unwrap(),
+        HeaderValue::from_static("private, no-store"),
+        "§6: Cache-Control: private, no-store"
+    );
+    assert_eq!(
+        headers.get("content-disposition").unwrap(),
+        HeaderValue::from_static("attachment; filename=\"report.pdf\""),
+        "attachment is the default disposition (§6)"
+    );
+    assert_eq!(
+        headers.get("x-content-type-options").unwrap(),
+        HeaderValue::from_static("nosniff")
+    );
+
+    // §5.5: success row with the verified subject_tag.
+    let audit = sqlx::query(
+        "SELECT app_id, subject_tag, document_id, result FROM audit_log WHERE action = 'object.get'",
+    )
+    .fetch_one(ta.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(audit.get::<String, _>("app_id"), app_id);
+    assert_eq!(
+        audit.get::<String, _>("subject_tag"),
+        ta.signer.subject_tag("household:9")
+    );
+    assert_eq!(audit.get::<String, _>("document_id"), "doc-roundtrip");
+    assert_eq!(audit.get::<String, _>("result"), "ok");
+}
+
+#[tokio::test]
+async fn signed_get_honors_inline_disposition_and_sanitizes_filenames() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    seed_document(
+        &ta,
+        &app_id,
+        "doc-inline",
+        b"inline me",
+        "we\"ird\tname.txt",
+    )
+    .await;
+    let res = post_json(
+        &ta,
+        "/v1/authorize",
+        Some(&secret),
+        &json!({
+            "method": "get",
+            "doc_id": "doc-inline",
+            "subject": "s",
+            "disposition": "inline"
+        }),
+    )
+    .await;
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+    let token = signed_token(&url);
+    assert_eq!(token.disposition, Disposition::Inline, "d rides in the MAC");
+
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    let headers = res.headers().clone();
+    assert_eq!(res.status(), 200);
+    let disposition = headers
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(disposition.starts_with("inline;"), "{disposition}");
+    assert_eq!(
+        disposition, "inline; filename=\"weirdname.txt\"",
+        "sanitized basename (§5.3)"
+    );
+}
+
+fn signed_token(url: &str) -> UrlToken {
+    let (path, query) = url.split_once('?').unwrap();
+    let doc_id = path.rsplit('/').next().unwrap();
+    // The URL is percent-encoded; the router hands the handler the decoded
+    // doc_id — mirror that here.
+    let decoded = percent_encoding::percent_decode_str(doc_id)
+        .decode_utf8()
+        .unwrap()
+        .into_owned();
+    UrlToken::parse(&decoded, query).unwrap()
+}
+
+#[tokio::test]
+async fn authorize_rejects_bad_disposition_collection_and_sha256_fields() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    for bad in [
+        json!({"method": "put", "size": 1, "mime": "text/plain", "subject": "s", "disposition": "sneaky"}),
+        json!({"method": "put", "size": 1, "mime": "text/plain", "subject": "s", "sha256": "nothex"}),
+        json!({"method": "put", "size": 1, "mime": "text/plain", "subject": "s", "collection": "has|pipe"}),
+        json!({"method": "put", "size": 1, "mime": "text/plain", "subject": "s", "collection": "tab\tbed"}),
+    ] {
+        let res = post_json(&ta, "/v1/authorize", Some(&secret), &bad).await;
+        assert_eq!(res.status(), 400, "intent: {bad}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R-A2: the uniform no-existence-leak gate (issue #5, §2.3, §5.2)
+// ---------------------------------------------------------------------------
+
+/// Every gate rejection — exists vs not vs expired vs bad-signature vs
+/// method-mismatch vs foreign app vs deleted — must produce byte-identical
+/// responses.
+#[tokio::test]
+async fn byte_gate_rejections_are_byte_identical_across_all_failure_classes() {
+    let ta = setup().await;
+    let (app_id, _secret) = register_app(&ta).await;
+    seed_document(&ta, &app_id, "doc-real", b"secret bytes", "f.bin").await;
+
+    // Baseline: unknown doc with a *valid* signature (minted directly — an
+    // app can authorize only existing docs, but signatures outlive rows).
+    let mint = |doc_id: &str, app: &str, method: Method| {
+        ta.signer
+            .mint(
+                MintRequest {
+                    method,
+                    doc_id,
+                    app_id: app,
+                    subject: "attacker",
+                    ttl_secs: None,
+                    jti: None,
+                    collection: None,
+                    sha256: None,
+                    disposition: Disposition::Attachment,
+                },
+                util::unix_now(),
+            )
+            .unwrap()
+    };
+    let baseline = request_bytes(
+        &ta,
+        "GET",
+        &byte_uri(&mint("doc-ghost", &app_id, Method::Get).url),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    let expected_status = baseline.status();
+    assert_eq!(expected_status, 404);
+    let expected_body = body_bytes(baseline).await;
+    assert_eq!(expected_body, UNIFORM_404_BODY);
+
+    let mut cases: Vec<(&str, Response)> = Vec::new();
+
+    // 1. tampered mac (valid mint, one mac char flipped).
+    let minted = mint("doc-real", &app_id, Method::Get);
+    let tampered_url = format!("{}x", &minted.url[..minted.url.len() - 2]);
+    let tampered_url = tampered_url + &minted.url[minted.url.len() - 1..];
+    cases.push((
+        "tampered_mac",
+        request_bytes(&ta, "GET", &byte_uri(&tampered_url), &[], Vec::new()).await,
+    ));
+
+    // 2. expired signature (minted in the past).
+    let expired = ta
+        .signer
+        .mint(
+            MintRequest {
+                method: Method::Get,
+                doc_id: "doc-real",
+                app_id: &app_id,
+                subject: "s",
+                ttl_secs: Some(10),
+                jti: None,
+                collection: None,
+                sha256: None,
+                disposition: Disposition::Attachment,
+            },
+            util::unix_now() - 11,
+        )
+        .unwrap();
+    cases.push((
+        "expired",
+        request_bytes(&ta, "GET", &byte_uri(&expired.url), &[], Vec::new()).await,
+    ));
+
+    // 3. method mismatch (PUT signature used on the GET route).
+    let put_minted = mint("doc-real", &app_id, Method::Put);
+    cases.push((
+        "method_mismatch",
+        request_bytes(&ta, "GET", &byte_uri(&put_minted.url), &[], Vec::new()).await,
+    ));
+
+    // 4. malformed query (no signature parameters at all).
+    cases.push((
+        "malformed",
+        request_bytes(&ta, "GET", "/v1/o/doc-real?garbage", &[], Vec::new()).await,
+    ));
+
+    // 5. unknown document (already the baseline case).
+    cases.push((
+        "unknown_doc",
+        request_bytes(
+            &ta,
+            "GET",
+            &byte_uri(&mint("doc-ghost-2", &app_id, Method::Get).url),
+            &[],
+            Vec::new(),
+        )
+        .await,
+    ));
+
+    // 6. foreign app (signature names an app that does not own the doc).
+    cases.push((
+        "foreign_app",
+        request_bytes(
+            &ta,
+            "GET",
+            &byte_uri(&mint("doc-real", "app_foreign", Method::Get).url),
+            &[],
+            Vec::new(),
+        )
+        .await,
+    ));
+
+    // 7. soft-deleted document.
+    sqlx::query("UPDATE documents SET deleted_at = 2 WHERE id = 'doc-real'")
+        .execute(ta.store.pool())
+        .await
+        .unwrap();
+    cases.push((
+        "deleted_doc",
+        request_bytes(
+            &ta,
+            "GET",
+            &byte_uri(&mint("doc-real", &app_id, Method::Get).url),
+            &[],
+            Vec::new(),
+        )
+        .await,
+    ));
+
+    // Byte-exact comparison across every case (headers stable too).
+    let mut reference: Option<(u16, Vec<u8>, Option<String>)> = None;
+    for (name, response) in cases {
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string());
+        let body = body_bytes(response).await;
+        let current = (status.as_u16(), body, content_type);
+        match &reference {
+            None => reference = Some(current),
+            Some(expected) => assert_eq!(
+                &current, expected,
+                "case {name} diverges from the uniform response"
+            ),
+        }
+    }
+    let (_, body, content_type) = reference.unwrap();
+    assert_eq!(body, UNIFORM_404_BODY);
+    assert_eq!(content_type.as_deref(), Some("application/json"));
+
+    // §5.5: every rejection class is audited with a distinguishing label —
+    // server-side only; the client saw one response.
+    let rows = sqlx::query("SELECT result, COUNT(*) AS n FROM audit_log WHERE action = 'object.get.reject' GROUP BY result")
+        .fetch_all(ta.store.pool())
+        .await
+        .unwrap();
+    let labels: Vec<String> = rows.iter().map(|r| r.get::<String, _>("result")).collect();
+    for expected in [
+        "bad_signature",
+        "expired",
+        "method_mismatch",
+        "malformed",
+        "not_found",
+    ] {
+        assert!(
+            labels.contains(&expected.to_string()),
+            "missing audit label {expected} in {labels:?}"
+        );
+    }
+    // Presented (untrusted) subject tags never leak raw subjects.
+    let raw = sqlx::query("SELECT COUNT(*) AS n FROM audit_log WHERE subject_tag = 'attacker' OR subject_tag LIKE '%household%'")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap()
+        .get::<i64, _>("n");
+    assert_eq!(raw, 0, "no raw subject material in audit rows");
+}
+
+#[tokio::test]
+async fn byte_endpoints_reject_unauthenticated_requests_without_leaking_state() {
+    let ta = setup().await;
+    let (app_id, _secret) = register_app(&ta).await;
+    seed_document(&ta, &app_id, "doc-locked", b"locked", "f.bin").await;
+
+    // No query parameters, wrong parameters, bogus mac — all one response.
+    let res = request_bytes(&ta, "GET", "/v1/o/doc-locked", &[], Vec::new()).await;
+    assert_eq!(res.status(), 404);
+    let baseline = (res.status(), body_bytes(res).await);
+    for uri in [
+        "/v1/o/doc-locked?m=get",
+        "/v1/o/doc-locked?m=get&e=1&a=app&u=tag&d=inline&mac=AAAA",
+        "/v1/o/",
+    ] {
+        let res = request_bytes(&ta, "GET", uri, &[], Vec::new()).await;
+        assert_eq!(
+            (res.status(), body_bytes(res).await),
+            baseline,
+            "{uri} must be indistinguishable"
+        );
+    }
+    // PUT with a GET signature → same uniform response.
+    let (_app2, secret) = register_app(&ta).await;
+    let (url, _doc) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 1, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    // Use the PUT URL on the GET route and vice versa.
+    let get_url = url.replacen("m=put", "m=get", 1); // mac no longer matches
+    let res = request_bytes(&ta, "GET", &byte_uri(&get_url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(body_bytes(res).await, UNIFORM_404_BODY);
+}
+
+#[tokio::test]
+async fn byte_get_fails_closed_when_audit_write_fails() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    seed_document(&ta, &app_id, "doc-audit", b"payload", "f.bin").await;
+    let res = post_json(
+        &ta,
+        "/v1/authorize",
+        Some(&secret),
+        &json!({"method": "get", "doc_id": "doc-audit", "subject": "s"}),
+    )
+    .await;
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+
+    // Break the audit path behind the service's back (pool test seam).
+    sqlx::query("DROP TABLE audit_log")
+        .execute(ta.store.pool())
+        .await
+        .unwrap();
+    // §5.5 fail-closed: no audit row → no bytes leave the node.
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 503);
+    let body = body_json(res).await;
+    assert_eq!(body["error"], "service temporarily unavailable");
+}
+
+#[tokio::test]
+async fn byte_get_reports_missing_object_as_internal_corruption_not_404() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    seed_document(&ta, &app_id, "doc-vanished", b"gone soon", "f.bin").await;
+    // Remove the bytes behind the service's back.
+    let row: (String,) = sqlx::query_as("SELECT sha256 FROM documents WHERE id = 'doc-vanished'")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    std::fs::remove_file(ta.objects.object_path(&row.0).unwrap()).unwrap();
+
+    let res = post_json(
+        &ta,
+        "/v1/authorize",
+        Some(&secret),
+        &json!({"method": "get", "doc_id": "doc-vanished", "subject": "s"}),
+    )
+    .await;
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(
+        res.status(),
+        500,
+        "corruption is a server fault, not a 404 oracle"
+    );
+    assert_eq!(body_json(res).await["error"], "internal error");
+    let audit = sqlx::query("SELECT result FROM audit_log WHERE action = 'object.get.reject'")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(audit.get::<String, _>("result"), "object_missing");
+}
+
+// ---------------------------------------------------------------------------
+// R-B3: encoding-safe URL serialization end to end (issue #5)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn authorize_and_get_round_trip_special_character_doc_ids() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    // ? # & space % — the characters R-B3 calls out — plus '/'.
+    let weird = "do c?x#y&z%1/p2";
+    seed_document(&ta, &app_id, weird, b"weird id payload", "f.bin").await;
+
+    let res = post_json(
+        &ta,
+        "/v1/authorize",
+        Some(&secret),
+        &json!({"method": "get", "doc_id": weird, "subject": "s"}),
+    )
+    .await;
+    assert_eq!(res.status(), 200, "mint must accept a valid weird doc_id");
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+
+    // The minted URL path segment is fully percent-encoded.
+    let (path, _query) = url.split_once('?').unwrap();
+    let segment = path.rsplit('/').next().unwrap();
+    assert!(segment.contains("%20"), "space encoded: {url}");
+    assert!(segment.contains("%3F"), "? encoded: {url}");
+    assert!(segment.contains("%23"), "# encoded: {url}");
+    assert!(segment.contains("%26"), "& encoded: {url}");
+    assert!(segment.contains("%25"), "% encoded: {url}");
+    assert!(segment.contains("%2F"), "/ encoded: {url}");
+
+    // The encoded URL serves the right bytes through the real router.
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200, "router must decode the segment back");
+    assert_eq!(body_bytes(res).await, b"weird id payload");
+}
+
+#[tokio::test]
+async fn signed_put_works_for_encoded_collections_and_declared_shas() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(&ta).await;
+    let payload = b"collection payload".to_vec();
+    let sha = util::sha256_hex(&payload);
+    let (url, doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({
+            "method": "put",
+            "size": payload.len(),
+            "mime": "application/octet-stream",
+            "collection": "vault #1 & notes",
+            "sha256": sha,
+            "subject": "s"
+        }),
+    )
+    .await;
+    assert!(
+        url.contains("c=vault%20%231%20%26%20notes"),
+        "collection encoded: {url}"
+    );
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        &[("content-type", "application/octet-stream")],
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(res.status(), 201);
+    let row: (String,) = sqlx::query_as("SELECT collection FROM documents WHERE id = ?1")
+        .bind(&doc_id)
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        row.0, "vault #1 & notes",
+        "signed collection survives the wire"
+    );
+}

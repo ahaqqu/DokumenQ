@@ -8,4 +8,6 @@ pub mod error;
 pub mod http;
 pub mod manifest;
 pub mod signing;
+pub mod sniff;
+pub mod storage;
 pub mod util;

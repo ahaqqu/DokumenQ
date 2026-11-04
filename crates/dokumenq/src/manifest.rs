@@ -59,6 +59,44 @@ pub struct AuditEntry<'a> {
     pub result: &'a str,
 }
 
+/// A live document as needed by the byte path (§6 signed GET/PUT): the
+/// stored mime, size, digest and sanitized filename. App-scoping is enforced
+/// by the lookup, not by this struct.
+#[derive(Debug, Clone, FromRow)]
+pub struct DocumentMeta {
+    pub id: String,
+    pub mime: String,
+    pub size: i64,
+    pub sha256: String,
+    pub filename: String,
+}
+
+/// A completed upload to record (§3.2 `documents` + `object_refs`).
+/// `owner_subject` carries the signed-URL subject_tag — the byte path only
+/// ever sees the tag (§2.4 keeps raw subjects out of URLs).
+#[derive(Debug, Clone)]
+pub struct NewDocument<'a> {
+    pub id: &'a str,
+    pub app_id: &'a str,
+    pub collection: Option<&'a str>,
+    pub owner_subject_tag: &'a str,
+    pub filename: &'a str,
+    pub mime: &'a str,
+    pub size: i64,
+    pub sha256: &'a str,
+    pub home_node: &'a str,
+    pub created_at: i64,
+}
+
+/// Per-app upload cap lookup result (§2.3). `Missing` means no credential
+/// row exists at all — corrupt state on the byte path, callers fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppUploadCap {
+    /// Credential row exists; `None` = no override, use the config default.
+    Row(Option<i64>),
+    Missing,
+}
+
 impl Store {
     /// Opens (creating if needed) the manifest at `path` and applies pending
     /// migrations. WAL mode for single-writer/concurrent-reader (§3.2).
@@ -140,6 +178,109 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?
         .is_some())
+    }
+
+    /// App-scoped lookup of a live document for the signed-GET byte path
+    /// (§6). Scoped by `app_id` (§5.2: signature app must match the
+    /// document's app) and excluding soft-deleted rows, so a foreign app's
+    /// or deleted document is indistinguishable from a missing one (§2.3) —
+    /// the caller maps all of those to the same response.
+    pub async fn find_live_document(
+        &self,
+        app_id: &str,
+        doc_id: &str,
+    ) -> Result<Option<DocumentMeta>, StoreError> {
+        Ok(sqlx::query_as::<_, DocumentMeta>(
+            "SELECT id, mime, size, sha256, filename FROM documents
+             WHERE id = ?1 AND app_id = ?2 AND deleted_at IS NULL",
+        )
+        .bind(doc_id)
+        .bind(app_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Whether any live document already uses this doc_id, regardless of
+    /// app (doc_id is the global primary key). Guards the signed-PUT path
+    /// against replayed URLs: a second upload for the same id must be
+    /// rejected, never silently overwrite the first (§2.4 mints fresh ULIDs
+    /// per authorize, so a duplicate is a replay).
+    pub async fn document_id_taken(&self, doc_id: &str) -> Result<bool, StoreError> {
+        Ok(
+            sqlx::query("SELECT 1 FROM documents WHERE id = ?1 AND deleted_at IS NULL")
+                .bind(doc_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .is_some(),
+        )
+    }
+
+    /// Per-app upload cap (§2.3: per-app `max_upload_bytes` override wins
+    /// over the config default, enforced at authorize and again at PUT
+    /// completion). Not restricted to active credentials on purpose: an
+    /// in-flight signed PUT minted before revocation must still complete
+    /// within its TTL; revocation stops future authorizes (§2.3).
+    pub async fn find_app_upload_cap(&self, app_id: &str) -> Result<AppUploadCap, StoreError> {
+        let row = sqlx::query("SELECT max_upload_bytes FROM app_credentials WHERE app_id = ?1")
+            .bind(app_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            Some(r) => AppUploadCap::Row(r.try_get::<Option<i64>, _>(0)?),
+            None => AppUploadCap::Missing,
+        })
+    }
+
+    /// Records a completed upload atomically (§3.2, §6 signed-PUT: "manifest
+    /// row created; audited"): the `documents` row, its `object_refs` row
+    /// (refcount by sha256 — §3.2) and the §5.5 audit row commit in one
+    /// transaction, so an upload can never be manifested without its audit
+    /// row (§5.5 fail-closed, mirroring the mint rule from PR #6 A2).
+    pub async fn record_upload(
+        &self,
+        doc: NewDocument<'_>,
+        audit: AuditEntry<'_>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO documents (id, app_id, collection, owner_subject, filename, mime, size,
+                                   sha256, home_node, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .bind(doc.id)
+        .bind(doc.app_id)
+        .bind(doc.collection)
+        .bind(doc.owner_subject_tag)
+        .bind(doc.filename)
+        .bind(doc.mime)
+        .bind(doc.size)
+        .bind(doc.sha256)
+        .bind(doc.home_node)
+        .bind(doc.created_at)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO object_refs (app_id, document_id, sha256) VALUES (?1, ?2, ?3)")
+            .bind(doc.app_id)
+            .bind(doc.id)
+            .bind(doc.sha256)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(util::unix_now())
+        .bind(audit.app_id)
+        .bind(audit.subject_tag)
+        .bind(audit.action)
+        .bind(audit.document_id)
+        .bind(audit.node)
+        .bind(audit.ip)
+        .bind(audit.result)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Appends an audit row (§5.5). Failures are reported to the caller so
@@ -312,5 +453,198 @@ mod tests {
         assert!(store.document_exists("app_a", "doc1").await.unwrap());
         // Foreign app: 404-equivalent, no existence leak (§2.3).
         assert!(!store.document_exists("app_b", "doc1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn live_document_lookup_is_app_scoped_and_hides_deletions() {
+        let (_dir, store) = temp_store().await;
+        store
+            .record_upload(
+                NewDocument {
+                    id: "doc1",
+                    app_id: "app_a",
+                    collection: Some("vault"),
+                    owner_subject_tag: "tag1",
+                    filename: "f.txt",
+                    mime: "text/plain",
+                    size: 3,
+                    sha256: &"a".repeat(64),
+                    home_node: "n1",
+                    created_at: 1_000,
+                },
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some("app_a"),
+                    subject_tag: Some("tag1"),
+                    action: "object.put",
+                    document_id: Some("doc1"),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+
+        let meta = store
+            .find_live_document("app_a", "doc1")
+            .await
+            .unwrap()
+            .expect("live document");
+        assert_eq!(meta.id, "doc1");
+        assert_eq!(meta.mime, "text/plain");
+        assert_eq!(meta.size, 3);
+        assert_eq!(meta.sha256, "a".repeat(64));
+        assert_eq!(meta.filename, "f.txt");
+
+        // Foreign app → none (§2.3 no-existence-leak).
+        assert!(
+            store
+                .find_live_document("app_b", "doc1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Soft-deleted → none.
+        sqlx::query("UPDATE documents SET deleted_at = 2_000 WHERE id = 'doc1'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .find_live_document("app_a", "doc1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn record_upload_commits_documents_refs_and_audit_atomically() {
+        let (_dir, store) = temp_store().await;
+        let sha = "c".repeat(64);
+        store
+            .record_upload(
+                NewDocument {
+                    id: "doc1",
+                    app_id: "app_a",
+                    collection: None,
+                    owner_subject_tag: "tag1",
+                    filename: "f.bin",
+                    mime: "application/octet-stream",
+                    size: 10,
+                    sha256: &sha,
+                    home_node: "n1",
+                    created_at: 1_000,
+                },
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some("app_a"),
+                    subject_tag: Some("tag1"),
+                    action: "object.put",
+                    document_id: Some("doc1"),
+                    ip: Some("127.0.0.1"),
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+
+        let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs WHERE sha256 = ?1")
+            .bind(&sha)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(refs, 1, "refcount by sha (§3.2)");
+        assert_eq!(store.audit_action_count("object.put").await.unwrap(), 1);
+        let owner: String = sqlx::query("SELECT owner_subject FROM documents WHERE id = 'doc1'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("owner_subject");
+        assert_eq!(owner, "tag1", "byte path records the subject_tag (§2.4)");
+        let collection: Option<String> =
+            sqlx::query("SELECT collection FROM documents WHERE id = 'doc1'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+                .get("collection");
+        assert_eq!(collection, None);
+        assert!(store.document_id_taken("doc1").await.unwrap());
+        assert!(!store.document_id_taken("doc2").await.unwrap());
+    }
+
+    /// §5.5 fail-closed for the byte-PUT completion: if the audit INSERT
+    /// fails, the whole upload record rolls back — no unaudited manifest row.
+    #[tokio::test]
+    async fn record_upload_rolls_back_when_audit_fails() {
+        let (_dir, store) = temp_store().await;
+        sqlx::query("DROP TABLE audit_log")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let err = store
+            .record_upload(
+                NewDocument {
+                    id: "doc1",
+                    app_id: "app_a",
+                    collection: None,
+                    owner_subject_tag: "tag1",
+                    filename: "f.bin",
+                    mime: "application/octet-stream",
+                    size: 1,
+                    sha256: &"a".repeat(64),
+                    home_node: "n1",
+                    created_at: 1_000,
+                },
+                AuditEntry::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Query(_)));
+        let docs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM documents")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(docs, 0, "manifest row must roll back with the audit");
+        let refs: i64 = sqlx::query("SELECT COUNT(*) AS n FROM object_refs")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(refs, 0, "object_refs row must roll back with the audit");
+    }
+
+    #[tokio::test]
+    async fn upload_cap_lookup_ignores_revocation() {
+        let (_dir, store) = temp_store().await;
+        sqlx::query(
+            "INSERT INTO app_credentials (app_id, secret_hash, max_upload_bytes, created_at, revoked_at)
+             VALUES ('app_a', 'hash', 4321, 1, 2)",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        // Revoked credential still answers the cap lookup: in-flight signed
+        // PUTs must complete within TTL (§2.3 revocation stops authorize).
+        assert_eq!(
+            store.find_app_upload_cap("app_a").await.unwrap(),
+            AppUploadCap::Row(Some(4321))
+        );
+        sqlx::query("UPDATE app_credentials SET max_upload_bytes = NULL WHERE app_id = 'app_a'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.find_app_upload_cap("app_a").await.unwrap(),
+            AppUploadCap::Row(None),
+            "no override → config default applies"
+        );
+        assert_eq!(
+            store.find_app_upload_cap("app_z").await.unwrap(),
+            AppUploadCap::Missing,
+            "missing credential row is distinguishable from no override"
+        );
     }
 }

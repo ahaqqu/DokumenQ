@@ -1,8 +1,23 @@
 //! Signed-URL minting and verification (DESIGN.md §2.4, §5.2).
 //!
 //! `mac = HMAC-SHA256(node_signing_secret, canonical string of
-//! node|doc_id|method|expiry|app|subject_tag[|jti])`, carried in
-//! `https://<node>/v1/o/<doc_id>?m=get|put&e=<unix>&a=<app>&u=<subject_tag>&mac=<b64url>`.
+//! node|doc_id|method|expiry|app|subject_tag[|jti][|collection][|sha256]|disposition)`,
+//! carried in
+//! `https://<node>/v1/o/<doc_id>?m=get|put&e=<unix>&a=<app>&u=<subject_tag>[&jti=…][&c=…][&s=…]&d=inline|attachment&mac=<b64url>`.
+//!
+//! The §2.4 URL sketch names `m/e/a/u/mac` with `[|jti]` as the canonical
+//! extension point; this slice adds three more signed query parameters the
+//! byte endpoints need (§6): `d` (disposition, honored by signed GETs), `c`
+//! (collection label, recorded on manifest creation) and `s` (declared
+//! sha256, verified at PUT completion). All ride inside the MAC so they
+//! cannot be tampered with on the wire.
+//!
+//! Serialization is encoding-safe (R-B3): every path segment and query value
+//! is percent-encoded with the unreserved-plus-nothing set at mint and
+//! percent-decoded at parse, so `?`, `#`, `&`, space, `%`, `/` … in
+//! canonical fields cannot split the URL. The canonical string itself stays
+//! raw and is validated field-by-field (§5.2 hardening, PR #4 A3): non-empty,
+//! `|`-free, control-char-free, length-capped.
 //!
 //! Verification is fail-closed: malformed, tampered, expired, wrong-node,
 //! wrong-method, and wrong-key signatures are all rejected (§5.2).
@@ -10,6 +25,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
+use percent_encoding::NON_ALPHANUMERIC;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -21,6 +37,12 @@ type HmacSha256 = Hmac<sha2::Sha256>;
 pub const TTL_MAX_HARD_CAP_SECS: u64 = 300;
 /// Default TTL when the authorize request omits `ttl` (§2.4).
 pub const DEFAULT_TTL_SECS: u64 = 120;
+
+/// Length cap on any canonical-string field. Real inputs are far shorter
+/// (ULID doc_ids, `app_<ulid>` app_ids, 16-hex subject tags, 64-hex
+/// sha256); the cap keeps attacker-controlled values from bloating
+/// canonical strings, URLs, and audit rows.
+const CANONICAL_FIELD_MAX: usize = 128;
 
 /// Byte methods a signed URL may be scoped to. Method-scoped: a PUT URL
 /// cannot GET and vice versa (§5.2).
@@ -46,6 +68,33 @@ impl<'de> Deserialize<'de> for Method {
             "get" => Ok(Self::Get),
             "put" => Ok(Self::Put),
             other => Err(serde::de::Error::unknown_variant(other, &["get", "put"])),
+        }
+    }
+}
+
+/// Browser transfer posture for signed GETs (§6: "Disposition honored
+/// (inline vs attachment)"). Signed via the `d` parameter. `attachment` is
+/// the default: it can only be relaxed explicitly at authorize time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Disposition {
+    Inline,
+    #[default]
+    Attachment,
+}
+
+impl Disposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::Attachment => "attachment",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "inline" => Some(Self::Inline),
+            "attachment" => Some(Self::Attachment),
+            _ => None,
         }
     }
 }
@@ -110,6 +159,14 @@ pub struct MintRequest<'a> {
     pub ttl_secs: Option<u64>,
     /// Nonce id for single-use URLs; v1 mints without (§9 Q7).
     pub jti: Option<&'a str>,
+    /// App-chosen partition label (§2.3/§3.2) carried to manifest creation
+    /// on the signed-PUT path. Signed so it cannot be swapped on the wire.
+    pub collection: Option<&'a str>,
+    /// App-declared content digest (§6 upload descriptor); the signed-PUT
+    /// completion verifies the stored sha256 against it when present.
+    pub sha256: Option<&'a str>,
+    /// GET transfer posture (§6); defaults to [`Disposition::Attachment`].
+    pub disposition: Disposition,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +178,9 @@ pub struct SignedUrl {
     pub node: String,
     pub subject_tag: String,
     pub jti: Option<String>,
+    pub collection: Option<String>,
+    pub sha256: Option<String>,
+    pub disposition: Disposition,
 }
 
 /// A parsed signed-URL token. `doc_id` comes from the request path
@@ -133,6 +193,9 @@ pub struct UrlToken {
     pub app_id: String,
     pub subject_tag: String,
     pub jti: Option<String>,
+    pub collection: Option<String>,
+    pub sha256: Option<String>,
+    pub disposition: Disposition,
     mac: Vec<u8>,
 }
 
@@ -148,20 +211,42 @@ pub enum VerifyError {
     MethodMismatch,
 }
 
-/// Canonical-string fields must be non-empty and free of `|`: the canonical
-/// string is `|`-joined without escaping (§2.4), so a separator or an empty
-/// value could shift segments and re-align a re-parsed token's canonical
-/// string. Today's inputs are well-formed by construction (ULID doc_ids,
+/// Canonical-string fields must be non-empty, `|`-free, control-char-free
+/// and ≤ [`CANONICAL_FIELD_MAX`] bytes: the canonical string is `|`-joined
+/// without escaping (§2.4), so a separator or an empty value could shift
+/// segments and re-align a re-parsed token's canonical string, and control
+/// characters or oversized values would smuggle noise into URLs and audit
+/// rows. Today's inputs are well-formed by construction (ULID doc_ids,
 /// server-generated `app_<ulid>` app_ids, hex subject_tags, fixed-alphabet
-/// methods, i64 expiries) — but the `/v1/o/{doc_id}` byte path will feed
+/// methods, i64 expiries) — but the `/v1/o/{doc_id}` byte path feeds
 /// attacker-controlled doc_ids into both [`Signer::mint`] and
 /// [`UrlToken::parse`], so the invariant is enforced explicitly at both ends
 /// instead of resting on upstream alphabet constraints.
 fn validate_canonical_field(value: &str) -> Result<(), VerifyError> {
-    if value.is_empty() || value.contains('|') {
+    if value.is_empty()
+        || value.len() > CANONICAL_FIELD_MAX
+        || value.contains('|')
+        || value.chars().any(char::is_control)
+    {
         return Err(VerifyError::Malformed);
     }
     Ok(())
+}
+
+/// Public validation for client-supplied values that will become canonical
+/// fields (e.g. the authorize-time `collection` label): same rules the mint
+/// enforces, so a bad value is a typed 400 before mint is ever reached.
+pub fn valid_canonical_field(value: &str) -> bool {
+    validate_canonical_field(value).is_ok()
+}
+
+/// Declared digest field (§6 upload descriptor): exactly 64 hex chars,
+/// normalized to lowercase so mint and parse build the same canonical string.
+fn normalize_sha256_field(value: &str) -> Option<String> {
+    if value.len() != 64 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
 }
 
 impl Signer {
@@ -206,6 +291,16 @@ impl Signer {
             s.push('|');
             s.push_str(jti);
         }
+        if let Some(collection) = &token.collection {
+            s.push('|');
+            s.push_str(collection);
+        }
+        if let Some(sha256) = &token.sha256 {
+            s.push('|');
+            s.push_str(sha256);
+        }
+        s.push('|');
+        s.push_str(token.disposition.as_str());
         s.into_bytes()
     }
 
@@ -214,12 +309,24 @@ impl Signer {
     /// fields that could not survive a parse round trip (see
     /// [`validate_canonical_field`]); `subject` needs no such check — it
     /// enters the canonical string only as the HMAC-derived hex tag.
+    ///
+    /// URL serialization is encoding-safe (R-B3): the doc_id path segment
+    /// and every query value are percent-encoded (unreserved-only alphabet),
+    /// so special characters cannot split path, query, or fragment — the
+    /// canonical string itself stays raw and validated.
     pub fn mint(&self, req: MintRequest<'_>, now_unix: i64) -> Result<SignedUrl, VerifyError> {
         validate_canonical_field(req.doc_id)?;
         validate_canonical_field(req.app_id)?;
         if let Some(jti) = req.jti {
             validate_canonical_field(jti)?;
         }
+        if let Some(collection) = req.collection {
+            validate_canonical_field(collection)?;
+        }
+        let sha256 = req
+            .sha256
+            .map(|s| normalize_sha256_field(s).ok_or(VerifyError::Malformed))
+            .transpose()?;
         let ttl = req
             .ttl_secs
             .unwrap_or(DEFAULT_TTL_SECS)
@@ -233,23 +340,37 @@ impl Signer {
             app_id: req.app_id.to_string(),
             subject_tag: subject_tag.clone(),
             jti: req.jti.map(ToOwned::to_owned),
+            collection: req.collection.map(ToOwned::to_owned),
+            sha256,
+            disposition: req.disposition,
             mac: Vec::new(),
         };
         let mac_b64 = URL_SAFE_NO_PAD.encode(self.mac_bytes(&self.canonical(&token)));
         let mut url = format!(
-            "{}/v1/o/{}?m={}&e={}&a={}&u={}&mac={}",
+            "{}/v1/o/{}?m={}&e={}&a={}&u={}",
             self.base_url,
-            token.doc_id,
+            utf8_percent_encode(&token.doc_id),
             token.method.as_str(),
             token.expires_at,
-            token.app_id,
-            subject_tag,
-            mac_b64
+            utf8_percent_encode(&token.app_id),
+            utf8_percent_encode(&token.subject_tag),
         );
         if let Some(jti) = &token.jti {
             url.push_str("&jti=");
-            url.push_str(jti);
+            url.push_str(&utf8_percent_encode(jti));
         }
+        if let Some(collection) = &token.collection {
+            url.push_str("&c=");
+            url.push_str(&utf8_percent_encode(collection));
+        }
+        if let Some(sha256) = &token.sha256 {
+            url.push_str("&s=");
+            url.push_str(sha256);
+        }
+        url.push_str("&d=");
+        url.push_str(token.disposition.as_str());
+        url.push_str("&mac=");
+        url.push_str(&mac_b64);
         Ok(SignedUrl {
             url,
             doc_id: token.doc_id,
@@ -258,6 +379,9 @@ impl Signer {
             node: self.node_id.clone(),
             subject_tag,
             jti: token.jti,
+            collection: token.collection,
+            sha256: token.sha256,
+            disposition: token.disposition,
         })
     }
 
@@ -288,13 +412,37 @@ impl Signer {
     }
 }
 
+/// Percent-encode everything outside RFC 3986's unreserved set (ALPHA /
+/// DIGIT / `-` / `.` / `_` / `~`): the correct alphabet for a URL path
+/// segment or query value (R-B3). `?`, `#`, `&`, space, `%`, `/`, `=` … all
+/// get encoded, so they cannot split path, query, or fragment.
+fn utf8_percent_encode(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, UNRESERVED_ONLY).to_string()
+}
+
+/// RFC 3986 unreserved set, built from the crate's everything-but-alnum set.
+const UNRESERVED_ONLY: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+fn percent_decode(value: &str) -> Result<String, VerifyError> {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8()
+        .map(|c| c.into_owned())
+        .map_err(|_| VerifyError::Malformed)
+}
+
 impl UrlToken {
-    /// Parses a `/v1/o/{doc_id}` request: `doc_id` from the path, the
-    /// signature parameters from the query string (§2.4). The byte-path
-    /// routes will feed both from the incoming request, so every
-    /// canonical-string field is rejected when empty or `|`-bearing (see
-    /// [`validate_canonical_field`]); `m`/`e`/`mac` are covered by their
-    /// existing decode/parse checks.
+    /// Parses a `/v1/o/{doc_id}` request: `doc_id` from the path (already
+    /// percent-decoded by the HTTP layer), the signature parameters from the
+    /// raw query string (§2.4). Query values are percent-decoded *before*
+    /// canonical-field validation, so an encoded `|` (`%7C`) cannot smuggle
+    /// a separator past the check; every canonical-string field is then
+    /// rejected when empty, oversized, `|`-bearing or control-bearing (see
+    /// [`validate_canonical_field`]). `m`/`e`/`s`/`d`/`mac` are covered by
+    /// their own decode/parse checks.
     pub fn parse(path_doc_id: &str, query: &str) -> Result<Self, VerifyError> {
         validate_canonical_field(path_doc_id)?;
         let mut method = None;
@@ -303,6 +451,9 @@ impl UrlToken {
         let mut subject_tag = None;
         let mut mac = None;
         let mut jti = None;
+        let mut collection = None;
+        let mut sha256 = None;
+        let mut disposition = None;
 
         for pair in query.split('&') {
             let (k, v) = pair.split_once('=').ok_or(VerifyError::Malformed)?;
@@ -312,7 +463,10 @@ impl UrlToken {
                 "a" if app_id.is_none() => app_id = Some(v),
                 "u" if subject_tag.is_none() => subject_tag = Some(v),
                 "mac" if mac.is_none() => mac = Some(v),
-                "jti" if jti.is_none() => jti = Some(v.to_string()),
+                "jti" if jti.is_none() => jti = Some(v),
+                "c" if collection.is_none() => collection = Some(v),
+                "s" if sha256.is_none() => sha256 = Some(v),
+                "d" if disposition.is_none() => disposition = Some(v),
                 _ => {}
             }
         }
@@ -326,12 +480,32 @@ impl UrlToken {
             .ok_or(VerifyError::Malformed)?
             .parse()
             .map_err(|_| VerifyError::Malformed)?;
-        let app_id = app_id.ok_or(VerifyError::Malformed)?.to_string();
-        let subject_tag = subject_tag.ok_or(VerifyError::Malformed)?.to_string();
+        let app_id = percent_decode(app_id.ok_or(VerifyError::Malformed)?)?;
+        let subject_tag = percent_decode(subject_tag.ok_or(VerifyError::Malformed)?)?;
+        let jti = match jti {
+            Some(v) => Some(percent_decode(v)?),
+            None => None,
+        };
+        let collection = match collection {
+            Some(v) => Some(percent_decode(v)?),
+            None => None,
+        };
+        let sha256 = match sha256 {
+            Some(v) => {
+                Some(normalize_sha256_field(&percent_decode(v)?).ok_or(VerifyError::Malformed)?)
+            }
+            None => None,
+        };
+        let disposition =
+            Disposition::parse(&percent_decode(disposition.ok_or(VerifyError::Malformed)?)?)
+                .ok_or(VerifyError::Malformed)?;
         validate_canonical_field(&app_id)?;
         validate_canonical_field(&subject_tag)?;
         if let Some(jti) = &jti {
             validate_canonical_field(jti)?;
+        }
+        if let Some(collection) = &collection {
+            validate_canonical_field(collection)?;
         }
         let mac_b64 = mac.ok_or(VerifyError::Malformed)?;
         let mac = URL_SAFE_NO_PAD
@@ -345,6 +519,9 @@ impl UrlToken {
             app_id,
             subject_tag,
             jti,
+            collection,
+            sha256,
+            disposition,
             mac,
         })
     }
@@ -375,6 +552,9 @@ mod tests {
                     subject: "household:1",
                     ttl_secs: ttl,
                     jti: None,
+                    collection: None,
+                    sha256: None,
+                    disposition: Disposition::Attachment,
                 },
                 NOW,
             )
@@ -406,6 +586,7 @@ mod tests {
         assert_eq!(verified.doc_id, "01JEXAMPLEDOCID0000000000");
         assert_eq!(verified.app_id, "app_test");
         assert_eq!(verified.method, Method::Get);
+        assert_eq!(verified.disposition, Disposition::Attachment);
     }
 
     #[test]
@@ -440,6 +621,57 @@ mod tests {
             s.verify(&token, Method::Get, NOW),
             Err(VerifyError::BadSignature)
         );
+    }
+
+    /// Signed query parameters ride inside the MAC: flipping `d`, `c` or
+    /// `s` on the wire breaks the signature (§5.2 fail-closed).
+    #[test]
+    fn tampered_signed_query_params_are_rejected() {
+        let s = signer("n1", 0x42);
+        let minted = s
+            .mint(
+                MintRequest {
+                    method: Method::Get,
+                    doc_id: "doc",
+                    app_id: "app_test",
+                    subject: "subject",
+                    ttl_secs: None,
+                    jti: None,
+                    collection: Some("vault"),
+                    sha256: Some("A".repeat(64).as_str()),
+                    disposition: Disposition::Inline,
+                },
+                NOW,
+            )
+            .unwrap();
+        let token = token_of(&minted);
+        assert_eq!(token.disposition, Disposition::Inline);
+        assert_eq!(token.collection.as_deref(), Some("vault"));
+        assert_eq!(
+            token.sha256.as_deref(),
+            Some("a".repeat(64).as_str()),
+            "declared sha256 is normalized to lowercase"
+        );
+        for tampered in [
+            UrlToken {
+                disposition: Disposition::Attachment,
+                ..token.clone()
+            },
+            UrlToken {
+                collection: Some("other".to_string()),
+                ..token.clone()
+            },
+            UrlToken {
+                sha256: Some("b".repeat(64)),
+                ..token.clone()
+            },
+        ] {
+            assert_eq!(
+                s.verify(&tampered, Method::Get, NOW),
+                Err(VerifyError::BadSignature),
+                "tampered param must fail closed"
+            );
+        }
     }
 
     #[test]
@@ -486,11 +718,15 @@ mod tests {
     #[test]
     fn malformed_query_is_rejected() {
         for bad in [
-            "m=get&e=1&a=app&u=tag",                   // missing mac
+            "m=get&e=1&a=app&u=tag&mac=AAAA", // missing d (disposition is signed, always present)
             "m=get&e=notanumber&a=app&u=tag&mac=AAAA", // bad expiry
-            "m=fly&e=1&a=app&u=tag&mac=AAAA",          // unknown method
-            "m=get&e=1&a=app&u=tag&mac=!!!!",          // undecodable mac
-            "m=get&e=1&u=tag&mac=AAAA",                // missing app
+            "m=fly&e=1&a=app&u=tag&mac=AAAA&d=inline", // unknown method
+            "m=get&e=1&a=app&u=tag&d=inline", // missing mac
+            "m=get&e=1&a=app&u=tag&mac=!!!!&d=inline", // undecodable mac
+            "m=get&e=1&u=tag&mac=AAAA&d=inline", // missing app
+            "m=get&e=1&a=app&u=tag&mac=AAAA&d=sneaky", // unknown disposition
+            "m=get&e=1&a=app&u=tag&mac=AAAA&d=", // empty disposition
+            "m=get&e=1&a=app&u=tag&mac=AAAA&s=xyz&d=inline", // bad declared sha256
         ] {
             assert_eq!(
                 UrlToken::parse("doc", bad).unwrap_err(),
@@ -503,17 +739,35 @@ mod tests {
     /// The canonical string is `|`-joined without escaping, so every
     /// canonical field must be non-empty and `|`-free at parse — the
     /// `/v1/o/{doc_id}` byte path feeds attacker-controlled values here.
+    /// Encoded separators (`%7C`) must not survive decoding past validation.
     #[test]
     fn parse_rejects_empty_and_separator_fields() {
         for (doc_id, query) in [
-            ("", "m=get&e=1&a=app&u=tag&mac=AAAA"), // empty path doc_id
-            ("do|c", "m=get&e=1&a=app&u=tag&mac=AAAA"), // | in path doc_id
-            ("doc", "m=get&e=1&a=&u=tag&mac=AAAA"), // empty app_id
-            ("doc", "m=get&e=1&a=ap|p&u=tag&mac=AAAA"), // | in app_id
-            ("doc", "m=get&e=1&a=app&u=&mac=AAAA"), // empty subject_tag
-            ("doc", "m=get&e=1&a=app&u=ta|g&mac=AAAA"), // | in subject_tag
-            ("doc", "m=get&e=1&a=app&u=tag&mac=AAAA&jti="), // empty jti
-            ("doc", "m=get&e=1&a=app&u=tag&mac=AAAA&jti=no|ce"), // | in jti
+            ("", "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment"), // empty path doc_id
+            ("do|c", "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment"), // | in path doc_id
+            ("do\x7fc", "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment"), // control char in doc_id
+            (
+                "doc",
+                "m=get&e=1&a=&u=tag&mac=AAAA&d=attachment", // empty app_id
+            ),
+            ("doc", "m=get&e=1&a=ap%7Cp&u=tag&mac=AAAA&d=attachment"), // encoded | in app_id
+            ("doc", "m=get&e=1&a=app&u=&mac=AAAA&d=attachment"),       // empty subject_tag
+            (
+                "doc",
+                "m=get&e=1&a=app&u=ta%7Cg&mac=AAAA&d=attachment", // encoded | in tag
+            ),
+            (
+                "doc",
+                "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&jti=", // empty jti
+            ),
+            (
+                "doc",
+                "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&jti=no%7Cce", // encoded | in jti
+            ),
+            (
+                "doc",
+                "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&c=%7Ccoll", // encoded | in collection
+            ),
         ] {
             assert_eq!(
                 UrlToken::parse(doc_id, query).unwrap_err(),
@@ -535,6 +789,9 @@ mod tests {
             subject: "household:1",
             ttl_secs: None,
             jti: None,
+            collection: None,
+            sha256: None,
+            disposition: Disposition::Attachment,
         };
         for bad in [
             MintRequest {
@@ -543,6 +800,10 @@ mod tests {
             },
             MintRequest {
                 doc_id: "do|c",
+                ..base.clone()
+            },
+            MintRequest {
+                doc_id: "do\nc",
                 ..base.clone()
             },
             MintRequest {
@@ -559,6 +820,22 @@ mod tests {
             },
             MintRequest {
                 jti: Some("no|ce"),
+                ..base.clone()
+            },
+            MintRequest {
+                collection: Some(""),
+                ..base.clone()
+            },
+            MintRequest {
+                collection: Some("co|l"),
+                ..base.clone()
+            },
+            MintRequest {
+                sha256: Some("not-a-digest"),
+                ..base.clone()
+            },
+            MintRequest {
+                sha256: Some("a".repeat(63).as_str()),
                 ..base
             },
         ] {
@@ -568,6 +845,83 @@ mod tests {
                 "mint must reject the input"
             );
         }
+    }
+
+    /// R-B3: mint serializes the doc_id path segment percent-encoded —
+    /// `?`, `#`, `&`, space, `%`, `/` … cannot split the URL — and the raw
+    /// value round-trips back through parse, MAC intact.
+    #[test]
+    fn mint_percent_encodes_special_characters() {
+        let s = signer("n1", 0x42);
+        for special in [
+            "do?c", "do#c", "do&c", "do c", "do%c", "do/c", "do=c", "+trap",
+        ] {
+            let minted = s
+                .mint(
+                    MintRequest {
+                        method: Method::Get,
+                        doc_id: special,
+                        app_id: "app_test",
+                        subject: "subject",
+                        ttl_secs: None,
+                        jti: None,
+                        collection: None,
+                        sha256: None,
+                        disposition: Disposition::Attachment,
+                    },
+                    NOW,
+                )
+                .unwrap_or_else(|e| panic!("{special:?} should be mintable: {e}"));
+
+            // The URL path between /v1/o/ and ? contains none of the raw
+            // special characters (except '%' itself, which belongs to the
+            // escape sequences), and no raw specials appear in query values.
+            let (path, query) = minted.url.split_once('?').unwrap();
+            let encoded_doc_id = path.rsplit('/').next().unwrap();
+            for ch in ['?', '#', '&', ' ', '/', '='] {
+                assert!(!encoded_doc_id.contains(ch), "{special:?} → {}", minted.url);
+            }
+            // The mac parameter must be the last one: a raw special in the
+            // path or a value could not have shifted the parse.
+            assert!(minted.url.rsplit_once("mac=").is_some());
+
+            // Round trip: decoded back to the raw doc_id, MAC still verifies.
+            let token = UrlToken::parse(special, query).unwrap();
+            assert_eq!(token.doc_id, special);
+            assert_eq!(
+                s.verify(&token, Method::Get, NOW).map(|_| ()),
+                Ok(()),
+                "{special:?} must round-trip"
+            );
+        }
+    }
+
+    /// Collection labels are opaque app strings (§2.3): spaces and special
+    /// characters survive mint → URL → parse with the MAC intact.
+    #[test]
+    fn collection_and_disposition_round_trip() {
+        let s = signer("n1", 0x42);
+        let minted = s
+            .mint(
+                MintRequest {
+                    method: Method::Put,
+                    doc_id: "doc",
+                    app_id: "app_test",
+                    subject: "subject",
+                    ttl_secs: None,
+                    jti: None,
+                    collection: Some("vault docs #1"),
+                    sha256: None,
+                    disposition: Disposition::Inline,
+                },
+                NOW,
+            )
+            .unwrap();
+        assert!(minted.url.contains("c=vault%20docs%20%231"));
+        let token = token_of(&minted);
+        assert_eq!(token.collection.as_deref(), Some("vault docs #1"));
+        assert_eq!(token.disposition, Disposition::Inline);
+        assert_eq!(s.verify(&token, Method::Put, NOW).map(|_| ()), Ok(()));
     }
 
     #[test]
@@ -602,6 +956,9 @@ mod tests {
                     subject: "subject",
                     ttl_secs: None,
                     jti: Some("nonce-1"),
+                    collection: None,
+                    sha256: None,
+                    disposition: Disposition::Attachment,
                 },
                 NOW,
             )
@@ -617,5 +974,47 @@ mod tests {
             s.verify(&stripped, Method::Get, NOW),
             Err(VerifyError::BadSignature)
         );
+    }
+
+    /// Overlong canonical fields are rejected at both ends: real inputs are
+    /// short, and the cap keeps attacker URLs and audit rows bounded.
+    #[test]
+    fn overlong_fields_are_rejected() {
+        let s = signer("n1", 0x42);
+        let long = "a".repeat(129);
+        assert_eq!(
+            s.mint(
+                MintRequest {
+                    method: Method::Get,
+                    doc_id: &long,
+                    app_id: "app",
+                    subject: "subject",
+                    ttl_secs: None,
+                    jti: None,
+                    collection: None,
+                    sha256: None,
+                    disposition: Disposition::Attachment,
+                },
+                NOW,
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
+        assert_eq!(
+            UrlToken::parse(&long, "m=get&e=1&a=app&u=tag&mac=AAAA&d=inline").unwrap_err(),
+            VerifyError::Malformed
+        );
+    }
+
+    #[test]
+    fn disposition_defaults_to_attachment() {
+        assert_eq!(Disposition::default(), Disposition::Attachment);
+        assert_eq!(Disposition::parse("inline"), Some(Disposition::Inline));
+        assert_eq!(
+            Disposition::parse("attachment"),
+            Some(Disposition::Attachment)
+        );
+        assert_eq!(Disposition::parse("Inline"), None);
+        assert_eq!(Disposition::parse(""), None);
     }
 }
