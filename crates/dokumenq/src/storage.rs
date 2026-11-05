@@ -60,6 +60,15 @@ pub struct StoredObject {
     pub size: u64,
 }
 
+/// One object on disk, as the GC sweep's listing reports it (§3.1
+/// content-addressed layout). `sha256` is the FILE NAME — validated lowercase
+/// hex below, never derived from unvalidated input.
+#[derive(Debug, Clone)]
+pub struct ListedObject {
+    pub sha256: String,
+    pub size: u64,
+}
+
 impl ObjectStore {
     pub fn new(data_root: &Path) -> Self {
         Self {
@@ -119,6 +128,101 @@ impl ObjectStore {
             data_dir: self.data_dir.clone(),
         })
     }
+
+    /// Lists up to `max` objects from the content-addressed store (§3.1),
+    /// walking `data/<aa>/<bb>/<sha256>` in sorted order so runs are
+    /// deterministic. The GC sweep (§3.2 refcounted GC) consumes this and
+    /// bounds itself with the cap: the caller passes bound+1 and treats a
+    /// full page as "listing truncated" (the one-extra-row pattern). The
+    /// walk stops at the cap, so a huge store cannot wedge a sweep.
+    ///
+    /// Conservative by construction: only REGULAR files whose name is exactly
+    /// 64 lowercase hex characters are reported — the temp directory (`tmp/`,
+    /// in-flight `*.part` uploads) is skipped, foreign or symlinked entries
+    /// are never reported, and therefore never deleted, by the GC. An absent
+    /// data dir is an empty store (nothing published yet), not a listing
+    /// failure; missing fanout levels deeper in the tree stay errors — the
+    /// sweep must see them, not silently skip half the store.
+    pub async fn list_objects(&self, max: usize) -> Result<Vec<ListedObject>, ObjectError> {
+        let mut out = Vec::new();
+        if max == 0 {
+            return Ok(out);
+        }
+        let top = match tokio::fs::read_dir(&self.data_dir).await {
+            Ok(entries) => collect_sorted(entries, DirsOnly::Yes).await?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for fanout_a in top {
+            if fanout_a == "tmp" {
+                // In-flight upload staging (ObjectStore::writer) — never an
+                // object, never GC-reachable.
+                continue;
+            }
+            let level_a = self.data_dir.join(&fanout_a);
+            let level_b =
+                collect_sorted(tokio::fs::read_dir(&level_a).await?, DirsOnly::Yes).await?;
+            for fanout_b in level_b {
+                let leaf = level_a.join(&fanout_b);
+                let mut names =
+                    collect_sorted(tokio::fs::read_dir(&leaf).await?, DirsOnly::No).await?;
+                names.retain(|name| is_object_digest(name));
+                for name in names {
+                    let meta = tokio::fs::metadata(leaf.join(&name)).await?;
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    out.push(ListedObject {
+                        sha256: name,
+                        size: meta.len(),
+                    });
+                    if out.len() == max {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Entry-type filter for [`collect_sorted`]: the §3.1 fanout levels are
+/// directories, the leaf level is regular files.
+#[derive(Clone, Copy)]
+enum DirsOnly {
+    Yes,
+    No,
+}
+
+/// Sorted entry names of one directory, filtered to directories or regular
+/// files. `file_type` on a DirEntry never follows symlinks, so links stay
+/// invisible to the walk either way.
+async fn collect_sorted(
+    mut entries: tokio::fs::ReadDir,
+    dirs_only: DirsOnly,
+) -> Result<Vec<String>, ObjectError> {
+    let mut names: Vec<String> = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let want = match dirs_only {
+            DirsOnly::Yes => entry.file_type().await?.is_dir(),
+            DirsOnly::No => entry.file_type().await?.is_file(),
+        };
+        if want {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Exactly 64 lowercase hex characters — the on-disk object naming the
+/// service itself produces (hex::encode of the digest, §3.1). Anything else
+/// is foreign state and stays out of listings (and out of GC reach).
+fn is_object_digest(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 struct WriterInner {
@@ -393,5 +497,61 @@ mod tests {
             s.object_path(&good).unwrap(),
             dir.path().join("data").join("aa").join("aa").join(&good)
         );
+    }
+
+    /// Only 64-char lowercase hex names are object digests (§3.1); anything
+    /// else on disk is foreign state the GC must never see.
+    #[test]
+    fn is_object_digest_accepts_only_service_produced_names() {
+        assert!(is_object_digest(&"ab".repeat(32)));
+        assert!(is_object_digest(&"0123456789abcdef".repeat(4)));
+        assert!(!is_object_digest(&"AB".repeat(32)), "uppercase is foreign");
+        assert!(!is_object_digest(&"g".repeat(64)));
+        assert!(!is_object_digest("upload.part"));
+        assert!(!is_object_digest(&"a".repeat(63)));
+        assert!(!is_object_digest(""));
+    }
+
+    /// The GC's listing (§3.2): sorted, capped, and blind to anything that
+    /// is not a published object — foreign files, in-flight temp uploads,
+    /// and stray non-file entries never enter the purge path.
+    #[tokio::test]
+    async fn list_objects_lists_sorted_caps_and_skips_foreign_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shas = Vec::new();
+        let mut sizes = std::collections::HashMap::new();
+        for content in ["alpha", "beta", "gamma"] {
+            let stored = write_object(dir.path(), 100, &[content.as_bytes()])
+                .await
+                .unwrap();
+            shas.push(stored.sha256.clone());
+            sizes.insert(stored.sha256, content.len());
+        }
+        // Foreign state that must stay invisible to listings.
+        let foreign = dir.path().join("data").join("zz").join("not-a-digest");
+        std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let upper = dir.path().join("data").join("zz").join("AB".repeat(32));
+        std::fs::write(&upper, b"foreign too").unwrap();
+        let tmp = dir.path().join("data").join("tmp").join("x.part");
+        std::fs::create_dir_all(tmp.parent().unwrap()).unwrap();
+        std::fs::write(&tmp, b"partial upload").unwrap();
+
+        let s = store(dir.path());
+        let mut listed = s.list_objects(100).await.unwrap();
+        listed.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+        let mut expected = shas.clone();
+        expected.sort();
+        assert_eq!(
+            listed.iter().map(|o| o.sha256.clone()).collect::<Vec<_>>(),
+            expected,
+            "exactly the published objects, in sorted order"
+        );
+        assert!(listed.iter().all(|o| sizes[&o.sha256] == o.size as usize));
+
+        // The cap truncates the walk (the sweep's bound).
+        let capped = s.list_objects(2).await.unwrap();
+        assert_eq!(capped.len(), 2);
+        assert!(s.list_objects(0).await.unwrap().is_empty());
     }
 }

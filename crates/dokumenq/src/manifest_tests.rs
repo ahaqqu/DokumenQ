@@ -879,3 +879,353 @@ async fn soft_delete_keeps_shared_object_referenced() {
         "the live sibling still resolves"
     );
 }
+
+// --- GC sweep store layer (§3.2 refcounted GC, §9 Q6 grace window) ---
+
+async fn seed_gc_document(store: &Store, id: &str, sha: &str) {
+    store
+        .record_upload(
+            NewDocument {
+                id,
+                app_id: "app_a",
+                collection: None,
+                owner_subject: "tag1",
+                owner_subject_kind: SubjectKind::SubjectTag,
+                filename: "f.bin",
+                mime: "application/octet-stream",
+                size: 1,
+                sha256: sha,
+                home_node: "n1",
+                created_at: 1_000,
+            },
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: Some("tag1"),
+                action: "object.put",
+                document_id: Some(id),
+                ip: None,
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn count_rows(store: &Store, table: &str, doc_id: &str) -> i64 {
+    // Table and column names in these tests are compile-time literals, never
+    // input; the documents table keys on `id`, the child tables on
+    // `document_id`.
+    let column = if table == "documents" {
+        "id"
+    } else {
+        "document_id"
+    };
+    let sql = format!("SELECT COUNT(*) AS n FROM {table} WHERE {column} = ?1");
+    sqlx::query(&sql)
+        .bind(doc_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .get("n")
+}
+
+#[tokio::test]
+async fn list_expired_soft_deleted_orders_filters_and_bounds() {
+    let (_dir, store) = temp_store().await;
+    seed_gc_document(&store, "doc_live", &"a".repeat(64)).await;
+    seed_gc_document(&store, "doc_fresh", &"b".repeat(64)).await;
+    seed_gc_document(&store, "doc_old1", &"c".repeat(64)).await;
+    seed_gc_document(&store, "doc_old2", &"d".repeat(64)).await;
+    seed_gc_document(&store, "doc_old3", &"e".repeat(64)).await;
+    let now = 10_000;
+    store
+        .soft_delete_document(
+            "app_a",
+            "doc_fresh",
+            now - 100, // inside the 30-day grace window
+            AuditEntry {
+                node: "n1",
+                action: "document.delete",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for (id, age) in [("doc_old1", 40), ("doc_old2", 31), ("doc_old3", 35)] {
+        store
+            .soft_delete_document(
+                "app_a",
+                id,
+                now - age * 86_400,
+                AuditEntry {
+                    node: "n1",
+                    action: "document.delete",
+                    result: "ok",
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let cutoff = now - 30 * 86_400;
+    let expired = store.list_expired_soft_deleted(cutoff, 100).await.unwrap();
+    let ids: Vec<&str> = expired.iter().map(|c| c.id.as_str()).collect();
+    // Oldest deletion first, deterministic within a timestamp; live and
+    // within-grace rows never appear.
+    assert_eq!(ids, ["doc_old1", "doc_old3", "doc_old2"]);
+    assert!(expired.iter().all(|c| c.deleted_at <= cutoff));
+    assert_eq!(expired[0].app_id, "app_a");
+    assert_eq!(expired[0].subject_kind, "subject_tag");
+    assert_eq!(expired[0].sha256, "c".repeat(64));
+
+    // The bound truncates deterministically; count reports the remainder.
+    let page = store.list_expired_soft_deleted(cutoff, 2).await.unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(store.count_expired_soft_deleted(cutoff).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn collect_document_hard_deletes_children_and_row_with_its_audit_row() {
+    let (_dir, store) = temp_store().await;
+    seed_gc_document(&store, "doc1", &"a".repeat(64)).await;
+    sqlx::query(
+        "INSERT INTO read_grants (document_id, grantee_subject_tag, permission, expires_at)
+         VALUES ('doc1', 'tag_g', 'read', NULL)",
+    )
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    store
+        .soft_delete_document(
+            "app_a",
+            "doc1",
+            5_000,
+            AuditEntry {
+                node: "n1",
+                action: "document.delete",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let collected = store
+        .collect_document(
+            "doc1",
+            AuditEntry {
+                node: "n1",
+                app_id: Some("app_a"),
+                subject_tag: Some("tag1"),
+                action: "gc.document.collect",
+                document_id: Some("doc1"),
+                ip: Some("127.0.0.1"),
+                result: "ok",
+            },
+        )
+        .await
+        .unwrap();
+    assert!(collected);
+    // Children and the row itself are gone; the audit row the §6 DELETE
+    // transaction wrote survives (rows outlive documents, §3.2 no-FK), and
+    // the collection's own row is in the log.
+    assert_eq!(count_rows(&store, "object_refs", "doc1").await, 0);
+    assert_eq!(count_rows(&store, "read_grants", "doc1").await, 0);
+    assert_eq!(count_rows(&store, "documents", "doc1").await, 0);
+    assert_eq!(
+        store.audit_action_count("document.delete").await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .audit_action_count("gc.document.collect")
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// The live-document immunity invariant: `collect_document` never touches a
+/// row whose `deleted_at` is NULL, whatever the caller claims.
+#[tokio::test]
+async fn collect_document_refuses_live_documents() {
+    let (_dir, store) = temp_store().await;
+    seed_gc_document(&store, "doc1", &"a".repeat(64)).await;
+
+    let collected = store
+        .collect_document(
+            "doc1",
+            AuditEntry {
+                node: "n1",
+                action: "gc.document.collect",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!collected);
+    assert_eq!(count_rows(&store, "documents", "doc1").await, 1);
+    assert_eq!(count_rows(&store, "object_refs", "doc1").await, 1);
+    assert_eq!(
+        store
+            .audit_action_count("gc.document.collect")
+            .await
+            .unwrap(),
+        0,
+        "nothing happened, nothing audited"
+    );
+}
+
+#[tokio::test]
+async fn collect_document_returns_false_for_unknown_documents() {
+    let (_dir, store) = temp_store().await;
+    let collected = store
+        .collect_document(
+            "ghost",
+            AuditEntry {
+                node: "n1",
+                action: "gc.document.collect",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!collected);
+}
+
+/// §3.2 refcount gate: a sha stays referenced while ANY object_refs row OR
+/// documents row carries it (a purge that fired while any referencing row
+/// survived would create refs-without-bytes — the byte path's hard-500
+/// direction).
+#[tokio::test]
+async fn sha_is_referenced_unions_refs_and_documents() {
+    let (_dir, store) = temp_store().await;
+    let sha = "a".repeat(64);
+    seed_gc_document(&store, "doc1", &sha).await;
+    seed_gc_document(&store, "doc2", &sha).await;
+    assert!(store.sha_is_referenced(&sha).await.unwrap());
+
+    store
+        .soft_delete_document(
+            "app_a",
+            "doc1",
+            5_000,
+            AuditEntry {
+                node: "n1",
+                action: "document.delete",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.sha_is_referenced(&sha).await.unwrap(),
+        "soft-deleted documents keep their ref"
+    );
+
+    store
+        .collect_document(
+            "doc1",
+            AuditEntry {
+                node: "n1",
+                action: "gc.document.collect",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(store.sha_is_referenced(&sha).await.unwrap(), "doc2 remains");
+
+    // Defensive union: a documents row without its refs row (a past-state
+    // inconsistency) still protects the bytes.
+    sqlx::query("DELETE FROM object_refs WHERE document_id = 'doc2'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert!(store.sha_is_referenced(&sha).await.unwrap());
+
+    // Only when the last referencing row — of either table — is gone is the
+    // object purgeable.
+    store
+        .soft_delete_document(
+            "app_a",
+            "doc2",
+            5_000,
+            AuditEntry {
+                node: "n1",
+                action: "document.delete",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .collect_document(
+            "doc2",
+            AuditEntry {
+                node: "n1",
+                action: "gc.document.collect",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!store.sha_is_referenced(&sha).await.unwrap());
+}
+
+/// The purge candidate filter: listed shas minus every sha referenced by
+/// object_refs OR documents.
+#[tokio::test]
+async fn unreferenced_objects_anti_joins_both_reference_tables() {
+    let (_dir, store) = temp_store().await;
+    seed_gc_document(&store, "doc1", &"a".repeat(64)).await;
+    let listed = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+    let listed_refs: Vec<String> = listed.to_vec();
+    let unreferenced = store.unreferenced_objects(&listed_refs).await.unwrap();
+    assert_eq!(unreferenced, ["b".repeat(64), "c".repeat(64)]);
+
+    // After collection the collected sha joins the candidates.
+    store
+        .soft_delete_document(
+            "app_a",
+            "doc1",
+            5_000,
+            AuditEntry {
+                node: "n1",
+                action: "document.delete",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .collect_document(
+            "doc1",
+            AuditEntry {
+                node: "n1",
+                action: "gc.document.collect",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let unreferenced = store.unreferenced_objects(&listed_refs).await.unwrap();
+    assert_eq!(
+        unreferenced,
+        ["a".repeat(64), "b".repeat(64), "c".repeat(64)]
+    );
+
+    // Empty listing → empty result, no temp table churn.
+    assert!(store.unreferenced_objects(&[]).await.unwrap().is_empty());
+}

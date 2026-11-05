@@ -75,6 +75,14 @@ use crate::util;
 
 mod upload;
 
+/// The GC subdomain (§3.2 refcounted GC, §9 Q6 grace window): the sweep
+/// engine and its §6 internal/admin trigger endpoint. A sibling of
+/// [`upload`] for the same reason the byte path got its own subdomain —
+/// the sweep has its own gate (admin token, §5.8) and its own crash-safety
+/// ordering rules; keeping them beside the document semantics they operate
+/// on keeps `http.rs` thin.
+pub(crate) mod gc;
+
 /// R3-B4 markers: each CRUD endpoint declares its reject-row action (§5.5)
 /// and its §5.7 per-IP surface for the [`crate::app_auth`] identity
 /// extractors. The extractors then perform the pre-auth per-IP gate and the
@@ -488,10 +496,21 @@ async fn reject_row(
 /// `'raw'`. An unknown (corrupt) kind also derives: the safe failure keeps
 /// raw material out of audit rows at worst at the cost of correlation.
 fn audit_subject_tag(signer: &Signer, record: &DocumentRecord) -> String {
-    if record.subject_kind == SubjectKind::SubjectTag.as_str() {
-        record.owner_subject.clone()
+    audit_subject_tag_for(signer, &record.subject_kind, &record.owner_subject)
+}
+
+/// Kind-exact derivation over the raw fields — the same rule as
+/// [`audit_subject_tag`] for callers holding a candidate row (GC sweep)
+/// rather than a full [`DocumentRecord`]. One copy of the A1 rule.
+pub(crate) fn audit_subject_tag_for(
+    signer: &Signer,
+    subject_kind: &str,
+    owner_subject: &str,
+) -> String {
+    if subject_kind == SubjectKind::SubjectTag.as_str() {
+        owner_subject.to_string()
     } else {
-        signer.subject_tag(&record.owner_subject)
+        signer.subject_tag(owner_subject)
     }
 }
 

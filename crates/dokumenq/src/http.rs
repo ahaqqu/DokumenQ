@@ -60,6 +60,10 @@ pub fn router(state: AppState) -> Router {
             post(authorize).layer(DefaultBodyLimit::max(AUTHORIZE_BODY_LIMIT)),
         )
         .route("/v1/internal/admin/apps", post(register_app))
+        // §6 admin & ops: the GC sweep trigger (§3.2 refcounted GC, §9 Q6).
+        // Same gate family as registration: admin token + private interface
+        // (§5.8), enforced inside the handler.
+        .route("/v1/internal/admin/gc", post(documents::gc::trigger_sweep))
         .nest("/v1/documents", documents::router())
         .route("/v1/documents/", any(crate::error::uniform_404))
         .nest("/v1/o", byte_endpoints::router())
@@ -183,8 +187,9 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 /// in-process half of the private-interface gate — never trust the default
 /// listen address alone (a single env change would otherwise expose the
 /// route). Behind nginx the direct peer is always loopback, so the check is
-/// free in the deployed topology.
-fn private_interface(addr: &SocketAddr) -> bool {
+/// free in the deployed topology. Shared by every internal handler
+/// (registration, GC trigger).
+pub(crate) fn private_interface(addr: &SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
 

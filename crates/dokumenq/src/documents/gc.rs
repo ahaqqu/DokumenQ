@@ -1,0 +1,937 @@
+//! Garbage collection (DESIGN.md §3.2 refcounted GC, §9 Q6 owner decision,
+//! §7.3 `DOKUMENQ_GC_GRACE_DAYS`): the sweep that turns soft deletes into
+//! reclaimed bytes, plus the §6 internal/admin trigger endpoint.
+//!
+//! Semantics (§6, §9 Q6): `DELETE /v1/documents/{id}` soft-deletes by
+//! setting `deleted_at`; the grace window (default 30 days, the owner's Q6
+//! decision) is anchored on that timestamp — a document is collectible
+//! exactly when `deleted_at <= now - grace`. Collection is a hard delete:
+//! the `object_refs` row, any `read_grants` rows, and the `documents` row
+//! leave in ONE transaction with the §5.5 audit row (§6 pins "audit row
+//! written in the same transaction; audit outlives the document" for
+//! DELETE — applied here where the document row itself is removed; §3.2
+//! gives audit_log no FK precisely because its rows outlive documents).
+//! Live documents are never touched: [`crate::manifest::Store::collect_document`]
+//! refuses rows with `deleted_at IS NULL` (the immunity predicate), and the
+//! candidate query only sees soft-deleted rows.
+//!
+//! Byte reclamation (§3.2: "refcounted GC") is a separate, later phase keyed
+//! on the content-addressed store itself: every object on disk (§3.1) whose
+//! sha is referenced by NEITHER `object_refs` NOR `documents` is an orphan
+//! and is unlinked — after refs drop, a collected document's bytes are
+//! simply orphans of this same rule, so one pass serves both. Ordering is
+//! the crash-safety core (refs-without-bytes is the one corrupt direction —
+//! the byte path answers it with a hard 500, "object missing"):
+//!
+//! 1. refs/documents rows drop first (transactional, audited);
+//! 2. bytes are unlinked only afterwards, against a FRESH anti-join of the
+//!    storage listing vs the manifest, so anything that gained a reference
+//!    between the two phases is protected;
+//! 3. a fresh-stat mtime stability guard (1 h) keeps an in-flight publish
+//!    (rename → record_upload) from losing its bytes to a purge: a publish
+//!    that renamed before the listing reports fresh mtime and is skipped
+//!    this run; the residual stat→unlink microsecond window is the price of
+//!    the rename not being manifest-serialized, and it only opens for a sha
+//!    that is BOTH unreferenced for 30+ days AND concurrently re-published
+//!    in that instant.
+//!
+//! The other direction is benign by design (§3.1): bytes without refs are
+//! content-addressed orphans — collectable here, never a corruption.
+//!
+//! Bounds (§7.3 has one GC knob, the grace window): the sweep is bounded per
+//! run — max documents collected, max objects examined, max objects/bytes
+//! purged — and reports what remains so the operator can re-trigger; every
+//! step is idempotent (re-runs collect nothing twice) and deterministically
+//! ordered, so a huge backlog unwinds across runs without wedging the node.
+//!
+//! Trigger (§6 admin & ops surface, §5.8): `POST /v1/internal/admin/gc`,
+//! admin-token gated and private-interface gated in-process (the
+//! [`register_app`](crate::http::register_app) pattern) — deliberately NOT
+//! rate-limited (§5.7 enumerates the app-facing surfaces only) and with no
+//! in-process cadence (§7.3 names no GC schedule knob; an operator-triggered
+//! sweep is the systemd single-node MVP posture).
+//!
+//! Audit (§5.5): per-document collections commit their `gc.document.collect`
+//! row in the same transaction (fail-closed, mirroring §6 DELETE); per-object
+//! purges write `gc.object.purge` BEFORE the unlink (fail-closed gate — a
+//! purge never happens unaudited; an unlink that fails afterwards leaves the
+//! bytes collectable for a later run); each run appends a best-effort
+//! `gc.sweep` summary row. Subject correlation follows the A1 kind-exact
+//! derivation ([`super::audit_subject_tag_for`]) — raw subjects never enter
+//! rows.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use axum::Json;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+
+use super::audit_subject_tag_for;
+use crate::app_auth::bearer;
+use crate::audit::{audit, audit_best_effort};
+use crate::error::ApiError;
+use crate::http::{AppState, private_interface};
+use crate::manifest::AuditEntry;
+use crate::util;
+
+/// Per-run bound on hard-deleted documents (§9 Q6 backlog unwinds across
+/// runs; the summary reports what remains).
+const DEFAULT_MAX_DOCUMENTS: usize = 500;
+/// Per-run bound on objects examined in the storage listing (the walk stops
+/// here; a node beyond this needs re-triggered runs).
+const DEFAULT_MAX_EXAMINE_OBJECTS: usize = 50_000;
+/// Per-run bound on unlinks (the wedge guard for purge storms).
+const DEFAULT_MAX_PURGE_OBJECTS: usize = 2_000;
+/// Per-run bound on reclaimed bytes (the wedge guard the task pins: max
+/// documents / max bytes per run).
+const DEFAULT_MAX_PURGE_BYTES: u64 = 256 * 1024 * 1024;
+/// An object younger than this is never purged, however unreferenced (the
+/// in-flight-publish guard above: rename → record_upload is normally
+/// sub-second, bounded by the manifest's busy timeout — an hour is a wide
+/// margin against lock contention and clock skew).
+const PURGE_STABILITY_SECS: i64 = 3_600;
+
+/// Sweep bounds (per run). Production runs use [`GcBounds::default`] (the
+/// named constants above); tests shrink them to exercise truncation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GcBounds {
+    pub max_documents: usize,
+    pub max_examine_objects: usize,
+    pub max_purge_objects: usize,
+    pub max_purge_bytes: u64,
+}
+
+impl Default for GcBounds {
+    fn default() -> Self {
+        Self {
+            max_documents: DEFAULT_MAX_DOCUMENTS,
+            max_examine_objects: DEFAULT_MAX_EXAMINE_OBJECTS,
+            max_purge_objects: DEFAULT_MAX_PURGE_OBJECTS,
+            max_purge_bytes: DEFAULT_MAX_PURGE_BYTES,
+        }
+    }
+}
+
+/// One sweep's outcome — the operator-facing summary and the truncation
+/// flags that say "re-trigger to continue".
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct GcSummary {
+    pub documents_collected: u64,
+    pub objects_purged: u64,
+    pub bytes_freed: u64,
+    /// Soft-deleted documents past the grace window still queued (the
+    /// document bound truncated this run).
+    pub documents_remaining: bool,
+    /// The storage listing or the purge bounds truncated this run.
+    pub objects_truncated: bool,
+    /// Orphans skipped by the mtime stability guard — they collect on a
+    /// later run, never lost.
+    pub skipped_fresh: u64,
+}
+
+/// Grace-window cutoff (§9 Q6, §7.3): the anchor is `deleted_at` — a
+/// document is collectible exactly when `deleted_at <= cutoff`.
+fn grace_cutoff(now: i64, grace_days: u32) -> i64 {
+    now - i64::from(grace_days) * 86_400
+}
+
+/// Runs one bounded, idempotent GC sweep. `now` is injected so the grace
+/// window is deterministic in tests; `ip` is the trigger's loopback address
+/// for the §5.5 rows.
+pub(crate) async fn run_sweep(
+    state: &AppState,
+    now: i64,
+    ip: Option<&str>,
+    bounds: GcBounds,
+) -> Result<GcSummary, ApiError> {
+    let cutoff = grace_cutoff(now, state.config.gc_grace_days);
+    tracing::info!(
+        node = %state.config.node_id,
+        cutoff,
+        "gc sweep starting (§3.2 refcounted GC, §9 Q6 grace window)"
+    );
+
+    // Phase 1 — document collection: refs/grants/document rows drop in one
+    // audited transaction per document, oldest deletion first, bounded.
+    let mut collected: usize = 0;
+    loop {
+        let budget = bounds.max_documents.saturating_sub(collected);
+        if budget == 0 {
+            break;
+        }
+        let batch = state
+            .store
+            .list_expired_soft_deleted(cutoff, budget as i64)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        let mut progress = 0usize;
+        for candidate in &batch {
+            // §5.5 A1: the audit row correlates by the kind-exact derived
+            // tag, never the raw subject.
+            let subject_tag = audit_subject_tag_for(
+                &state.signer,
+                &candidate.subject_kind,
+                &candidate.owner_subject,
+            );
+            let ok = state
+                .store
+                .collect_document(
+                    &candidate.id,
+                    AuditEntry {
+                        node: &state.config.node_id,
+                        app_id: Some(&candidate.app_id),
+                        subject_tag: Some(&subject_tag),
+                        action: "gc.document.collect",
+                        document_id: Some(&candidate.id),
+                        ip,
+                        result: "ok",
+                    },
+                )
+                .await?;
+            if ok {
+                progress += 1;
+            } else {
+                // The candidate vanished between the query and the delete
+                // (a concurrent sweep won). Nothing mutated, nothing audited.
+                tracing::debug!(doc_id = %candidate.id, "gc candidate already collected");
+            }
+        }
+        collected += progress;
+        if progress == 0 {
+            break;
+        }
+    }
+
+    // Phase 2 — byte reclamation: the listing is taken AFTER phase 1's
+    // commits, and the protected set is re-derived from the CURRENT manifest
+    // (the fresh anti-join), so anything that gained a reference in the
+    // meantime — including an in-flight upload's just-committed rows — is
+    // never purged.
+    let listed = state
+        .objects
+        .list_objects(bounds.max_examine_objects.saturating_add(1))
+        .await?;
+    let mut objects_truncated = listed.len() > bounds.max_examine_objects;
+    let shas: Vec<String> = listed.into_iter().map(|o| o.sha256).collect();
+    let candidates = state.store.unreferenced_objects(&shas).await?;
+
+    let purge_cutoff = now.saturating_sub(PURGE_STABILITY_SECS);
+    let purge_cutoff_time = UNIX_EPOCH + Duration::from_secs(purge_cutoff.max(0) as u64);
+
+    let mut purged: u64 = 0;
+    let mut bytes_freed: u64 = 0;
+    let mut skipped_fresh: u64 = 0;
+
+    for sha in candidates {
+        if purged >= bounds.max_purge_objects as u64 || bytes_freed >= bounds.max_purge_bytes {
+            objects_truncated = true;
+            break;
+        }
+        // The listing validated the digest when it reported the name; this
+        // re-derivation cannot fail, and an ObjectError here is an internal
+        // fault that must abort the sweep rather than skip a purge.
+        let path = state.objects.object_path(&sha)?;
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(meta) => meta,
+            // Vanished since the listing — someone else collected it; a
+            // content-addressed object has no other legitimate way to leave.
+            Err(_) => continue,
+        };
+        // Fresh-stat mtime stability guard (see module doc): skip objects
+        // modified within the stability window, and undateable ones — the
+        // conservative failure defers to a later run.
+        let dateable = match meta.modified() {
+            Ok(m) => m < purge_cutoff_time,
+            Err(_) => false,
+        };
+        if !dateable {
+            skipped_fresh += 1;
+            continue;
+        }
+        // §5.5 fail-closed gate: the purge never happens unaudited. The row
+        // commits BEFORE the unlink; if the unlink then fails (non-NotFound
+        // IO error) the bytes remain and a later run collects them again.
+        audit(state, None, None, "gc.object.purge", None, ip, "ok")
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "gc purge audit write failed; aborting purge (§5.5)");
+                ApiError::Unavailable("service temporarily unavailable")
+            })?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {
+                purged += 1;
+                bytes_freed += meta.len();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Raced away between the stat and the unlink — nothing to
+                // reclaim, nothing corrupted (bytes-absent is benign).
+            }
+            Err(e) => {
+                tracing::warn!(sha256 = %sha, error = %e, "gc unlink failed; left for next run");
+            }
+        }
+    }
+
+    let documents_remaining = state.store.count_expired_soft_deleted(cutoff).await? > 0;
+    let summary = GcSummary {
+        documents_collected: collected as u64,
+        objects_purged: purged,
+        bytes_freed,
+        documents_remaining,
+        objects_truncated,
+        skipped_fresh,
+    };
+    tracing::info!(
+        documents_collected = summary.documents_collected,
+        objects_purged = summary.objects_purged,
+        bytes_freed = summary.bytes_freed,
+        "gc sweep finished"
+    );
+    // Best-effort run summary (§5.5): every mutating step above carried its
+    // own fail-closed row — a lost summary loses metadata, never an unaudited
+    // mutation.
+    audit_best_effort(state, None, None, "gc.sweep", None, ip, "ok").await;
+    Ok(summary)
+}
+
+/// `POST /v1/internal/admin/gc` (§6 admin & ops, §5.8): the explicit sweep
+/// trigger. Same gate shape as app registration: non-loopback peers get the
+/// route-miss 404 (token never compared), then the admin bearer token.
+/// Deliberately rate-limit-free: §5.7 enumerates the app-facing surfaces
+/// (authorize, documents CRUD, byte endpoints); this is the internal surface
+/// an operator calls.
+pub(crate) async fn trigger_sweep(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !private_interface(&addr) {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let ip = addr.ip().to_string();
+    if !bearer(&headers).is_some_and(|t| state.admin_token.matches(&t)) {
+        audit_best_effort(
+            &state,
+            None,
+            None,
+            "admin.reject",
+            None,
+            Some(ip.as_str()),
+            "unauthorized",
+        )
+        .await;
+        return Err(ApiError::Unauthorized("invalid admin token"));
+    }
+    let summary = run_sweep(&state, util::unix_now(), Some(&ip), GcBounds::default()).await?;
+    Ok((StatusCode::OK, Json(summary)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        AdminToken, Config, ENV_ADMIN_TOKEN_FILE, ENV_BASE_URL, ENV_DATA_ROOT, ENV_NODE_ID,
+        ENV_SIGNING_SECRET_FILE,
+    };
+    use crate::documents::SubjectKind;
+    use crate::manifest::{NewDocument, SoftDeleteOutcome, Store};
+    use crate::rate_limit::RateLimiter;
+    use crate::signing::{Signer, SigningKey, TTL_MAX_HARD_CAP_SECS};
+    use axum::extract::State as ExtractState;
+    use sqlx::Row;
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    /// Fixed synthetic clock for the grace-window tests (§5.9: synthetic
+    /// fixtures only).
+    const NOW: i64 = 1_700_000_000;
+    const DAY: i64 = 86_400;
+
+    async fn test_state(root: &Path) -> AppState {
+        let vars: HashMap<&'static str, String> = HashMap::from([
+            (ENV_NODE_ID, "n1".to_string()),
+            (
+                ENV_SIGNING_SECRET_FILE,
+                "/srv/dokumenq/config/secrets/signing.key".to_string(),
+            ),
+            (
+                ENV_ADMIN_TOKEN_FILE,
+                "/srv/dokumenq/config/secrets/admin.token".to_string(),
+            ),
+            (ENV_BASE_URL, "https://dokumenq.ahaqqu.com".to_string()),
+            (ENV_DATA_ROOT, root.display().to_string()),
+        ]);
+        let config = Config::load(|name| vars.get(name).cloned()).unwrap();
+        std::fs::create_dir_all(config.manifest_db_path().parent().unwrap()).unwrap();
+        let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
+        let signer = Signer::new(
+            SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+            config.node_id.clone(),
+            config.base_url.clone(),
+            TTL_MAX_HARD_CAP_SECS,
+        );
+        let limiter = Arc::new(RateLimiter::new(config.rate_limits));
+        let objects = crate::storage::ObjectStore::new(&config.data_root);
+        AppState {
+            config: Arc::new(config),
+            store,
+            signer,
+            admin_token: AdminToken::synthetic("synthetic-fixture-token-0123456789"),
+            objects,
+            limiter,
+        }
+    }
+
+    /// Publishes real bytes through the normal upload path and records the
+    /// document (§3.2 documents + object_refs in one transaction). Returns
+    /// (doc_id, sha256).
+    async fn seed_document(
+        state: &AppState,
+        app: &str,
+        subject: &str,
+        kind: SubjectKind,
+        content: &[u8],
+        created_at: i64,
+    ) -> (String, String) {
+        let mut writer = state.objects.writer(content.len() as u64).await.unwrap();
+        writer.write(content).await.unwrap();
+        let stored = writer.finish().await.unwrap();
+        let doc_id = ulid::Ulid::new().to_string().to_lowercase();
+        state
+            .store
+            .record_upload(
+                NewDocument {
+                    id: &doc_id,
+                    app_id: app,
+                    collection: None,
+                    owner_subject: subject,
+                    owner_subject_kind: kind,
+                    filename: "f.bin",
+                    mime: "application/octet-stream",
+                    size: stored.size as i64,
+                    sha256: &stored.sha256,
+                    home_node: "n1",
+                    created_at,
+                },
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some(app),
+                    subject_tag: None,
+                    action: "document.upload",
+                    document_id: Some(&doc_id),
+                    ip: None,
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+        (doc_id, stored.sha256)
+    }
+
+    /// Publishes bytes WITHOUT a document — the orphan shape (a crash
+    /// between rename and manifest commit, §3.1).
+    async fn seed_orphan(state: &AppState, content: &[u8]) -> String {
+        let mut writer = state.objects.writer(content.len() as u64).await.unwrap();
+        writer.write(content).await.unwrap();
+        writer.finish().await.unwrap().sha256
+    }
+
+    async fn soft_delete_at(state: &AppState, app: &str, doc_id: &str, deleted_at: i64) {
+        let outcome = state
+            .store
+            .soft_delete_document(
+                app,
+                doc_id,
+                deleted_at,
+                AuditEntry {
+                    node: "n1",
+                    app_id: Some(app),
+                    subject_tag: Some("tag"),
+                    action: "document.delete",
+                    document_id: Some(doc_id),
+                    ip: None,
+                    result: "ok",
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, SoftDeleteOutcome::Deleted { .. }));
+    }
+
+    /// Backdates an object's mtime before the purge stability window so it
+    /// is purgeable in a sweep anchored at NOW.
+    fn age_object(state: &AppState, sha: &str) {
+        let path = state.objects.object_path(sha).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+    }
+
+    fn object_exists(state: &AppState, sha: &str) -> bool {
+        state.objects.object_path(sha).unwrap().exists()
+    }
+
+    async fn doc_row_count(state: &AppState, doc_id: &str) -> i64 {
+        sqlx::query("SELECT COUNT(*) AS n FROM documents WHERE id = ?1")
+            .bind(doc_id)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap()
+            .get::<i64, _>("n")
+    }
+
+    async fn gc_action_count(state: &AppState, action: &str) -> i64 {
+        sqlx::query("SELECT COUNT(*) AS n FROM audit_log WHERE action = ?1")
+            .bind(action)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap()
+            .get::<i64, _>("n")
+    }
+
+    #[test]
+    fn grace_cutoff_anchors_on_deleted_at() {
+        // §7.3/§9 Q6: 30 days confirmed; the anchor is the delete timestamp.
+        assert_eq!(grace_cutoff(1_000_000, 30), 1_000_000 - 30 * DAY);
+        assert_eq!(grace_cutoff(1_000_000, 0), 1_000_000);
+    }
+
+    /// Grace-window boundary (§9 Q6): day 29 survives, day 30 (exactly the
+    /// window) and day 31 are collected. Byte deletion follows the ref drop.
+    #[tokio::test]
+    async fn grace_window_boundary_29_30_31() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let mut shas = Vec::new();
+        let mut ids = Vec::new();
+        for (i, days) in [29i64, 30, 31].into_iter().enumerate() {
+            let content = format!("doc-{i}").into_bytes();
+            let (id, sha) = seed_document(
+                &state,
+                "app_a",
+                "household:1",
+                SubjectKind::Raw,
+                &content,
+                NOW - 40 * DAY,
+            )
+            .await;
+            age_object(&state, &sha);
+            soft_delete_at(&state, "app_a", &id, NOW - days * DAY).await;
+            shas.push(sha);
+            ids.push(id);
+        }
+
+        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(summary.documents_collected, 2, "day 30 and 31 collected");
+        assert!(!summary.documents_remaining);
+
+        // Day 29: fully intact — row, ref, bytes.
+        assert_eq!(doc_row_count(&state, &ids[0]).await, 1);
+        assert!(
+            state.store.sha_is_referenced(&shas[0]).await.unwrap(),
+            "day-29 ref intact"
+        );
+        assert!(object_exists(&state, &shas[0]));
+
+        // Days 30/31: row gone, ref gone, bytes gone (last ref dropped →
+        // purge, §3.2).
+        for i in 1..3 {
+            assert_eq!(doc_row_count(&state, &ids[i]).await, 0);
+            assert!(!state.store.sha_is_referenced(&shas[i]).await.unwrap());
+            assert!(!object_exists(&state, &shas[i]));
+        }
+
+        assert_eq!(gc_action_count(&state, "gc.document.collect").await, 2);
+        assert_eq!(gc_action_count(&state, "gc.object.purge").await, 2);
+        assert_eq!(gc_action_count(&state, "gc.sweep").await, 1);
+    }
+
+    /// Refcounted GC with dedupe siblings (§3.2): bytes stay while ANY
+    /// sibling — live or soft-deleted, same app or cross-app — holds a ref,
+    /// and are purged only when the LAST one is collected.
+    #[tokio::test]
+    async fn dedupe_siblings_survive_until_the_last_ref_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let content = b"shared-payload".to_vec();
+
+        // Three documents sharing one sha: app_a live, app_a expired,
+        // app_b expired (cross-app dedupe — the sha refcount is global,
+        // apps still never see each other's metadata, §2.3).
+        let (doc_a, sha) = seed_document(
+            &state,
+            "app_a",
+            "household:1",
+            SubjectKind::Raw,
+            &content,
+            NOW - 40 * DAY,
+        )
+        .await;
+        let (doc_b, _) = seed_document(
+            &state,
+            "app_a",
+            "household:1",
+            SubjectKind::Raw,
+            &content,
+            NOW - 40 * DAY,
+        )
+        .await;
+        let (doc_c, _) = seed_document(
+            &state,
+            "app_b",
+            "household:2",
+            SubjectKind::Raw,
+            &content,
+            NOW - 40 * DAY,
+        )
+        .await;
+        age_object(&state, &sha);
+        soft_delete_at(&state, "app_a", &doc_b, NOW - 31 * DAY).await;
+        soft_delete_at(&state, "app_b", &doc_c, NOW - 31 * DAY).await;
+
+        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(summary.documents_collected, 2);
+        assert_eq!(
+            summary.objects_purged, 0,
+            "app_a's live document holds the ref"
+        );
+        assert!(object_exists(&state, &sha));
+        assert!(
+            state.store.sha_is_referenced(&sha).await.unwrap(),
+            "live sibling holds the ref"
+        );
+        assert_eq!(doc_row_count(&state, &doc_a).await, 1);
+        assert_eq!(doc_row_count(&state, &doc_b).await, 0);
+        assert_eq!(doc_row_count(&state, &doc_c).await, 0);
+
+        // Last ref drops → bytes go.
+        soft_delete_at(&state, "app_a", &doc_a, NOW - 31 * DAY).await;
+        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(summary.documents_collected, 1);
+        assert_eq!(summary.objects_purged, 1);
+        assert!(!object_exists(&state, &sha));
+        assert!(!state.store.sha_is_referenced(&sha).await.unwrap());
+    }
+
+    /// Live documents are never touched by the sweep — no deleted_at, no
+    /// collection, no byte purge, whatever their age (§6: GC follows the
+    /// soft delete, never creation).
+    #[tokio::test]
+    async fn live_documents_are_immune_even_when_ancient() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let (doc_id, sha) = seed_document(
+            &state,
+            "app_a",
+            "household:1",
+            SubjectKind::Raw,
+            b"ancient-but-live",
+            NOW - 400 * DAY,
+        )
+        .await;
+        age_object(&state, &sha);
+
+        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(summary.documents_collected, 0);
+        assert_eq!(summary.objects_purged, 0);
+        assert_eq!(doc_row_count(&state, &doc_id).await, 1);
+        assert!(state.store.sha_is_referenced(&sha).await.unwrap());
+        assert!(object_exists(&state, &sha));
+    }
+
+    /// Orphan pass (§3.1/§3.2): unreferenced bytes collect; fresh ones (the
+    /// in-flight-publish guard) defer; foreign files and upload temp files
+    /// are never in scope.
+    #[tokio::test]
+    async fn orphan_pass_collects_unreferenced_bytes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let orphan = seed_orphan(&state, b"crashed-before-manifest").await;
+        age_object(&state, &orphan);
+        let fresh = seed_orphan(&state, b"published-moments-ago").await;
+        // A foreign file in the fanout tree and an in-flight temp file must
+        // never be reported — and therefore never purged.
+        let foreign = dir.path().join("data").join("zz").join("not-a-digest");
+        std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let tmp_part = dir.path().join("data").join("tmp").join("upload.part");
+        std::fs::create_dir_all(tmp_part.parent().unwrap()).unwrap();
+        std::fs::write(&tmp_part, b"partial").unwrap();
+
+        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(summary.objects_purged, 1, "only the aged orphan");
+        assert_eq!(summary.skipped_fresh, 1, "fresh orphan deferred");
+        assert_eq!(summary.bytes_freed, b"crashed-before-manifest".len() as u64);
+        assert!(!object_exists(&state, &orphan));
+        assert!(object_exists(&state, &fresh));
+        assert!(foreign.exists());
+        assert!(tmp_part.exists());
+        assert_eq!(gc_action_count(&state, "gc.object.purge").await, 1);
+
+        // The deferred fresh orphan collects on a later run once stable.
+        age_object(&state, &fresh);
+        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(summary.objects_purged, 1);
+        assert!(!object_exists(&state, &fresh));
+    }
+
+    /// Crash-safety (task invariant): the sweep never creates
+    /// refs-without-bytes — refs drop first (transaction), bytes only after
+    /// a fresh re-read confirms zero refs; missing bytes are simply absent
+    /// from the listing and never block collection.
+    #[tokio::test]
+    async fn collection_tolerates_bytes_already_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let (doc_id, sha) = seed_document(
+            &state,
+            "app_a",
+            "household:1",
+            SubjectKind::Raw,
+            b"lost-bytes",
+            NOW - 40 * DAY,
+        )
+        .await;
+        soft_delete_at(&state, "app_a", &doc_id, NOW - 31 * DAY).await;
+        std::fs::remove_file(state.objects.object_path(&sha).unwrap()).unwrap();
+
+        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(summary.documents_collected, 1);
+        assert_eq!(summary.objects_purged, 0);
+        assert_eq!(doc_row_count(&state, &doc_id).await, 0);
+        assert!(!state.store.sha_is_referenced(&sha).await.unwrap());
+    }
+
+    /// Idempotence (task invariant): a second run is a no-op — nothing
+    /// collected, nothing purged, nothing double-audited.
+    #[tokio::test]
+    async fn second_sweep_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let (doc_id, sha) = seed_document(
+            &state,
+            "app_a",
+            "household:1",
+            SubjectKind::Raw,
+            b"collect-once",
+            NOW - 40 * DAY,
+        )
+        .await;
+        age_object(&state, &sha);
+        soft_delete_at(&state, "app_a", &doc_id, NOW - 31 * DAY).await;
+
+        let first = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(first.documents_collected, 1);
+        assert_eq!(first.objects_purged, 1);
+
+        let second = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(second.documents_collected, 0);
+        assert_eq!(second.objects_purged, 0);
+        assert_eq!(second.bytes_freed, 0);
+        assert!(!second.documents_remaining);
+        // No double rows: per-step actions unchanged, only the run summary
+        // grew by one.
+        assert_eq!(gc_action_count(&state, "gc.document.collect").await, 1);
+        assert_eq!(gc_action_count(&state, "gc.object.purge").await, 1);
+        assert_eq!(gc_action_count(&state, "gc.sweep").await, 2);
+    }
+
+    /// Bounds (task invariant): a backlog unwinds across bounded runs
+    /// instead of wedging the node; the summary reports the remainder.
+    #[tokio::test]
+    async fn document_bound_truncates_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let (id, sha) = seed_document(
+                &state,
+                "app_a",
+                "household:1",
+                SubjectKind::Raw,
+                format!("bounded-{i}").as_bytes(),
+                NOW - 40 * DAY,
+            )
+            .await;
+            age_object(&state, &sha);
+            soft_delete_at(&state, "app_a", &id, NOW - (31 + i) * DAY).await;
+            ids.push(id);
+        }
+        let bounds = GcBounds {
+            max_documents: 2,
+            ..Default::default()
+        };
+        let summary = run_sweep(&state, NOW, None, bounds).await.unwrap();
+        assert_eq!(summary.documents_collected, 2);
+        assert!(summary.documents_remaining, "operator must re-trigger");
+
+        let summary = run_sweep(&state, NOW, None, bounds).await.unwrap();
+        assert_eq!(summary.documents_collected, 2);
+        assert!(!summary.documents_remaining);
+        for id in &ids {
+            assert_eq!(doc_row_count(&state, id).await, 0);
+        }
+    }
+
+    /// Purge bounds: max objects and max bytes each stop the pass with the
+    /// truncation flag while candidates remain; leftovers collect on the
+    /// next run.
+    #[tokio::test]
+    async fn purge_bounds_stop_the_pass_and_report_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let mut shas = Vec::new();
+        for i in 0..4 {
+            let sha = seed_orphan(&state, format!("purge-bound-{i}").as_bytes()).await;
+            age_object(&state, &sha);
+            shas.push(sha);
+        }
+
+        let bounds = GcBounds {
+            max_purge_objects: 2,
+            ..Default::default()
+        };
+        let summary = run_sweep(&state, NOW, None, bounds).await.unwrap();
+        assert_eq!(summary.objects_purged, 2);
+        assert!(summary.objects_truncated, "candidates remained");
+        let purged_so_far = shas.iter().filter(|s| !object_exists(&state, s)).count();
+        assert_eq!(purged_so_far, 2);
+
+        // Byte bound: each payload is 13 bytes; the first unlink frees 13 ≥
+        // the bound, so the second candidate trips the check and the flag.
+        let bounds = GcBounds {
+            max_purge_bytes: 13,
+            ..Default::default()
+        };
+        let summary = run_sweep(&state, NOW, None, bounds).await.unwrap();
+        assert_eq!(summary.objects_purged, 1);
+        assert!(summary.objects_truncated, "two candidates remained");
+        assert_eq!(shas.iter().filter(|s| !object_exists(&state, s)).count(), 3);
+
+        // Unbounded run collects the remainder.
+        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+        assert_eq!(summary.objects_purged, 1);
+        assert!(!summary.objects_truncated);
+        assert!(shas.iter().all(|s| !object_exists(&state, s)));
+    }
+
+    /// §5.5 rows: per-document collections carry the app, the document id,
+    /// and the KIND-EXACT derived tag (never the raw subject); purges and
+    /// the run summary are rows too.
+    #[tokio::test]
+    async fn audit_rows_carry_tag_not_raw_subject() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let (doc_id, sha) = seed_document(
+            &state,
+            "app_a",
+            "household:7",
+            SubjectKind::Raw,
+            b"audited",
+            NOW - 40 * DAY,
+        )
+        .await;
+        age_object(&state, &sha);
+        soft_delete_at(&state, "app_a", &doc_id, NOW - 31 * DAY).await;
+
+        run_sweep(&state, NOW, None, GcBounds::default())
+            .await
+            .unwrap();
+
+        let row = sqlx::query(
+            "SELECT app_id, subject_tag, document_id, result FROM audit_log
+             WHERE action = 'gc.document.collect'",
+        )
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        let tag = state.signer.subject_tag("household:7");
+        assert_eq!(row.get::<String, _>("app_id"), "app_a");
+        assert_eq!(row.get::<String, _>("document_id"), doc_id);
+        assert_eq!(row.get::<String, _>("subject_tag"), tag);
+        assert_ne!(row.get::<String, _>("subject_tag"), "household:7");
+        assert_eq!(row.get::<String, _>("result"), "ok");
+
+        let purge = sqlx::query(
+            "SELECT app_id, subject_tag, document_id, result FROM audit_log
+             WHERE action = 'gc.object.purge'",
+        )
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        assert!(purge.get::<Option<String>, _>("app_id").is_none());
+        assert_eq!(purge.get::<String, _>("result"), "ok");
+    }
+
+    /// The §6 admin trigger's gates: non-loopback → route-miss 404 (no rows,
+    /// token never compared); loopback with a wrong token → 401 + audited
+    /// reject; loopback with the admin token → 200 + summary.
+    #[tokio::test]
+    async fn trigger_endpoint_is_gated_and_returns_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state(dir.path()).await);
+
+        let non_loopback: SocketAddr = "192.168.1.9:51000".parse().unwrap();
+        let response = trigger_sweep(
+            ExtractState(state.clone()),
+            ConnectInfo(non_loopback),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(gc_action_count(&state, "admin.reject").await, 0);
+
+        let loopback: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        let mut bad = HeaderMap::new();
+        bad.insert("authorization", "Bearer wrong-token".parse().unwrap());
+        let response = trigger_sweep(ExtractState(state.clone()), ConnectInfo(loopback), bad)
+            .await
+            .unwrap_err();
+        assert!(matches!(response, ApiError::Unauthorized(_)));
+        assert_eq!(gc_action_count(&state, "admin.reject").await, 1);
+
+        let mut good = HeaderMap::new();
+        good.insert(
+            "authorization",
+            "Bearer synthetic-fixture-token-0123456789".parse().unwrap(),
+        );
+        let response = trigger_sweep(ExtractState(state.clone()), ConnectInfo(loopback), good)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let summary: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(summary["documents_collected"], 0);
+        assert_eq!(summary["objects_purged"], 0);
+        assert_eq!(gc_action_count(&state, "gc.sweep").await, 1);
+    }
+}

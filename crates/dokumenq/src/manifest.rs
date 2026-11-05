@@ -157,6 +157,22 @@ pub enum SoftDeleteOutcome {
     NotFound,
 }
 
+/// One soft-deleted document past the §9 Q6 grace window, queued for
+/// collection by the GC sweep (§3.2 refcounted GC). Carries exactly what the
+/// collector needs: the rows to remove (id), the ref to drop (sha256), and
+/// the §5.5 audit context (app_id, owner_subject + subject_kind for the
+/// kind-exact tag derivation — raw subjects never enter audit rows).
+#[derive(Debug, Clone, FromRow)]
+pub struct GcCandidate {
+    pub id: String,
+    pub app_id: String,
+    pub owner_subject: String,
+    pub subject_kind: String,
+    pub sha256: String,
+    pub size: i64,
+    pub deleted_at: i64,
+}
+
 /// A completed upload to record (§3.2 `documents` + `object_refs`).
 /// `owner_subject` carries the opaque subject the path had in hand — its
 /// SHAPE is not encoded in the name: `owner_subject_kind` fixes whether it
@@ -454,6 +470,161 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(SoftDeleteOutcome::Deleted { deleted_at })
+    }
+
+    /// Lists soft-deleted documents past the GC grace window (§9 Q6, §7.3
+    /// `DOKUMENQ_GC_GRACE_DAYS`), oldest deletion first — the grace window's
+    /// anchor is `deleted_at` (the §6 DELETE timestamp), so a document is
+    /// collectible exactly when `deleted_at <= cutoff`. Ordered deterministically
+    /// by `(deleted_at, id)` so a bounded sweep makes monotonic progress and
+    /// re-runs are resumable; at most `limit` rows are returned (the sweep's
+    /// per-run bound).
+    pub async fn list_expired_soft_deleted(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<Vec<GcCandidate>, StoreError> {
+        Ok(sqlx::query_as::<_, GcCandidate>(
+            "SELECT id, app_id, owner_subject, subject_kind, sha256, size, deleted_at
+             FROM documents
+             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1
+             ORDER BY deleted_at ASC, id ASC
+             LIMIT ?2",
+        )
+        .bind(cutoff)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// How many soft-deleted documents are still past the grace window (§9
+    /// Q6). Read-only; the sweep reports it so a bounded run can tell the
+    /// operator to re-trigger.
+    pub async fn count_expired_soft_deleted(&self, cutoff: i64) -> Result<i64, StoreError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM documents
+             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+        )
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<i64, _>("n"))
+    }
+
+    /// Hard-deletes one collected document (§3.2 refcounted GC, §9 Q6): the
+    /// `object_refs` ref row, any `read_grants` rows (children first — the
+    /// FK would otherwise reject the parent delete), and the `documents` row
+    /// itself, with the §5.5 audit row in the SAME transaction — the
+    /// fail-closed rule §6 pins for DELETE ("audit row written in the same
+    /// transaction; audit outlives the document") applies doubly to a
+    /// destructive admin op: a collection can never happen unaudited, and
+    /// audit rows outlive the removed document row by design (§3.2 no-FK).
+    ///
+    /// The predicate `deleted_at IS NOT NULL` is the live-document immunity
+    /// invariant: a document that is not soft-deleted can never be
+    /// hard-deleted here, regardless of what a stale candidate list claims.
+    /// Returns `false` (nothing mutated, audit row withheld) when the
+    /// document row did not match — a benign race with a concurrent sweep.
+    pub async fn collect_document(
+        &self,
+        doc_id: &str,
+        audit: AuditEntry<'_>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // Children first (object_refs, read_grants), then the parent row —
+        // SQLite checks immediate FK constraints per statement.
+        sqlx::query("DELETE FROM object_refs WHERE document_id = ?1")
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM read_grants WHERE document_id = ?1")
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query("DELETE FROM documents WHERE id = ?1 AND deleted_at IS NOT NULL")
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            // Tx drops → rollback; nothing was mutated, nothing audited.
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(util::unix_now())
+        .bind(audit.app_id)
+        .bind(audit.subject_tag)
+        .bind(audit.action)
+        .bind(audit.document_id)
+        .bind(audit.node)
+        .bind(audit.ip)
+        .bind(audit.result)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Whether any row still references a content-addressed object (§3.2):
+    /// an `object_refs` row OR a `documents` row carrying the sha. The union
+    /// is defensive — record_upload keeps both tables in one transaction,
+    /// but the GC's byte-purge decision must hold even if a past-state
+    /// inconsistency ever left a document row without its ref row: a purge
+    /// that fires while any referencing row survives creates
+    /// refs-without-bytes, the one corrupt direction — the byte path answers
+    /// those with a hard 500.
+    pub async fn sha_is_referenced(&self, sha256: &str) -> Result<bool, StoreError> {
+        let row = sqlx::query(
+            "SELECT EXISTS (SELECT 1 FROM object_refs WHERE sha256 = ?1)
+                  OR EXISTS (SELECT 1 FROM documents WHERE sha256 = ?1) AS referenced",
+        )
+        .bind(sha256)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<bool, _>("referenced"))
+    }
+
+    /// Filters a storage listing down to unreferenced objects (§3.2
+    /// refcounted GC): shas with no `object_refs` row and no `documents` row.
+    /// The listed shas go into a per-call temp table on one pooled connection
+    /// (one anti-join instead of two indexed probes per object), and the
+    /// table is dropped before the connection returns to the pool.
+    pub async fn unreferenced_objects(&self, shas: &[String]) -> Result<Vec<String>, StoreError> {
+        if shas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("DROP TABLE IF EXISTS temp.gc_listed")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("CREATE TEMP TABLE gc_listed (sha TEXT PRIMARY KEY)")
+            .execute(&mut *conn)
+            .await?;
+        // Chunked inserts: a 50k-object listing exceeds SQLite's host
+        // parameter limit in one statement.
+        const INSERT_CHUNK: usize = 500;
+        for chunk in shas.chunks(INSERT_CHUNK) {
+            sqlx::QueryBuilder::new("INSERT INTO gc_listed (sha) ")
+                .push_values(chunk.iter(), |mut b, sha| {
+                    b.push_bind(sha);
+                })
+                .build()
+                .execute(&mut *conn)
+                .await?;
+        }
+        let rows = sqlx::query(
+            "SELECT sha FROM gc_listed l
+             WHERE NOT EXISTS (SELECT 1 FROM object_refs r WHERE r.sha256 = l.sha)
+               AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.sha256 = l.sha)",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        sqlx::query("DROP TABLE temp.gc_listed")
+            .execute(&mut *conn)
+            .await?;
+        Ok(rows.iter().map(|r| r.get::<String, _>("sha")).collect())
     }
 
     /// Per-app upload cap (§2.3: per-app `max_upload_bytes` override wins
