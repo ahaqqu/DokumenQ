@@ -178,6 +178,16 @@ impl Config {
         )?;
         let gc_grace_days = u32::try_from(gc_grace_days)
             .map_err(|_| ConfigError::Invalid(format!("{ENV_GC_GRACE_DAYS} out of range")))?;
+        // §9 Q6 pins the grace window as an explicit owner decision; a 0-day
+        // window would collect every soft-deleted row (and its bytes) the
+        // moment it exists — the undo window silently disabled by a config
+        // typo. Same zero-rejection as max_upload_bytes and the rate limits
+        // (§7.3 fail-fast).
+        if gc_grace_days == 0 {
+            return Err(ConfigError::Invalid(format!(
+                "{ENV_GC_GRACE_DAYS} must be > 0 (a 0-day grace disables the §9 Q6 undo window)"
+            )));
+        }
 
         let node_id = node_id.unwrap();
         if node_id.len() > 128 {
@@ -528,6 +538,27 @@ mod tests {
         assert!(token.matches("synthetic-fixture-token-0123456789"));
         assert!(!token.matches("synthetic-fixture-token-012345678"));
         assert!(!token.matches(""));
+    }
+
+    /// §7.3 fail-fast (R6-A1): a 0-day grace window silently disables the
+    /// §9 Q6 undo window — every soft-deleted document (and its bytes)
+    /// collectible the moment it exists — so 0 is a startup error naming the
+    /// variable, exactly like the upload cap and the rate limits; 1 is the
+    /// accepted minimum.
+    #[test]
+    fn rejects_a_zero_gc_grace_window() {
+        let mut vars = required();
+        vars.insert(ENV_GC_GRACE_DAYS, "0".to_string());
+        let err = Config::load(lookup_from(&vars)).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Invalid(ref m) if m.contains(ENV_GC_GRACE_DAYS)),
+            "should reject {ENV_GC_GRACE_DAYS}=0"
+        );
+
+        // Boundary: 1 day is accepted.
+        let mut vars = required();
+        vars.insert(ENV_GC_GRACE_DAYS, "1".to_string());
+        assert_eq!(Config::load(lookup_from(&vars)).unwrap().gc_grace_days, 1);
     }
 
     /// §7.3 fail-fast: a rate limit of 0 would silently disable the limit,

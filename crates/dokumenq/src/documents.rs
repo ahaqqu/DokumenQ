@@ -1,8 +1,12 @@
-//! App-token documents CRUD (DESIGN.md §2.3, §3.2, §5.5, §6): list, get
-//! metadata, and soft-delete. Its own HTTP subdomain (the
+//! App-token documents surface (DESIGN.md §2.3, §3.2, §5.5, §6): the CRUD
+//! endpoints (list, get metadata, soft-delete) and the server-side upload
+//! (`PUT /v1/documents`, the adapter path). Its own HTTP subdomain (the
 //! [`crate::byte_endpoints`] precedent): it shares
-//! [`crate::http::AppState`], the shared audit helpers, and the uniform
-//! no-existence-leak 404 — nothing else, so `http.rs` stays thin.
+//! [`crate::http::AppState`], the shared audit helpers, the uniform
+//! no-existence-leak 404, and — for the upload — the exact byte-path
+//! hardening plumbing via [`crate::upload`] (§5.3 cap/sniff/allowlist rules
+//! have ONE copy; the byte path consumes the same helpers), so `http.rs`
+//! stays thin and the two upload surfaces cannot drift.
 //!
 //! Visibility model (§2.3, §6): requests authenticate with the app bearer
 //! secret through the [`crate::app_auth`] identity extractors, which also
@@ -15,22 +19,41 @@
 //! nonexistent; never a distinct "was deleted" body). The typed 401 for a
 //! missing bearer happens before any lookup and leaks nothing.
 //!
+//! Upload (§6 `PUT /v1/documents`, deferred by the CRUD slice): the app
+//! backend transfers bytes server-side as `multipart/form-data` — metadata
+//! fields (`subject` required, `collection`/`sha256` optional) precede the
+//! `file` part — with the SAME hardening as the signed-PUT path (§6: "Same
+//! hardening as the signed-PUT path"): per-object cap at completion
+//! (§2.3), Content-Length pre-check + per-chunk streaming cap (§5.3),
+//! magic-byte sniff vs declared mime — reject (415), never override —
+//! sanitized filenames, and the §5.7 per-subject upload bucket keyed on
+//! the derived subject_tag (both upload paths draw one per-subject budget).
+//! The subject is stored RAW (§3.2) with `subject_kind = 'raw'` — the
+//! write-time raw-vs-tag disambiguation (R3-A1 adjudication, migration
+//! 0002) — and never enters URLs or audit rows: success rows carry the
+//! HMAC-derived subject_tag (A1 pattern).
+//!
 //! Soft delete (§6, §9 Q6): DELETE sets `deleted_at` and writes its audit
 //! row in the same transaction (§6: "audit row written in the same
 //! transaction"); the doc_id stays taken (a replayed signed-PUT URL is
 //! still a typed 409, R2-A1) and `object_refs` rows survive — refcounted
 //! GC (§3.2) drops refs only at hard-delete time, after the grace window.
 //!
-//! Audit (§5.5): get and delete are fail-closed on their audit rows (the
-//! disclosure/removal must not happen unaudited — the mint/byte-GET rule);
-//! the list row is best-effort (§6 marks only DELETE same-transaction; a
-//! lost enumeration row must not 503 the endpoint). Rows carry the
-//! subject_tag, never a raw subject.
+//! Audit (§5.5): the upload's success row commits in the SAME transaction
+//! as the documents + object_refs rows (record_upload — the byte path's
+//! fail-closed rule, not weakened); get and delete are fail-closed on
+//! their audit rows (the disclosure/removal must not happen unaudited —
+//! the mint/byte-GET rule); the list row is best-effort (§6 marks only
+//! DELETE same-transaction; a lost enumeration row must not 503 the
+//! endpoint). Rows carry the subject_tag, never a raw subject: the kind
+//! column (`subject_kind`) says which shape `owner_subject` is, so the tag
+//! is taken verbatim only for byte-path rows and derived for raw rows —
+//! exact, never a shape guess.
 
 use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -42,13 +65,23 @@ use serde_json::json;
 
 use crate::app_auth::{AppAction, AppIdentity, DocIdentity};
 use crate::audit::{audit, audit_best_effort};
-use crate::canonical::valid_canonical_field;
+use crate::canonical::{normalize_subject_field, valid_canonical_field};
 use crate::error::{ApiError, uniform_404, uniform_not_found};
 use crate::http::AppState;
-use crate::manifest::{DocumentRecord, ListFilter, SoftDeleteOutcome};
+use crate::manifest::{DocumentRecord, ListFilter, SoftDeleteOutcome, SubjectKind};
 use crate::rate_limit::Surface;
-use crate::signing::{Signer, is_subject_tag};
+use crate::signing::Signer;
 use crate::util;
+
+mod upload;
+
+/// The GC subdomain (§3.2 refcounted GC, §9 Q6 grace window): the sweep
+/// engine and its §6 internal/admin trigger endpoint. A sibling of
+/// [`upload`] for the same reason the byte path got its own subdomain —
+/// the sweep has its own gate (admin token, §5.8) and its own crash-safety
+/// ordering rules; keeping them beside the document semantics they operate
+/// on keeps `http.rs` thin.
+pub(crate) mod gc;
 
 /// R3-B4 markers: each CRUD endpoint declares its reject-row action (§5.5)
 /// and its §5.7 per-IP surface for the [`crate::app_auth`] identity
@@ -102,13 +135,23 @@ const MAX_PAGE_LIMIT: i64 = 200;
 /// Sanity bound for the encoded cursor parameter itself.
 const CURSOR_PARAM_MAX: usize = 512;
 
-/// The documents-CRUD subtree: mounted at `/v1/documents` by the §6 router.
+/// The documents subtree: mounted at `/v1/documents` by the §6 router.
 /// Scoped fallbacks cover every non-routed shape (wrong method, extra
 /// segments, trailing slash) with the uniform 404, so the surface never
-/// becomes a route-or-document oracle (R2-A3 style).
+/// becomes a route-or-document oracle (R2-A3 style). The upload route
+/// (`upload::upload_document`, R5-B1's own subdomain module) disables
+/// axum's default body limit — a static ceiling cannot know the per-app
+/// cap (§2.3); the whole-request bound is multer's whole-stream constraint
+/// at cap + slack, enforced inside the parser (R5-A1).
 pub(crate) fn router() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/", get(list_documents).fallback(uniform_404))
+        .route(
+            "/",
+            get(list_documents)
+                .put(upload::upload_document)
+                .fallback(uniform_404)
+                .layer(DefaultBodyLimit::disable()),
+        )
         .route(
             "/{doc_id}",
             get(get_document)
@@ -144,6 +187,7 @@ async fn get_document(
                 &state,
                 Some(&credential.app_id),
                 "document.get.reject",
+                None,
                 Some(&doc_id),
                 &ip,
                 "not_found",
@@ -156,7 +200,7 @@ async fn get_document(
     // §5.5 fail-closed: the disclosure event must be audited before the
     // metadata leaves the node (the byte-GET rule). The row carries the
     // document's subject_tag (A1 pattern), never the raw subject.
-    let subject_tag = audit_subject_tag(&state.signer, &record.owner_subject);
+    let subject_tag = audit_subject_tag(&state.signer, &record);
     if let Err(e) = audit(
         &state,
         Some(&credential.app_id),
@@ -215,10 +259,14 @@ async fn list_documents(
             .await);
         }
     };
-    let subject = match params.subject.as_deref() {
+    // §6 `subject` filter — the same normalization as both write paths
+    // (R5-A2, the collection arm's R3-B3 precedent): trimmed before
+    // matching and before deriving the tag, so a padded query finds the
+    // same documents as the bare one instead of silently matching nothing.
+    let subject = match params.subject.as_deref().map(normalize_subject_field) {
         None => None,
-        Some(s) if !s.trim().is_empty() => Some(s),
-        Some(_) => {
+        Some(Some(s)) => Some(s),
+        Some(None) => {
             return Err(
                 bad_list_request(&state, &credential.app_id, &ip, "subject is required").await,
             );
@@ -262,10 +310,10 @@ async fn list_documents(
         },
     };
 
-    // §6 `subject` filter matches the stored owner_subject in either shape
-    // it can take: the raw subject and its derived subject_tag (see
-    // ListFilter). The tag is computed server-side from the app-supplied
-    // subject — the app never sees or computes tags.
+    // §6 `subject` filter matches the stored owner_subject by KIND-EXACT
+    // shape: the app-supplied (normalized) subject against kind='raw' rows
+    // and its server-derived tag against kind='subject_tag' rows (see
+    // ListFilter; R3-A1). The app never sees or computes tags.
     let subject_tag = subject.map(|s| state.signer.subject_tag(s));
     let filter = ListFilter {
         collection,
@@ -338,6 +386,7 @@ async fn delete_document(
                 &state,
                 Some(&credential.app_id),
                 "document.delete.reject",
+                None,
                 Some(&doc_id),
                 &ip,
                 "not_found",
@@ -346,7 +395,7 @@ async fn delete_document(
             return Ok(uniform_not_found());
         }
     };
-    let subject_tag = audit_subject_tag(&state.signer, &record.owner_subject);
+    let subject_tag = audit_subject_tag(&state.signer, &record);
     let deleted_at = util::unix_now();
     let outcome = state
         .store
@@ -362,6 +411,7 @@ async fn delete_document(
                 document_id: Some(&record.id),
                 ip: Some(&ip),
                 result: "ok",
+                detail: None,
             },
         )
         .await?;
@@ -377,6 +427,7 @@ async fn delete_document(
                 &state,
                 Some(&credential.app_id),
                 "document.delete.reject",
+                None,
                 Some(&doc_id),
                 &ip,
                 "not_found",
@@ -401,6 +452,7 @@ async fn bad_list_request(
         Some(app_id),
         "document.list.reject",
         None,
+        None,
         ip,
         "bad_request",
     )
@@ -408,14 +460,17 @@ async fn bad_list_request(
     ApiError::BadRequest(message.into())
 }
 
-/// Best-effort reject row for a CRUD rejection (§5.5): the outcome is
-/// already fixed (fail-closed), so a lost row is a warn, never a changed
-/// response. `doc_id` is attacker-controlled on the unauthenticated paths,
-/// so it passes through [`util::audit_bounded`].
+/// Best-effort reject row for a rejection on this surface (§5.5): the
+/// outcome is already fixed (fail-closed), so a lost row is a warn, never a
+/// changed response. `doc_id` is attacker-controlled on the unauthenticated
+/// paths, so it passes through [`util::audit_bounded`]. `subject_tag` must
+/// be the DERIVED tag when a raw subject is in hand — never the raw value
+/// (§5.5 A1 pattern).
 async fn reject_row(
     state: &AppState,
     app_id: Option<&str>,
     action: &'static str,
+    subject_tag: Option<&str>,
     doc_id: Option<&str>,
     ip: &str,
     result: &str,
@@ -423,7 +478,7 @@ async fn reject_row(
     audit_best_effort(
         state,
         app_id,
-        None,
+        subject_tag,
         action,
         doc_id.and_then(util::audit_bounded),
         Some(ip),
@@ -433,15 +488,27 @@ async fn reject_row(
 }
 
 /// §5.5 audit rows correlate by subject_tag, never the raw subject (the A1
-/// pattern). Byte-path documents store the tag itself in `owner_subject`
-/// (§2.4 keeps raw subjects out of signed URLs); app-token upload paths
-/// (§6 `PUT /v1/documents`, a later slice) will store the raw opaque
-/// subject (§3.2). Either shape maps to the tag here, so no CRUD audit row
-/// ever carries a raw subject. The shape check is the signer's own
-/// ([`crate::signing::is_subject_tag`], lowercase-only — R3-A1): an
-/// uppercase tag-shaped raw subject is derived, never copied verbatim.
-fn audit_subject_tag(signer: &Signer, owner_subject: &str) -> String {
-    if is_subject_tag(owner_subject) {
+/// pattern). Which shape `owner_subject` carries is fixed at WRITE time by
+/// the `subject_kind` column (R3-A1 adjudication, migration 0002): byte-path
+/// rows (`'subject_tag'`) carry the tag itself and pass through verbatim;
+/// app-token upload rows (`'raw'`) store the raw opaque subject (§3.2) and
+/// are HMAC-derived here. The value is NEVER shape-guessed — a raw subject
+/// that mimics the tag's hex shape is still derived, because its kind says
+/// `'raw'`. An unknown (corrupt) kind also derives: the safe failure keeps
+/// raw material out of audit rows at worst at the cost of correlation.
+fn audit_subject_tag(signer: &Signer, record: &DocumentRecord) -> String {
+    audit_subject_tag_for(signer, &record.subject_kind, &record.owner_subject)
+}
+
+/// Kind-exact derivation over the raw fields — the same rule as
+/// [`audit_subject_tag`] for callers holding a candidate row (GC sweep)
+/// rather than a full [`DocumentRecord`]. One copy of the A1 rule.
+pub(crate) fn audit_subject_tag_for(
+    signer: &Signer,
+    subject_kind: &str,
+    owner_subject: &str,
+) -> String {
+    if subject_kind == SubjectKind::SubjectTag.as_str() {
         owner_subject.to_string()
     } else {
         signer.subject_tag(owner_subject)
@@ -499,6 +566,7 @@ mod tests {
             app_id: "app_x".into(),
             collection: None,
             owner_subject: "tag".into(),
+            subject_kind: "subject_tag".into(),
             filename: "f.txt".into(),
             mime: "text/plain".into(),
             size: 1,
@@ -530,10 +598,13 @@ mod tests {
         assert_eq!(decode_cursor(&format!("a{}", "a".repeat(600))), None);
     }
 
-    /// The tag-derivation guard: tag-shaped owner values pass through, raw
-    /// subjects are HMAC-derived (§5.5 — never raw in audit rows).
+    /// The tag-derivation guard (R3-A1 write-time adjudication): the
+    /// `subject_kind` column decides — `'subject_tag'` rows pass through
+    /// verbatim, `'raw'` rows are HMAC-derived, and a raw subject that
+    /// mimics the tag's exact hex shape is STILL derived because its kind
+    /// says raw. No read-time shape guessing anywhere.
     #[test]
-    fn audit_subject_tag_accepts_both_record_shapes() {
+    fn audit_subject_tag_follows_the_record_kind() {
         let signer = Signer::new(
             crate::signing::SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
             "n1".into(),
@@ -541,19 +612,47 @@ mod tests {
             crate::signing::TTL_MAX_HARD_CAP_SECS,
         );
         let tag = signer.subject_tag("household:1");
-        // Byte-path shape: the stored value IS the tag — used verbatim.
-        assert_eq!(audit_subject_tag(&signer, &tag), tag);
-        // App-token shape: the raw subject is derived, never copied.
-        assert_eq!(audit_subject_tag(&signer, "household:1"), tag);
-        assert_ne!(audit_subject_tag(&signer, "household:1"), "household:1");
-        // R3-A1: uppercase hex matches the signer's LENGTH but not its
-        // case — treated as a raw subject and derived, never stored
-        // verbatim in an audit row.
-        let uppercase = "ABCDEF0123456789";
+        let record = |subject: &str, kind: &str| DocumentRecord {
+            id: "01JDOC".into(),
+            app_id: "app_x".into(),
+            collection: None,
+            owner_subject: subject.into(),
+            subject_kind: kind.into(),
+            filename: "f.txt".into(),
+            mime: "text/plain".into(),
+            size: 1,
+            sha256: "aa".into(),
+            home_node: "n1".into(),
+            created_at: 1,
+        };
+
+        // Byte-path row: the stored value IS the tag — used verbatim.
         assert_eq!(
-            audit_subject_tag(&signer, uppercase),
-            signer.subject_tag(uppercase)
+            audit_subject_tag(&signer, &record(&tag, "subject_tag")),
+            tag
         );
-        assert_ne!(audit_subject_tag(&signer, uppercase), uppercase);
+        // App-token upload row: the raw subject is derived, never copied.
+        assert_eq!(
+            audit_subject_tag(&signer, &record("household:1", "raw")),
+            tag
+        );
+        assert_ne!(
+            audit_subject_tag(&signer, &record("household:1", "raw")),
+            "household:1"
+        );
+        // R3-A1 adversarial case: a raw subject with the tag's EXACT hex
+        // shape (16 lowercase hex chars) is derived, never copied verbatim.
+        let mimic = "0123456789abcdef";
+        assert_eq!(
+            audit_subject_tag(&signer, &record(mimic, "raw")),
+            signer.subject_tag(mimic)
+        );
+        assert_ne!(audit_subject_tag(&signer, &record(mimic, "raw")), mimic);
+        // An unknown (corrupt) kind derives too — the safe failure keeps
+        // raw material out of audit rows.
+        assert_eq!(
+            audit_subject_tag(&signer, &record("household:2", "bogus")),
+            signer.subject_tag("household:2")
+        );
     }
 }

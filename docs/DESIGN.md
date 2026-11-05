@@ -561,6 +561,7 @@ authz authority.
 
 | Method & path | Purpose | Notes |
 |---|---|---|
+
 | `POST /v1/internal/admin/apps` | Register app | Issues `app_id` + secret **once**; sets `allowed_origins`, `data_class`, quotas. The response is the only plaintext ever. |
 | `GET /v1/internal/admin/apps` | List apps | Quotas, `data_class`, `allowed_origins`, revoked state. |
 | `POST /v1/internal/admin/apps/{id}/rotate` | Rotate secret | New secret shown once; old hash moves to `secret_prev_hash` for an overlap window (24 h default); audited. |
@@ -574,6 +575,8 @@ authz authority.
 | `GET /v1/healthz` | Liveness | Process up. Never checks disk (a full disk must not restart-loop the service). Public listener, unauthenticated, rate-limit exempt. |
 | `GET /v1/readyz` | Readiness | Manifest writable, data root reachable, disk below the watermark, `role` dependencies reachable (control plane for a data node). Public listener. |
 | `GET /metrics` | Prometheus text | Admin listener only. Requests, bytes, uploads, 429s, latency, object_missing count, disk used/headroom, manifest and audit sizes. |
+| `POST /v1/internal/admin/gc` | Trigger a GC sweep | Explicit, bounded, idempotent: hard-deletes soft-deleted documents past `DOKUMENQ_GC_GRACE_DAYS` (§9 Q6) and purges unreferenced objects (§3.2 refcounted GC); every step audited (§5.5). No in-process cadence — an operator (or cron outside the service) triggers it. |
+
 
 Client module (~100 lines TS, shipped in this repo's `clients/` when implemented): token
 storage (the app secret stays in the *app's* secret store), `authorize` call, URL handoff to

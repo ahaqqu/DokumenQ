@@ -63,6 +63,12 @@ pub struct AuditEntry<'a> {
     pub document_id: Option<&'a str>,
     pub ip: Option<&'a str>,
     pub result: &'a str,
+    /// Optional per-object identity (migration 0004, R6-A3): the
+    /// content-addressed sha a `gc.object.purge` row attempts to destroy —
+    /// the most destructive action's rows must answer "which bytes, what
+    /// outcome" (§5.5 audit outlives the data). Every other action carries
+    /// `None`.
+    pub detail: Option<&'a str>,
 }
 
 /// A live document as needed by the byte path (§6 signed GET/PUT): the
@@ -80,15 +86,20 @@ pub struct DocumentMeta {
 /// A live document with its full §3.2 metadata, as needed by the
 /// documents-CRUD endpoints (§6). `owner_subject` is the opaque subject the
 /// calling app owns (§1/§3.2) — the tag for byte-path rows (§2.4 keeps raw
-/// subjects out of signed URLs), the raw subject for app-token upload rows
-/// (a later slice); callers must never copy it into URLs or audit rows
-/// (§5.5 rows carry the subject_tag only).
+/// subjects out of signed URLs), the raw subject for app-token upload rows;
+/// `subject_kind` (R3-A1 write-time adjudication) says which shape is
+/// stored, so callers never guess. Callers must never copy a raw
+/// `owner_subject` into URLs or audit rows (§5.5 rows carry the
+/// subject_tag only).
 #[derive(Debug, Clone, FromRow)]
 pub struct DocumentRecord {
     pub id: String,
     pub app_id: String,
     pub collection: Option<String>,
     pub owner_subject: String,
+    /// Which shape `owner_subject` carries (§3.2): `'subject_tag'` for
+    /// byte-path rows, `'raw'` for app-token upload rows (migration 0002).
+    pub subject_kind: String,
     pub filename: String,
     pub mime: String,
     pub size: i64,
@@ -97,12 +108,38 @@ pub struct DocumentRecord {
     pub created_at: i64,
 }
 
+/// The two shapes `documents.owner_subject` can carry (§3.2, §2.4), fixed
+/// at WRITE time (the R3-A1 adjudication of issue #5): a raw subject can
+/// deliberately mimic the tag's hex shape, so disambiguation is a stored
+/// column (`documents.subject_kind`, migration 0002), never a read-time
+/// shape guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectKind {
+    /// The §2.4 truncated-HMAC tag (byte path). May be copied into audit
+    /// rows verbatim (§5.5 A1 pattern).
+    SubjectTag,
+    /// The app's raw opaque subject (app-token upload). Never copied into
+    /// URLs or audit rows — always HMAC-derived first.
+    Raw,
+}
+
+impl SubjectKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SubjectTag => "subject_tag",
+            Self::Raw => "raw",
+        }
+    }
+}
+
 /// Filters for [`Store::list_documents`] (§6: `collection`, `subject`,
-/// `since`, plus the keyset cursor). `subject_raw` and `subject_tag` match
-/// the stored `owner_subject` in either shape it can take — the raw opaque
-/// subject (§3.2, app-token paths) or its derived subject_tag (§2.4, the
-/// byte path only ever holds the tag) — so a list filtered by the subject
-/// an app supplied at authorize finds its documents either way.
+/// `since`, plus the keyset cursor). The `subject` filter is kind-exact
+/// (R3-A1 write-time adjudication): `subject_raw` matches rows stored with
+/// `subject_kind = 'raw'`, `subject_tag` matches rows stored with
+/// `subject_kind = 'subject_tag'` — the caller (who owns the signer)
+/// supplies the app's subject as `subject_raw` and its derived tag as
+/// `subject_tag`, so a raw subject that mimics the tag shape can never
+/// alias the other shape's rows.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ListFilter<'a> {
     pub collection: Option<&'a str>,
@@ -126,15 +163,37 @@ pub enum SoftDeleteOutcome {
     NotFound,
 }
 
+/// One soft-deleted document past the §9 Q6 grace window, queued for
+/// collection by the GC sweep (§3.2 refcounted GC). Carries exactly what the
+/// collector consumes: the row to remove (id) and the §5.5 audit context
+/// (app_id, owner_subject + subject_kind for the kind-exact tag derivation —
+/// raw subjects never enter audit rows). `deleted_at` is the grace anchor,
+/// carried for the sweep's boundary contract and diagnostics. Byte
+/// reclamation is NOT keyed on this row — it runs afterwards against a fresh
+/// storage-listing anti-join (§3.2), so no sha rides here.
+#[derive(Debug, Clone, FromRow)]
+pub struct GcCandidate {
+    pub id: String,
+    pub app_id: String,
+    pub owner_subject: String,
+    pub subject_kind: String,
+    pub deleted_at: i64,
+}
+
 /// A completed upload to record (§3.2 `documents` + `object_refs`).
-/// `owner_subject` carries the signed-URL subject_tag — the byte path only
-/// ever sees the tag (§2.4 keeps raw subjects out of URLs).
+/// `owner_subject` carries the opaque subject the path had in hand — its
+/// SHAPE is not encoded in the name: `owner_subject_kind` fixes whether it
+/// is the signed-URL subject_tag (byte path, [`SubjectKind::SubjectTag`])
+/// or the raw app-owned subject (app-token upload, [`SubjectKind::Raw`])
+/// at write time (R3-A1 adjudication), mirroring the `documents` columns
+/// it binds.
 #[derive(Debug, Clone)]
 pub struct NewDocument<'a> {
     pub id: &'a str,
     pub app_id: &'a str,
     pub collection: Option<&'a str>,
-    pub owner_subject_tag: &'a str,
+    pub owner_subject: &'a str,
+    pub owner_subject_kind: SubjectKind,
     pub filename: &'a str,
     pub mime: &'a str,
     pub size: i64,
@@ -284,8 +343,8 @@ impl Store {
         doc_id: &str,
     ) -> Result<Option<DocumentRecord>, StoreError> {
         Ok(sqlx::query_as::<_, DocumentRecord>(
-            "SELECT id, app_id, collection, owner_subject, filename, mime, size, sha256,
-                    home_node, created_at
+            "SELECT id, app_id, collection, owner_subject, subject_kind, filename, mime, size,
+                    sha256, home_node, created_at
              FROM documents
              WHERE id = ?1 AND app_id = ?2 AND deleted_at IS NULL",
         )
@@ -308,28 +367,39 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<DocumentRecord>, StoreError> {
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT id, app_id, collection, owner_subject, filename, mime, size, sha256,
-                    home_node, created_at
+            "SELECT id, app_id, collection, owner_subject, subject_kind, filename, mime, size,
+                    sha256, home_node, created_at
              FROM documents WHERE app_id = ",
         );
         qb.push_bind(app_id).push(" AND deleted_at IS NULL");
         if let Some(collection) = filter.collection {
             qb.push(" AND collection = ").push_bind(collection);
         }
-        let mut subject_values: Vec<&str> = Vec::with_capacity(2);
+        // Kind-exact subject matching (R3-A1 write-time adjudication): each
+        // supplied subject shape only matches rows stored in THAT shape —
+        // `subject_raw` against `subject_kind = 'raw'` rows, `subject_tag`
+        // against `subject_kind = 'subject_tag'` rows. A raw subject that
+        // mimics the tag's hex shape therefore cannot alias tag rows (and
+        // vice versa), which the previous `owner_subject IN (…)` match could
+        // not guarantee.
+        let mut subject_shapes: Vec<(&str, &str)> = Vec::with_capacity(2);
         if let Some(raw) = filter.subject_raw {
-            subject_values.push(raw);
+            subject_shapes.push(("raw", raw));
         }
         if let Some(tag) = filter.subject_tag {
-            subject_values.push(tag);
+            subject_shapes.push(("subject_tag", tag));
         }
-        if !subject_values.is_empty() {
-            qb.push(" AND owner_subject IN (");
-            for (i, value) in subject_values.iter().enumerate() {
+        if !subject_shapes.is_empty() {
+            qb.push(" AND (");
+            for (i, (kind, value)) in subject_shapes.iter().enumerate() {
                 if i > 0 {
-                    qb.push(", ");
+                    qb.push(" OR ");
                 }
-                qb.push_bind(*value);
+                qb.push("(subject_kind = ")
+                    .push_bind(*kind)
+                    .push(" AND owner_subject = ")
+                    .push_bind(*value)
+                    .push(")");
             }
             qb.push(")");
         }
@@ -392,8 +462,9 @@ impl Store {
             return Ok(SoftDeleteOutcome::NotFound);
         }
         sqlx::query(
-            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result,
+                                    detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(util::unix_now())
         .bind(audit.app_id)
@@ -403,10 +474,182 @@ impl Store {
         .bind(audit.node)
         .bind(audit.ip)
         .bind(audit.result)
+        .bind(audit.detail)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(SoftDeleteOutcome::Deleted { deleted_at })
+    }
+
+    /// Lists soft-deleted documents past the GC grace window (§9 Q6, §7.3
+    /// `DOKUMENQ_GC_GRACE_DAYS`), oldest deletion first — the grace window's
+    /// anchor is `deleted_at` (the §6 DELETE timestamp), so a document is
+    /// collectible exactly when `deleted_at <= cutoff`. Ordered deterministically
+    /// by `(deleted_at, id)` so a bounded sweep makes monotonic progress and
+    /// re-runs are resumable; at most `limit` rows are returned (the sweep's
+    /// per-run bound).
+    pub async fn list_expired_soft_deleted(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<Vec<GcCandidate>, StoreError> {
+        Ok(sqlx::query_as::<_, GcCandidate>(
+            "SELECT id, app_id, owner_subject, subject_kind, deleted_at
+             FROM documents
+             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1
+             ORDER BY deleted_at ASC, id ASC
+             LIMIT ?2",
+        )
+        .bind(cutoff)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// How many soft-deleted documents are still past the grace window (§9
+    /// Q6). Read-only; the sweep reports it so a bounded run can tell the
+    /// operator to re-trigger.
+    pub async fn count_expired_soft_deleted(&self, cutoff: i64) -> Result<i64, StoreError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM documents
+             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+        )
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<i64, _>("n"))
+    }
+
+    /// Hard-deletes one collected document (§3.2 refcounted GC, §9 Q6): the
+    /// `object_refs` ref row, any `read_grants` rows (children first — the
+    /// FK would otherwise reject the parent delete), and the `documents` row
+    /// itself, with the §5.5 audit row in the SAME transaction — the
+    /// fail-closed rule §6 pins for DELETE ("audit row written in the same
+    /// transaction; audit outlives the document") applies doubly to a
+    /// destructive admin op: a collection can never happen unaudited, and
+    /// audit rows outlive the removed document row by design (§3.2 no-FK).
+    ///
+    /// The predicate is the dual immunity invariant, enforced at the layer
+    /// that owns the rule (R6-A5, defense-in-depth — no caller can bypass
+    /// it by holding a stale candidate list): `deleted_at IS NOT NULL` is
+    /// the live-document immunity (a document that is not soft-deleted can
+    /// never be hard-deleted here), and `deleted_at <= cutoff` is the §9 Q6
+    /// window immunity (the grace window is bound into the store method
+    /// itself, not just the caller's candidate query). Returns `false`
+    /// (nothing mutated, audit row withheld) when the document row did not
+    /// match — a benign race with a concurrent sweep or a candidate still
+    /// inside its window.
+    pub async fn collect_document(
+        &self,
+        doc_id: &str,
+        cutoff: i64,
+        audit: AuditEntry<'_>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // Children first (object_refs, read_grants), then the parent row —
+        // SQLite checks immediate FK constraints per statement.
+        sqlx::query("DELETE FROM object_refs WHERE document_id = ?1")
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM read_grants WHERE document_id = ?1")
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query(
+            "DELETE FROM documents WHERE id = ?1 AND deleted_at IS NOT NULL AND deleted_at <= ?2",
+        )
+        .bind(doc_id)
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            // Tx drops → rollback; nothing was mutated, nothing audited.
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result,
+                                    detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(util::unix_now())
+        .bind(audit.app_id)
+        .bind(audit.subject_tag)
+        .bind(audit.action)
+        .bind(audit.document_id)
+        .bind(audit.node)
+        .bind(audit.ip)
+        .bind(audit.result)
+        .bind(audit.detail)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Whether any row still references a content-addressed object (§3.2):
+    /// an `object_refs` row OR a `documents` row carrying the sha. The union
+    /// is defensive — record_upload keeps both tables in one transaction,
+    /// but the GC's byte-purge decision must hold even if a past-state
+    /// inconsistency ever left a document row without its ref row: a purge
+    /// that fires while any referencing row survives creates
+    /// refs-without-bytes, the one corrupt direction — the byte path answers
+    /// those with a hard 500.
+    pub async fn sha_is_referenced(&self, sha256: &str) -> Result<bool, StoreError> {
+        let row = sqlx::query(
+            "SELECT EXISTS (SELECT 1 FROM object_refs WHERE sha256 = ?1)
+                  OR EXISTS (SELECT 1 FROM documents WHERE sha256 = ?1) AS referenced",
+        )
+        .bind(sha256)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<bool, _>("referenced"))
+    }
+
+    /// Filters a storage listing down to unreferenced objects (§3.2
+    /// refcounted GC): shas with no `object_refs` row and no `documents` row.
+    /// The listed shas go into a per-call temp table on one pooled connection
+    /// (one anti-join instead of two indexed probes per object), and the
+    /// table is dropped before the connection returns to the pool. The
+    /// output is ordered by sha (R6-B2) — contractual, not scan-order luck:
+    /// the purge pass and its truncation bounds consume this order, so it
+    /// must not rest on the query planner (the temp table's PRIMARY KEY
+    /// index makes the sort free).
+    pub async fn unreferenced_objects(&self, shas: &[String]) -> Result<Vec<String>, StoreError> {
+        if shas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("DROP TABLE IF EXISTS temp.gc_listed")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("CREATE TEMP TABLE gc_listed (sha TEXT PRIMARY KEY)")
+            .execute(&mut *conn)
+            .await?;
+        // Chunked inserts: a 50k-object listing exceeds SQLite's host
+        // parameter limit in one statement.
+        const INSERT_CHUNK: usize = 500;
+        for chunk in shas.chunks(INSERT_CHUNK) {
+            sqlx::QueryBuilder::new("INSERT INTO gc_listed (sha) ")
+                .push_values(chunk.iter(), |mut b, sha| {
+                    b.push_bind(sha);
+                })
+                .build()
+                .execute(&mut *conn)
+                .await?;
+        }
+        let rows = sqlx::query(
+            "SELECT sha FROM gc_listed l
+             WHERE NOT EXISTS (SELECT 1 FROM object_refs r WHERE r.sha256 = l.sha)
+               AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.sha256 = l.sha)
+             ORDER BY l.sha",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        sqlx::query("DROP TABLE temp.gc_listed")
+            .execute(&mut *conn)
+            .await?;
+        Ok(rows.iter().map(|r| r.get::<String, _>("sha")).collect())
     }
 
     /// Per-app upload cap (§2.3: per-app `max_upload_bytes` override wins
@@ -431,6 +674,12 @@ impl Store {
     /// transaction, so an upload can never be manifested without its audit
     /// row (§5.5 fail-closed, mirroring the mint rule from PR #6 A2).
     ///
+    /// The subject shape is fixed at write time (`subject_kind`, R3-A1
+    /// adjudication): the byte path records [`SubjectKind::SubjectTag`], the
+    /// app-token upload records [`SubjectKind::Raw`] — read-time matching
+    /// (list filter, audit-tag derivation) is then exact, never a shape
+    /// guess.
+    ///
     /// The `documents.id` primary key is the authoritative replay guard
     /// (R2-A1): two concurrent uploads of the same doc_id can both pass the
     /// advisory [`Store::document_id_taken`] pre-check, so the PK violation
@@ -446,14 +695,15 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
-            "INSERT INTO documents (id, app_id, collection, owner_subject, filename, mime, size,
-                                   sha256, home_node, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO documents (id, app_id, collection, owner_subject, subject_kind, filename,
+                                   mime, size, sha256, home_node, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .bind(doc.id)
         .bind(doc.app_id)
         .bind(doc.collection)
-        .bind(doc.owner_subject_tag)
+        .bind(doc.owner_subject)
+        .bind(doc.owner_subject_kind.as_str())
         .bind(doc.filename)
         .bind(doc.mime)
         .bind(doc.size)
@@ -478,8 +728,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result,
+                                    detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(util::unix_now())
         .bind(audit.app_id)
@@ -489,6 +740,7 @@ impl Store {
         .bind(audit.node)
         .bind(audit.ip)
         .bind(audit.result)
+        .bind(audit.detail)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -499,8 +751,9 @@ impl Store {
     /// handlers can log them without masking the original outcome.
     pub async fn audit(&self, entry: AuditEntry<'_>) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result,
+                                    detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(util::unix_now())
         .bind(entry.app_id)
@@ -510,6 +763,7 @@ impl Store {
         .bind(entry.node)
         .bind(entry.ip)
         .bind(entry.result)
+        .bind(entry.detail)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -532,6 +786,9 @@ impl Store {
     }
 }
 
+#[cfg(test)]
+#[path = "manifest_kind_tests.rs"]
+mod kind_tests;
 #[cfg(test)]
 #[path = "manifest_tests.rs"]
 mod tests;

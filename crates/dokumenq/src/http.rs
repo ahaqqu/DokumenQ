@@ -19,13 +19,14 @@ use serde_json::json;
 use crate::app_auth::{AppAction, AppIdentity, bearer};
 use crate::audit::{audit, audit_best_effort};
 use crate::byte_endpoints;
-use crate::canonical::valid_canonical_field;
+use crate::canonical::{normalize_subject_field, valid_canonical_field};
 use crate::config::{AdminToken, Config};
 use crate::documents;
 use crate::error::ApiError;
 use crate::manifest::{AppCredential, Store};
 use crate::rate_limit::{RateLimiter, Surface};
 use crate::signing::{Disposition, Method, MintRequest, SignedUrl, Signer};
+use crate::upload::upload_cap;
 use crate::util;
 
 /// `/v1/authorize` bodies are small JSON intents; a bound keeps oversized
@@ -59,6 +60,17 @@ pub fn router(state: AppState) -> Router {
             post(authorize).layer(DefaultBodyLimit::max(AUTHORIZE_BODY_LIMIT)),
         )
         .route("/v1/internal/admin/apps", post(register_app))
+        // §6 admin & ops: the GC sweep trigger (§3.2 refcounted GC, §9 Q6).
+        // Same gate family as registration: admin token + private interface
+        // (§5.8), enforced inside the handler — and the method-router
+        // fallback (R6-A4) keeps a wrong-method probe from answering axum's
+        // route-confirming 405 to outsiders: non-loopback gets the uniform
+        // route-miss 404. (register_app shares the pre-existing shape; the
+        // family-wide fix is a follow-up ticket, not this PR.)
+        .route(
+            "/v1/internal/admin/gc",
+            post(documents::gc::trigger_sweep).fallback(documents::gc::wrong_method_fallback),
+        )
         .nest("/v1/documents", documents::router())
         .route("/v1/documents/", any(crate::error::uniform_404))
         .nest("/v1/o", byte_endpoints::router())
@@ -66,20 +78,95 @@ pub fn router(state: AppState) -> Router {
         .with_state(Arc::new(state))
 }
 
-/// Binds the loopback listener and serves until `shutdown` resolves.
+/// Header-read timeout for HTTP/1 connections (R5-A1): a client that
+/// trickles request headers (slowloris) must not pin a connection task
+/// indefinitely. hyper ≥ 1.7 already defaults `header_read_timeout` to
+/// 30 s — pinning it here states that guarantee explicitly, so a future
+/// default drift upstream cannot silently unbound the header phase.
+/// Request-BODY throughput is deliberately untimed (large slow uploads
+/// are legitimate traffic); body memory is bounded by the upload slice's
+/// whole-stream constraint and the streaming cap.
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Binds the loopback listener and serves until `shutdown` resolves. The
+/// per-connection loop mirrors axum's own serve internals (hyper-util auto
+/// builder) with one addition axum::serve does not expose: the §5.7
+/// per-IP gate's peer address rides on every request (ConnectInfo), and
+/// HTTP/1 connections carry a pinned header-read timeout (R5-A1).
 pub async fn serve(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), std::io::Error> {
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use hyper_util::server::conn::auto::Builder as HyperBuilder;
+    use hyper_util::service::TowerToHyperService;
+
     let addr = state.config.listen_addr;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, node = %state.config.node_id, "dokumenq listening");
-    axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
+
+    let router = router(state);
+    let (close_tx, mut close_rx) = tokio::sync::watch::channel(());
+    tokio::spawn(async move {
+        shutdown.await;
+        // Dropping the sender closes every receiver: each connection task
+        // starts its graceful shutdown.
+        drop(close_tx);
+    });
+
+    loop {
+        tokio::select! {
+            // Nothing ever sends on this channel: `changed` resolves only
+            // when the sender drops (the shutdown signal), Err(Closed).
+            close_result = close_rx.changed() => {
+                let _ = close_result;
+                break;
+            }
+            accepted = listener.accept() => {
+                let (io, remote_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "listener accept failed");
+                        continue;
+                    }
+                };
+                let mut close_rx = close_rx.clone();
+                let router = router.clone();
+                tokio::spawn(async move {
+                    // ConnectInfo is per CONNECTION: every request on this
+                    // socket carries the same peer address (the §5.7 gates
+                    // and audit rows read it).
+                    let service = tower::ServiceBuilder::new()
+                        .map_request(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                            req.extensions_mut().insert(ConnectInfo(remote_addr));
+                            req.map(axum::body::Body::new)
+                        })
+                        .service(router);
+                    let mut builder = HyperBuilder::new(TokioExecutor::new());
+                    builder
+                        .http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_READ_TIMEOUT);
+                    let conn = builder.serve_connection_with_upgrades(
+                        TokioIo::new(io),
+                        TowerToHyperService::new(service),
+                    );
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        result = &mut conn => {
+                            if let Err(e) = result {
+                                tracing::trace!(error = %e, "connection ended with error");
+                            }
+                        }
+                        _ = async {
+                            let _ = close_rx.changed().await;
+                        } => conn.as_mut().graceful_shutdown(),
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {
@@ -107,8 +194,9 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 /// in-process half of the private-interface gate — never trust the default
 /// listen address alone (a single env change would otherwise expose the
 /// route). Behind nginx the direct peer is always loopback, so the check is
-/// free in the deployed topology.
-fn private_interface(addr: &SocketAddr) -> bool {
+/// free in the deployed topology. Shared by every internal handler
+/// (registration, GC trigger).
+pub(crate) fn private_interface(addr: &SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
 
@@ -277,9 +365,14 @@ async fn authorize_intent(
         // is not wired yet.
         return Err(ApiError::BadRequest("single_use is disabled in v1".into()));
     }
-    if req.subject.trim().is_empty() {
-        return Err(ApiError::BadRequest("subject is required".into()));
-    }
+    // §1/§3.2/§5.5: one subject normalization for every surface (R5-A2) —
+    // the byte path's tag is derived from the SAME normalized value the
+    // app-token upload stores and the list filter matches.
+    let subject = normalize_subject_field(&req.subject).ok_or_else(|| {
+        ApiError::BadRequest(
+            "subject is required (non-empty, at most 128 bytes, no control characters)".into(),
+        )
+    })?;
     let disposition = match req.disposition.as_deref() {
         None | Some("attachment") => Disposition::Attachment,
         Some("inline") => Disposition::Inline,
@@ -351,7 +444,7 @@ async fn authorize_intent(
                 method: req.method,
                 doc_id: &doc_id,
                 app_id: &credential.app_id,
-                subject: &req.subject,
+                subject,
                 ttl_secs: req.ttl,
                 jti: None,
                 collection,
@@ -365,17 +458,6 @@ async fn authorize_intent(
         // here is a bad request.
         .map_err(|_| ApiError::BadRequest("request fields are not acceptable".into()))?;
     Ok(minted)
-}
-
-/// Per-object upload cap (§2.3): the credential override wins when positive,
-/// else the config default. Shared by authorize and PUT completion
-/// (R2-A5: only the per-object cap is enforced in this slice; the aggregate
-/// quota lever stays with the later quota slice).
-pub(crate) fn upload_cap(max_upload_bytes: &Option<i64>, config: &Config) -> u64 {
-    max_upload_bytes
-        .and_then(|v| u64::try_from(v).ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(config.max_upload_bytes_default)
 }
 
 /// 256 bits of OS randomness, base64url. The plaintext exists only in the

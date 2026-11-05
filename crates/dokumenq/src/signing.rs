@@ -378,23 +378,6 @@ impl Signer {
     }
 }
 
-/// Whether a stored `owner_subject` value already IS a subject_tag (R3-A1):
-/// matches [`Signer::subject_tag`]'s exact output shape — 16 LOWERCASE hex
-/// chars. The signer emits lowercase only, so uppercase hex must be treated
-/// as a raw subject (HMAC-derived for audit, never copied verbatim); a
-/// hexdigit check without the case restriction would let a tag-shaped raw
-/// subject slip into `audit_log.subject_tag` un-derived.
-///
-/// Long-term (upload-slice adjudication, R3-A1): a raw subject can always
-/// deliberately mimic this shape, so the robust disambiguation is at WRITE
-/// time (shape column or prefix convention), not guessed at read time.
-pub fn is_subject_tag(value: &str) -> bool {
-    value.len() == 16
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// Percent-encode everything outside RFC 3986's unreserved set (ALPHA /
 /// DIGIT / `-` / `.` / `_` / `~`): the correct alphabet for a URL path
 /// segment or query value (R-B3). `?`, `#`, `&`, space, `%`, `/`, `=` … all
@@ -919,23 +902,6 @@ mod tests {
         let minted = mint(&s, Method::Get, None);
         assert!(!minted.url.contains("household"));
         assert_eq!(minted.subject_tag, t1);
-    }
-
-    /// R3-A1: the tag-shape predicate matches the signer's exact output —
-    /// lowercase-only hex. Uppercase hex is a RAW subject, never a tag.
-    #[test]
-    fn is_subject_tag_matches_the_signer_shape_exactly() {
-        let s = signer("n1", 0x42);
-        assert!(is_subject_tag(&s.subject_tag("household:1")));
-        assert!(is_subject_tag("0123456789abcdef"));
-        // Uppercase hex: the signer never emits it — a raw subject.
-        assert!(!is_subject_tag("ABCDEF0123456789"));
-        assert!(!is_subject_tag("0123456789ABCDEF"));
-        // Wrong length and non-hex shapes.
-        assert!(!is_subject_tag("0123456789abcde"));
-        assert!(!is_subject_tag("0123456789abcdef0"));
-        assert!(!is_subject_tag("0123456789abcdeg"));
-        assert!(!is_subject_tag(""));
     }
 
     #[test]
