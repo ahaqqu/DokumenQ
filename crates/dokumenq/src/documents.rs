@@ -411,6 +411,7 @@ async fn delete_document(
                 document_id: Some(&record.id),
                 ip: Some(&ip),
                 result: "ok",
+                detail: None,
             },
         )
         .await?;

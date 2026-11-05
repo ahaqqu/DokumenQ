@@ -30,6 +30,7 @@ pub(crate) async fn audit(
         document_id,
         ip,
         result,
+        detail: None,
     };
     state.store.audit(entry).await
 }

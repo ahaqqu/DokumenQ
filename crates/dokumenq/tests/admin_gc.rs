@@ -164,6 +164,7 @@ async fn seed_document_with_bytes(ta: &TestApp, app_id: &str, id: &str, content:
                 document_id: Some(id),
                 ip: Some("127.0.0.1"),
                 result: "ok",
+                detail: None,
             },
         )
         .await
@@ -273,7 +274,9 @@ async fn gc_sweep_collects_expired_documents_end_to_end() {
     assert_eq!(rows, 0);
     assert!(!ta.objects.object_path(&sha).unwrap().exists());
     assert_eq!(gc_count(&ta, "gc.document.collect").await, 1);
-    assert_eq!(gc_count(&ta, "gc.object.purge").await, 1);
+    // Each purge is a pair (R6-A3): the fail-closed `purging` gate row plus
+    // the best-effort outcome row.
+    assert_eq!(gc_count(&ta, "gc.object.purge").await, 2);
     assert_eq!(gc_count(&ta, "gc.sweep").await, 1);
 }
 
@@ -328,7 +331,8 @@ async fn gc_sweep_respects_the_grace_window_and_repeats_cleanly() {
     assert_eq!(summary["documents_collected"], 0);
     assert_eq!(summary["objects_purged"], 0);
     assert_eq!(gc_count(&ta, "gc.document.collect").await, 1);
-    assert_eq!(gc_count(&ta, "gc.object.purge").await, 1);
+    // The first run's purge pair; the no-op re-run adds no rows (R6-A3).
+    assert_eq!(gc_count(&ta, "gc.object.purge").await, 2);
     assert_eq!(gc_count(&ta, "gc.sweep").await, 2);
     assert!(object_alive(&ta, &sha_a), "survivor untouched by re-runs");
 }
@@ -428,7 +432,8 @@ async fn gc_sweep_purges_orphan_bytes_not_attached_to_any_document() {
     assert_eq!(summary["documents_collected"], 0);
     assert_eq!(summary["objects_purged"], 1);
     assert!(!object_alive(&ta, &orphan));
-    assert_eq!(gc_count(&ta, "gc.object.purge").await, 1);
+    // The purge pair (R6-A3): gate row + outcome row.
+    assert_eq!(gc_count(&ta, "gc.object.purge").await, 2);
 }
 
 /// Nothing in the request body or query is needed; an empty POST is the

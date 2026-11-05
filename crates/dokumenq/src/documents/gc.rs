@@ -30,10 +30,11 @@
 //! 3. a fresh-stat mtime stability guard (1 h) keeps an in-flight publish
 //!    (rename → record_upload) from losing its bytes to a purge: a publish
 //!    that renamed before the listing reports fresh mtime and is skipped
-//!    this run; the residual stat→unlink microsecond window is the price of
-//!    the rename not being manifest-serialized, and it only opens for a sha
-//!    that is BOTH unreferenced for 30+ days AND concurrently re-published
-//!    in that instant.
+//!    this run; the §5.5 gate row commits BEFORE the stat (R6-A2 — the
+//!    awaited DB write must never sit between the stat and the unlink), so
+//!    the only unprotected span is stat → guard → unlink with no awaited op
+//!    in it; it opens solely for a sha that is BOTH unreferenced for 30+
+//!    days AND concurrently re-published in that instant.
 //!
 //! The other direction is benign by design (§3.1): bytes without refs are
 //! content-addressed orphans — collectable here, never a corruption.
@@ -53,12 +54,16 @@
 //!
 //! Audit (§5.5): per-document collections commit their `gc.document.collect`
 //! row in the same transaction (fail-closed, mirroring §6 DELETE); per-object
-//! purges write `gc.object.purge` BEFORE the unlink (fail-closed gate — a
-//! purge never happens unaudited; an unlink that fails afterwards leaves the
-//! bytes collectable for a later run); each run appends a best-effort
-//! `gc.sweep` summary row. Subject correlation follows the A1 kind-exact
-//! derivation ([`super::audit_subject_tag_for`]) — raw subjects never enter
-//! rows.
+//! purges commit their `gc.object.purge` gate row BEFORE the stat
+//! (fail-closed — a purge never happens unaudited), naming the sha in the
+//! `detail` column (migration 0004, R6-A3) with result `purging`; a
+//! best-effort outcome row (`ok` / `not_found` / `deferred` / `error`)
+//! follows the unlink, so the trail answers "which bytes were attempted,
+//! when, and what happened" — a crash between the two rows leaves the
+//! attempted `purging` row, which is the documented contract; each run
+//! appends a best-effort `gc.sweep` summary row. Subject correlation follows
+//! the A1 kind-exact derivation ([`super::audit_subject_tag_for`]) — raw
+//! subjects never enter rows.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -72,10 +77,10 @@ use serde::Serialize;
 
 use super::audit_subject_tag_for;
 use crate::app_auth::bearer;
-use crate::audit::{audit, audit_best_effort};
+use crate::audit::audit_best_effort;
 use crate::error::ApiError;
 use crate::http::{AppState, private_interface};
-use crate::manifest::AuditEntry;
+use crate::manifest::{AuditEntry, StoreError};
 use crate::util;
 
 /// Per-run bound on hard-deleted documents (§9 Q6 backlog unwinds across
@@ -191,6 +196,7 @@ pub(crate) async fn run_sweep(
                         document_id: Some(&candidate.id),
                         ip,
                         result: "ok",
+                        detail: None,
                     },
                 )
                 .await?;
@@ -233,48 +239,18 @@ pub(crate) async fn run_sweep(
             objects_truncated = true;
             break;
         }
-        // The listing validated the digest when it reported the name; this
-        // re-derivation cannot fail, and an ObjectError here is an internal
-        // fault that must abort the sweep rather than skip a purge.
-        let path = state.objects.object_path(&sha)?;
-        let meta = match tokio::fs::metadata(&path).await {
-            Ok(meta) => meta,
-            // Vanished since the listing — someone else collected it; a
-            // content-addressed object has no other legitimate way to leave.
-            Err(_) => continue,
-        };
-        // Fresh-stat mtime stability guard (see module doc): skip objects
-        // modified within the stability window, and undateable ones — the
-        // conservative failure defers to a later run.
-        let dateable = match meta.modified() {
-            Ok(m) => m < purge_cutoff_time,
-            Err(_) => false,
-        };
-        if !dateable {
-            skipped_fresh += 1;
-            continue;
-        }
-        // §5.5 fail-closed gate: the purge never happens unaudited. The row
-        // commits BEFORE the unlink; if the unlink then fails (non-NotFound
-        // IO error) the bytes remain and a later run collects them again.
-        audit(state, None, None, "gc.object.purge", None, ip, "ok")
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "gc purge audit write failed; aborting purge (§5.5)");
-                ApiError::Unavailable("service temporarily unavailable")
-            })?;
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {
+        match purge_candidate(state, &sha, purge_cutoff_time, ip).await? {
+            PurgeOutcome::Purged(size) => {
                 purged += 1;
-                bytes_freed += meta.len();
+                bytes_freed += size;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Raced away between the stat and the unlink — nothing to
-                // reclaim, nothing corrupted (bytes-absent is benign).
-            }
-            Err(e) => {
-                tracing::warn!(sha256 = %sha, error = %e, "gc unlink failed; left for next run");
-            }
+            // Vanished before the purge could touch it, or the unlink
+            // failed — nothing counted either way; a failed unlink leaves
+            // the bytes collectable for a later run.
+            PurgeOutcome::Missing | PurgeOutcome::Failed => {}
+            // The mtime stability guard deferred it (in-flight publish) —
+            // it collects on a later run, never lost.
+            PurgeOutcome::Deferred => skipped_fresh += 1,
         }
     }
 
@@ -298,6 +274,129 @@ pub(crate) async fn run_sweep(
     // mutation.
     audit_best_effort(state, None, None, "gc.sweep", None, ip, "ok").await;
     Ok(summary)
+}
+
+/// One candidate's purge outcome — the honest §5.5 labels (R6-A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PurgeOutcome {
+    /// Unlinked; carries the reclaimed byte size.
+    Purged(u64),
+    /// Gone before the purge could touch it (stat or unlink raced
+    /// NotFound) — nothing to reclaim, bytes-absent is benign (§3.1).
+    Missing,
+    /// The mtime stability guard deferred it to a later run.
+    Deferred,
+    /// The unlink failed with a non-NotFound IO error; the bytes remain and
+    /// a later run retries.
+    Failed,
+}
+
+/// The `gc.object.purge` row shape (R6-A3): the attempted object's sha rides
+/// in `detail` (migration 0004) so the audit trail identifies which bytes the
+/// most destructive action in the system tried to destroy; `app_id` and
+/// `subject_tag` stay `None` — an object purge is not a subject action (§5.5).
+async fn audit_purge_row(
+    state: &AppState,
+    sha: &str,
+    ip: Option<&str>,
+    result: &str,
+) -> Result<(), StoreError> {
+    state
+        .store
+        .audit(AuditEntry {
+            node: &state.config.node_id,
+            app_id: None,
+            subject_tag: None,
+            action: "gc.object.purge",
+            document_id: None,
+            ip,
+            result,
+            detail: Some(sha),
+        })
+        .await
+}
+
+/// Best-effort outcome row for one purge attempt (R6-A3): the true result
+/// after the fact — `ok` (unlinked), `not_found` (raced away), `deferred`
+/// (stability guard), `error` (IO failure, bytes remain). Best-effort
+/// because the mutation is already fixed when it runs; a lost row loses
+/// metadata, never an unaudited mutation (§5.5).
+async fn purge_outcome_row(state: &AppState, sha: &str, ip: Option<&str>, result: &str) {
+    if let Err(e) = audit_purge_row(state, sha, ip, result).await {
+        tracing::warn!(sha256 = %sha, result, error = %e, "gc purge outcome audit write failed");
+    }
+}
+
+/// Attempts one candidate's purge with the R6-A2 ordering: the fail-closed
+/// §5.5 gate row commits BEFORE the stat, so the awaited DB write never sits
+/// between the stat and the unlink — the publish-race window (an upload
+/// publishes bytes before refs: rename → record_upload, R6-A2) is exactly
+/// stat → mtime-guard → unlink with no awaited op in it. The outcome row
+/// (R6-A3) follows the unlink, best-effort; a crash between the two rows
+/// leaves the attempted `purging` row — the documented contract.
+async fn purge_candidate(
+    state: &AppState,
+    sha: &str,
+    purge_cutoff_time: std::time::SystemTime,
+    ip: Option<&str>,
+) -> Result<PurgeOutcome, ApiError> {
+    // The listing validated the digest when it reported the name; this
+    // re-derivation cannot fail, and an ObjectError here is an internal
+    // fault that must abort the sweep rather than skip a purge.
+    let path = state.objects.object_path(sha)?;
+    // §5.5 fail-closed gate: the purge never happens unaudited — a failed
+    // audit write aborts the sweep BEFORE the stat/unlink is attempted.
+    audit_purge_row(state, sha, ip, "purging")
+        .await
+        .map_err(|e| {
+            tracing::warn!(sha256 = %sha, error = %e, "gc purge audit write failed; aborting purge (§5.5)");
+            ApiError::Unavailable("service temporarily unavailable")
+        })?;
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(meta) => meta,
+        // Vanished since the listing — someone else collected it; a
+        // content-addressed object has no other legitimate way to leave.
+        Err(_) => {
+            purge_outcome_row(state, sha, ip, "not_found").await;
+            return Ok(PurgeOutcome::Missing);
+        }
+    };
+    // Fresh-stat mtime stability guard (see module doc): skip objects
+    // modified within the stability window, and undateable ones — the
+    // conservative failure defers to a later run.
+    let dateable = match meta.modified() {
+        Ok(m) => m < purge_cutoff_time,
+        Err(_) => false,
+    };
+    if !dateable {
+        purge_outcome_row(state, sha, ip, "deferred").await;
+        return Ok(PurgeOutcome::Deferred);
+    }
+    let outcome = match tokio::fs::remove_file(&path).await {
+        Ok(()) => PurgeOutcome::Purged(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Raced away between the stat and the unlink — nothing to
+            // reclaim, nothing corrupted (bytes-absent is benign).
+            PurgeOutcome::Missing
+        }
+        Err(e) => {
+            tracing::warn!(sha256 = %sha, error = %e, "gc unlink failed; left for next run");
+            PurgeOutcome::Failed
+        }
+    };
+    purge_outcome_row(
+        state,
+        sha,
+        ip,
+        match outcome {
+            PurgeOutcome::Purged(_) => "ok",
+            PurgeOutcome::Missing => "not_found",
+            PurgeOutcome::Deferred => "deferred",
+            PurgeOutcome::Failed => "error",
+        },
+    )
+    .await;
+    Ok(outcome)
 }
 
 /// `POST /v1/internal/admin/gc` (§6 admin & ops, §5.8): the explicit sweep
@@ -427,6 +526,7 @@ mod tests {
                     document_id: Some(&doc_id),
                     ip: None,
                     result: "ok",
+                    detail: None,
                 },
             )
             .await
@@ -457,6 +557,7 @@ mod tests {
                     document_id: Some(doc_id),
                     ip: None,
                     result: "ok",
+                    detail: None,
                 },
             )
             .await
@@ -489,6 +590,16 @@ mod tests {
     async fn gc_action_count(state: &AppState, action: &str) -> i64 {
         sqlx::query("SELECT COUNT(*) AS n FROM audit_log WHERE action = ?1")
             .bind(action)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap()
+            .get::<i64, _>("n")
+    }
+
+    async fn gc_action_result_count(state: &AppState, action: &str, result: &str) -> i64 {
+        sqlx::query("SELECT COUNT(*) AS n FROM audit_log WHERE action = ?1 AND result = ?2")
+            .bind(action)
+            .bind(result)
             .fetch_one(state.store.pool())
             .await
             .unwrap()
@@ -552,7 +663,17 @@ mod tests {
         }
 
         assert_eq!(gc_action_count(&state, "gc.document.collect").await, 2);
-        assert_eq!(gc_action_count(&state, "gc.object.purge").await, 2);
+        // Each purge is a pair (R6-A3): the fail-closed `purging` gate row
+        // plus the best-effort outcome row.
+        assert_eq!(gc_action_count(&state, "gc.object.purge").await, 4);
+        assert_eq!(
+            gc_action_result_count(&state, "gc.object.purge", "purging").await,
+            2
+        );
+        assert_eq!(
+            gc_action_result_count(&state, "gc.object.purge", "ok").await,
+            2
+        );
         assert_eq!(gc_action_count(&state, "gc.sweep").await, 1);
     }
 
@@ -684,7 +805,10 @@ mod tests {
         assert!(object_exists(&state, &fresh));
         assert!(foreign.exists());
         assert!(tmp_part.exists());
-        assert_eq!(gc_action_count(&state, "gc.object.purge").await, 1);
+        assert_eq!(
+            gc_action_result_count(&state, "gc.object.purge", "ok").await,
+            1
+        );
 
         // The deferred fresh orphan collects on a later run once stable.
         age_object(&state, &fresh);
@@ -756,9 +880,14 @@ mod tests {
         assert_eq!(second.bytes_freed, 0);
         assert!(!second.documents_remaining);
         // No double rows: per-step actions unchanged, only the run summary
-        // grew by one.
+        // grew by one. The first run's purge left its pair (R6-A3); the
+        // no-op re-run adds none.
         assert_eq!(gc_action_count(&state, "gc.document.collect").await, 1);
-        assert_eq!(gc_action_count(&state, "gc.object.purge").await, 1);
+        assert_eq!(gc_action_count(&state, "gc.object.purge").await, 2);
+        assert_eq!(
+            gc_action_result_count(&state, "gc.object.purge", "ok").await,
+            1
+        );
         assert_eq!(gc_action_count(&state, "gc.sweep").await, 2);
     }
 
@@ -880,15 +1009,111 @@ mod tests {
         assert_ne!(row.get::<String, _>("subject_tag"), "household:7");
         assert_eq!(row.get::<String, _>("result"), "ok");
 
-        let purge = sqlx::query(
-            "SELECT app_id, subject_tag, document_id, result FROM audit_log
-             WHERE action = 'gc.object.purge'",
+        // The purge pair (R6-A3): the fail-closed gate row carries the sha
+        // in `detail` with result `purging`, the outcome row records the
+        // true unlink result — both identify the object.
+        let gate = sqlx::query(
+            "SELECT app_id, subject_tag, document_id, result, detail FROM audit_log
+             WHERE action = 'gc.object.purge' AND result = 'purging'",
         )
         .fetch_one(state.store.pool())
         .await
         .unwrap();
-        assert!(purge.get::<Option<String>, _>("app_id").is_none());
-        assert_eq!(purge.get::<String, _>("result"), "ok");
+        assert!(gate.get::<Option<String>, _>("app_id").is_none());
+        assert!(gate.get::<Option<String>, _>("subject_tag").is_none());
+        assert_eq!(
+            gate.get::<Option<String>, _>("detail").as_deref(),
+            Some(sha.as_str())
+        );
+
+        let outcome = sqlx::query(
+            "SELECT result, detail FROM audit_log
+             WHERE action = 'gc.object.purge' AND result = 'ok'",
+        )
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.get::<Option<String>, _>("detail").as_deref(),
+            Some(sha.as_str())
+        );
+        assert_eq!(gc_action_count(&state, "gc.object.purge").await, 2);
+    }
+
+    /// R6-A2 ordering proof + R6-A3 NotFound outcome: the `purging` gate row
+    /// commits BEFORE the stat, so a candidate whose bytes vanished before
+    /// the stat is still audited (the old stat-first order wrote no row for
+    /// it) and the outcome row records the raced `not_found` honestly.
+    #[tokio::test]
+    async fn purge_gate_row_precedes_the_stat_and_races_record_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        // A digest that was listed but whose bytes are absent at stat time —
+        // the "raced away since the listing" shape.
+        let sha = "a".repeat(64);
+        let purge_cutoff_time = UNIX_EPOCH + Duration::from_secs((NOW - 3_600) as u64);
+
+        let outcome = purge_candidate(&state, &sha, purge_cutoff_time, None)
+            .await
+            .unwrap();
+        assert_eq!(outcome, PurgeOutcome::Missing);
+        assert!(!object_exists(&state, &sha));
+
+        // The gate row exists (audit precedes the stat) and names the sha;
+        // the outcome row records the raced NotFound.
+        assert_eq!(
+            gc_action_result_count(&state, "gc.object.purge", "purging").await,
+            1
+        );
+        assert_eq!(
+            gc_action_result_count(&state, "gc.object.purge", "not_found").await,
+            1
+        );
+        let gate: Option<String> = sqlx::query(
+            "SELECT detail FROM audit_log
+             WHERE action = 'gc.object.purge' AND result = 'purging'",
+        )
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap()
+        .get("detail");
+        assert_eq!(gate.as_deref(), Some(sha.as_str()));
+    }
+
+    /// R6-A3 success path: a real purge commits the pair — the fail-closed
+    /// `purging` gate row, then the true `ok` outcome — both carrying the
+    /// sha in `detail` (migration 0004).
+    #[tokio::test]
+    async fn purge_success_writes_gate_and_outcome_rows_with_the_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let sha = seed_orphan(&state, b"purged-pair").await;
+        age_object(&state, &sha);
+        let purge_cutoff_time = UNIX_EPOCH + Duration::from_secs((NOW - 3_600) as u64);
+
+        let outcome = purge_candidate(&state, &sha, purge_cutoff_time, None)
+            .await
+            .unwrap();
+        assert_eq!(outcome, PurgeOutcome::Purged(b"purged-pair".len() as u64));
+        assert!(!object_exists(&state, &sha));
+        assert_eq!(
+            gc_action_result_count(&state, "gc.object.purge", "purging").await,
+            1
+        );
+        assert_eq!(
+            gc_action_result_count(&state, "gc.object.purge", "ok").await,
+            1
+        );
+        let details: Vec<String> = sqlx::query(
+            "SELECT detail FROM audit_log WHERE action = 'gc.object.purge' ORDER BY id",
+        )
+        .fetch_all(state.store.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get("detail"))
+        .collect();
+        assert_eq!(details, [sha.clone(), sha]);
     }
 
     /// The §6 admin trigger's gates: non-loopback → route-miss 404 (no rows,
