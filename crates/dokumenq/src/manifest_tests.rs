@@ -43,6 +43,27 @@ async fn migrations_create_design_tables_in_wal_mode() {
     }
 }
 
+/// Migration 0003 (R6-B3): both GC sweep queries filter+sort on
+/// `documents.deleted_at`; the partial index must exist so a sweep never
+/// full-scans `documents` as soft-deleted rows accumulate between runs.
+#[tokio::test]
+async fn migration_0003_creates_the_deleted_at_partial_index() {
+    let (_dir, store) = temp_store().await;
+    let sql: Option<String> = sqlx::query(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'index' AND name = 'idx_documents_deleted_at'",
+    )
+    .fetch_one(&store.pool)
+    .await
+    .unwrap()
+    .get("sql");
+    let sql = sql.expect("idx_documents_deleted_at must exist");
+    assert!(
+        sql.contains("deleted_at") && sql.contains("WHERE deleted_at IS NOT NULL"),
+        "the index must be the partial one on deleted_at, got: {sql}"
+    );
+}
+
 #[tokio::test]
 async fn readiness_probe_acquires_write_lock_without_mutating() {
     let (_dir, store) = temp_store().await;
