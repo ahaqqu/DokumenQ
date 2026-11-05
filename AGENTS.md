@@ -3,11 +3,15 @@
 - When chatting, always start by "Ryōkai Mas-sama"
 - `docs/DESIGN.md` is the architecture source of truth — implementation PRs
   reference the sections they implement (§-links).
-- **Secrets discipline (§5.9, owner-decreed §9 Q8):** signing secrets and app
-  credentials NEVER enter any repo, chat, or test fixture. They exist only as
-  root-owned 0600 files deployed via ahaqqu/vps automation; the service reads
-  them from its config dir. Never read or display `.env` files or secret
-  files. Test fixtures are synthetic only.
+- **Secrets discipline (§5.9, owner-decreed §9 Q8):** signing secrets, app
+  credentials and admin/cluster tokens NEVER enter any repo, chat, or test
+  fixture. They exist only as root-owned 0600 **source** files deployed via
+  ahaqqu/vps automation and delivered to the service through systemd
+  `LoadCredential=` (`$CREDENTIALS_DIRECTORY`, §5.9/§5.12); they never live
+  inside the data root, so a migration rsync or a restic snapshot can never
+  carry them. A non-root service cannot read root-owned 0600 files directly —
+  do not "fix" that by running the service as root. Never read or display
+  `.env` files or secret files. Test fixtures are synthetic only.
 - Rust service: `cargo fmt`, `cargo clippy -D warnings`, and `cargo test`
   must pass before any PR. Keep the HTTP/streaming layer thin
   (web-standard streams) so a runtime exit stays a port, not a rewrite.
