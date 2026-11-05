@@ -592,6 +592,7 @@ async fn put_object(
         document_id: Some(&doc_id),
         ip: Some(&ip),
         result: "ok",
+        detail: None,
     };
     if let Err(e) = state.store.record_upload(new_doc, audit_entry).await {
         return match e {

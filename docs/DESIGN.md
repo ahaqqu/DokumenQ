@@ -260,6 +260,7 @@ additive later: the manifest already carries location; the registry already carr
 | Method & path | Purpose | Notes |
 |---|---|---|
 | `POST /v1/internal/admin/apps` | Register app | Issues `app_id` + secret **once**; response is the only plaintext ever. |
+| `POST /v1/internal/admin/gc` | Trigger a GC sweep | Explicit, bounded, idempotent: hard-deletes soft-deleted documents past `DOKUMENQ_GC_GRACE_DAYS` (§9 Q6) and purges unreferenced objects (§3.2 refcounted GC); every step audited (§5.5). No in-process cadence — an operator (or cron outside the service) triggers it. |
 | `GET /v1/internal/cluster` | Registry/ring view | Nodes, weights, states, ring placement for a sample key, per-node object counts. |
 | `GET /v1/healthz` | Liveness/readiness | Liveness: process up. Readiness: manifest writable + data root reachable. Unauthenticated but loopback/proxy-restricted. |
 

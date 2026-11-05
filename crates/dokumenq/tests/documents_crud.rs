@@ -194,6 +194,7 @@ async fn seed_document(ta: &TestApp, app_id: &str, s: SeedDoc<'_>) {
                 document_id: Some(s.id),
                 ip: Some("127.0.0.1"),
                 result: "ok",
+                detail: None,
             },
         )
         .await
@@ -696,6 +697,7 @@ async fn list_is_app_scoped_paginates_and_filters() {
                 document_id: Some("doc-tag"),
                 ip: Some("127.0.0.1"),
                 result: "ok",
+                detail: None,
             },
         )
         .await

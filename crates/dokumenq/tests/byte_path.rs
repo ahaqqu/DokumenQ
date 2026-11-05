@@ -763,6 +763,7 @@ async fn seed_document(ta: &TestApp, app_id: &str, doc_id: &str, payload: &[u8],
                 document_id: Some(doc_id),
                 ip: Some("127.0.0.1"),
                 result: "ok",
+                detail: None,
             },
         )
         .await

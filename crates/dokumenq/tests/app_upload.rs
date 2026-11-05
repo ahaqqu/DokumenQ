@@ -414,6 +414,7 @@ async fn raw_subject_looking_like_a_tag_round_trips_as_raw() {
                 document_id: Some("doc-tag-sibling"),
                 ip: Some("127.0.0.1"),
                 result: "ok",
+                detail: None,
             },
         )
         .await
