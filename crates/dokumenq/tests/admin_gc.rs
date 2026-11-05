@@ -438,9 +438,17 @@ async fn gc_sweep_purges_orphan_bytes_not_attached_to_any_document() {
 
 /// Nothing in the request body or query is needed; an empty POST is the
 /// whole contract (the summary is the response, §6 admin & ops).
+///
+/// R6-A4: a wrong-method probe must not leak route existence to outsiders —
+/// a non-loopback GET answers the same empty route-miss 404 the POST gate
+/// gives non-loopback peers (never axum's route-confirming 405), while a
+/// loopback probe keeps the 405 + Allow hint for the operator debugging
+/// locally. No audit rows on either shape.
 #[tokio::test]
 async fn gc_endpoint_rejects_wrong_methods_like_the_rest_of_the_surface() {
     let ta = setup().await;
+
+    // Loopback: the operator's method hint survives.
     let res = request(
         &ta,
         "127.0.0.1:4242",
@@ -450,6 +458,33 @@ async fn gc_endpoint_rejects_wrong_methods_like_the_rest_of_the_surface() {
     )
     .await;
     assert_eq!(res.status(), 405, "wrong method on a routed path");
+    assert_eq!(
+        res.headers()["allow"],
+        "POST",
+        "405 carries the allowed method (RFC 9110 §10.2.2)"
+    );
+
+    // Non-loopback: the route-miss 404, token ignored, no rows, no body —
+    // indistinguishable from a missing route (§2.3 no-existence-leak style).
+    let res = request(
+        &ta,
+        "10.0.0.9:5000",
+        "GET",
+        "/v1/internal/admin/gc",
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        404,
+        "wrong method off-loopback is a route miss"
+    );
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    assert!(
+        bytes.is_empty(),
+        "the probe's 404 matches the POST gate's empty route-miss shape"
+    );
+    assert_eq!(gc_count(&ta, "admin.reject").await, 0, "no rows for probes");
 }
 
 #[tokio::test]

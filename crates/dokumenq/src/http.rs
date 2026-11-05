@@ -62,8 +62,15 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/internal/admin/apps", post(register_app))
         // §6 admin & ops: the GC sweep trigger (§3.2 refcounted GC, §9 Q6).
         // Same gate family as registration: admin token + private interface
-        // (§5.8), enforced inside the handler.
-        .route("/v1/internal/admin/gc", post(documents::gc::trigger_sweep))
+        // (§5.8), enforced inside the handler — and the method-router
+        // fallback (R6-A4) keeps a wrong-method probe from answering axum's
+        // route-confirming 405 to outsiders: non-loopback gets the uniform
+        // route-miss 404. (register_app shares the pre-existing shape; the
+        // family-wide fix is a follow-up ticket, not this PR.)
+        .route(
+            "/v1/internal/admin/gc",
+            post(documents::gc::trigger_sweep).fallback(documents::gc::wrong_method_fallback),
+        )
         .nest("/v1/documents", documents::router())
         .route("/v1/documents/", any(crate::error::uniform_404))
         .nest("/v1/o", byte_endpoints::router())
