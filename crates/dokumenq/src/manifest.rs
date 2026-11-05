@@ -165,17 +165,18 @@ pub enum SoftDeleteOutcome {
 
 /// One soft-deleted document past the §9 Q6 grace window, queued for
 /// collection by the GC sweep (§3.2 refcounted GC). Carries exactly what the
-/// collector needs: the rows to remove (id), the ref to drop (sha256), and
-/// the §5.5 audit context (app_id, owner_subject + subject_kind for the
-/// kind-exact tag derivation — raw subjects never enter audit rows).
+/// collector consumes: the row to remove (id) and the §5.5 audit context
+/// (app_id, owner_subject + subject_kind for the kind-exact tag derivation —
+/// raw subjects never enter audit rows). `deleted_at` is the grace anchor,
+/// carried for the sweep's boundary contract and diagnostics. Byte
+/// reclamation is NOT keyed on this row — it runs afterwards against a fresh
+/// storage-listing anti-join (§3.2), so no sha rides here.
 #[derive(Debug, Clone, FromRow)]
 pub struct GcCandidate {
     pub id: String,
     pub app_id: String,
     pub owner_subject: String,
     pub subject_kind: String,
-    pub sha256: String,
-    pub size: i64,
     pub deleted_at: i64,
 }
 
@@ -493,7 +494,7 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<GcCandidate>, StoreError> {
         Ok(sqlx::query_as::<_, GcCandidate>(
-            "SELECT id, app_id, owner_subject, subject_kind, sha256, size, deleted_at
+            "SELECT id, app_id, owner_subject, subject_kind, deleted_at
              FROM documents
              WHERE deleted_at IS NOT NULL AND deleted_at <= ?1
              ORDER BY deleted_at ASC, id ASC
@@ -609,7 +610,11 @@ impl Store {
     /// refcounted GC): shas with no `object_refs` row and no `documents` row.
     /// The listed shas go into a per-call temp table on one pooled connection
     /// (one anti-join instead of two indexed probes per object), and the
-    /// table is dropped before the connection returns to the pool.
+    /// table is dropped before the connection returns to the pool. The
+    /// output is ordered by sha (R6-B2) — contractual, not scan-order luck:
+    /// the purge pass and its truncation bounds consume this order, so it
+    /// must not rest on the query planner (the temp table's PRIMARY KEY
+    /// index makes the sort free).
     pub async fn unreferenced_objects(&self, shas: &[String]) -> Result<Vec<String>, StoreError> {
         if shas.is_empty() {
             return Ok(Vec::new());
@@ -636,7 +641,8 @@ impl Store {
         let rows = sqlx::query(
             "SELECT sha FROM gc_listed l
              WHERE NOT EXISTS (SELECT 1 FROM object_refs r WHERE r.sha256 = l.sha)
-               AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.sha256 = l.sha)",
+               AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.sha256 = l.sha)
+             ORDER BY l.sha",
         )
         .fetch_all(&mut *conn)
         .await?;

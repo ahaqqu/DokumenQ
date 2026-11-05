@@ -1012,7 +1012,6 @@ async fn list_expired_soft_deleted_orders_filters_and_bounds() {
     assert!(expired.iter().all(|c| c.deleted_at <= cutoff));
     assert_eq!(expired[0].app_id, "app_a");
     assert_eq!(expired[0].subject_kind, "subject_tag");
-    assert_eq!(expired[0].sha256, "c".repeat(64));
 
     // The bound truncates deterministically; count reports the remainder.
     let page = store.list_expired_soft_deleted(cutoff, 2).await.unwrap();
@@ -1294,13 +1293,15 @@ async fn sha_is_referenced_unions_refs_and_documents() {
 }
 
 /// The purge candidate filter: listed shas minus every sha referenced by
-/// object_refs OR documents.
+/// object_refs OR documents. The output order is contractual (R6-B2): sorted
+/// by sha regardless of the input's storage-walk order, so the purge pass's
+/// truncation bounds cut deterministically.
 #[tokio::test]
 async fn unreferenced_objects_anti_joins_both_reference_tables() {
     let (_dir, store) = temp_store().await;
     seed_gc_document(&store, "doc1", &"a".repeat(64)).await;
-    let listed = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
-    let listed_refs: Vec<String> = listed.to_vec();
+    // Deliberately NOT sorted: the anti-join, not the caller, pins the order.
+    let listed_refs = ["c".repeat(64), "a".repeat(64), "b".repeat(64)];
     let unreferenced = store.unreferenced_objects(&listed_refs).await.unwrap();
     assert_eq!(unreferenced, ["b".repeat(64), "c".repeat(64)]);
 
