@@ -528,14 +528,20 @@ impl Store {
     /// destructive admin op: a collection can never happen unaudited, and
     /// audit rows outlive the removed document row by design (§3.2 no-FK).
     ///
-    /// The predicate `deleted_at IS NOT NULL` is the live-document immunity
-    /// invariant: a document that is not soft-deleted can never be
-    /// hard-deleted here, regardless of what a stale candidate list claims.
-    /// Returns `false` (nothing mutated, audit row withheld) when the
-    /// document row did not match — a benign race with a concurrent sweep.
+    /// The predicate is the dual immunity invariant, enforced at the layer
+    /// that owns the rule (R6-A5, defense-in-depth — no caller can bypass
+    /// it by holding a stale candidate list): `deleted_at IS NOT NULL` is
+    /// the live-document immunity (a document that is not soft-deleted can
+    /// never be hard-deleted here), and `deleted_at <= cutoff` is the §9 Q6
+    /// window immunity (the grace window is bound into the store method
+    /// itself, not just the caller's candidate query). Returns `false`
+    /// (nothing mutated, audit row withheld) when the document row did not
+    /// match — a benign race with a concurrent sweep or a candidate still
+    /// inside its window.
     pub async fn collect_document(
         &self,
         doc_id: &str,
+        cutoff: i64,
         audit: AuditEntry<'_>,
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -549,10 +555,13 @@ impl Store {
             .bind(doc_id)
             .execute(&mut *tx)
             .await?;
-        let result = sqlx::query("DELETE FROM documents WHERE id = ?1 AND deleted_at IS NOT NULL")
-            .bind(doc_id)
-            .execute(&mut *tx)
-            .await?;
+        let result = sqlx::query(
+            "DELETE FROM documents WHERE id = ?1 AND deleted_at IS NOT NULL AND deleted_at <= ?2",
+        )
+        .bind(doc_id)
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?;
         if result.rows_affected() == 0 {
             // Tx drops → rollback; nothing was mutated, nothing audited.
             return Ok(false);

@@ -1049,6 +1049,7 @@ async fn collect_document_hard_deletes_children_and_row_with_its_audit_row() {
     let collected = store
         .collect_document(
             "doc1",
+            5_000,
             AuditEntry {
                 node: "n1",
                 app_id: Some("app_a"),
@@ -1092,6 +1093,7 @@ async fn collect_document_refuses_live_documents() {
     let collected = store
         .collect_document(
             "doc1",
+            5_000,
             AuditEntry {
                 node: "n1",
                 action: "gc.document.collect",
@@ -1114,12 +1116,85 @@ async fn collect_document_refuses_live_documents() {
     );
 }
 
+/// The §9 Q6 window immunity (R6-A5, defense-in-depth): the grace cutoff is
+/// bound into the store method itself, so even a caller holding a stale
+/// candidate list cannot hard-delete a row whose `deleted_at` is still
+/// inside its window — the store refuses, nothing mutates, nothing audits.
+#[tokio::test]
+async fn collect_document_refuses_rows_inside_the_grace_window() {
+    let (_dir, store) = temp_store().await;
+    seed_gc_document(&store, "doc1", &"a".repeat(64)).await;
+    store
+        .soft_delete_document(
+            "app_a",
+            "doc1",
+            5_000, // deleted_at
+            AuditEntry {
+                node: "n1",
+                action: "document.delete",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // A stale candidate list claims the row is past the window by claiming
+    // cutoff = 4_999; the row's own deleted_at (5_000) says otherwise.
+    let collected = store
+        .collect_document(
+            "doc1",
+            4_999,
+            AuditEntry {
+                node: "n1",
+                action: "gc.document.collect",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !collected,
+        "inside-window rows are immune at the store layer"
+    );
+    assert_eq!(count_rows(&store, "documents", "doc1").await, 1);
+    assert_eq!(count_rows(&store, "object_refs", "doc1").await, 1);
+    assert_eq!(
+        store
+            .audit_action_count("gc.document.collect")
+            .await
+            .unwrap(),
+        0,
+        "nothing happened, nothing audited"
+    );
+
+    // The same row collects once the sweep's cutoff passes it (boundary
+    // inclusive, matching list_expired_soft_deleted's `deleted_at <= ?1`).
+    let collected = store
+        .collect_document(
+            "doc1",
+            5_000,
+            AuditEntry {
+                node: "n1",
+                action: "gc.document.collect",
+                result: "ok",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(collected);
+    assert_eq!(count_rows(&store, "documents", "doc1").await, 0);
+}
+
 #[tokio::test]
 async fn collect_document_returns_false_for_unknown_documents() {
     let (_dir, store) = temp_store().await;
     let collected = store
         .collect_document(
             "ghost",
+            5_000,
             AuditEntry {
                 node: "n1",
                 action: "gc.document.collect",
@@ -1166,6 +1241,7 @@ async fn sha_is_referenced_unions_refs_and_documents() {
     store
         .collect_document(
             "doc1",
+            5_000,
             AuditEntry {
                 node: "n1",
                 action: "gc.document.collect",
@@ -1204,6 +1280,7 @@ async fn sha_is_referenced_unions_refs_and_documents() {
     store
         .collect_document(
             "doc2",
+            5_000,
             AuditEntry {
                 node: "n1",
                 action: "gc.document.collect",
@@ -1245,6 +1322,7 @@ async fn unreferenced_objects_anti_joins_both_reference_tables() {
     store
         .collect_document(
             "doc1",
+            5_000,
             AuditEntry {
                 node: "n1",
                 action: "gc.document.collect",

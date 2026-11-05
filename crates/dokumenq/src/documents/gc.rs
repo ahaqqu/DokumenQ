@@ -188,6 +188,7 @@ pub(crate) async fn run_sweep(
                 .store
                 .collect_document(
                     &candidate.id,
+                    cutoff,
                     AuditEntry {
                         node: &state.config.node_id,
                         app_id: Some(&candidate.app_id),
