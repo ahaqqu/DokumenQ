@@ -498,8 +498,10 @@ mod tests {
     #[test]
     fn grace_cutoff_anchors_on_deleted_at() {
         // §7.3/§9 Q6: 30 days confirmed; the anchor is the delete timestamp.
+        // (A 0-day grace never reaches this function: Config::load rejects
+        // it — see config::tests::rejects_a_zero_gc_grace_window.)
         assert_eq!(grace_cutoff(1_000_000, 30), 1_000_000 - 30 * DAY);
-        assert_eq!(grace_cutoff(1_000_000, 0), 1_000_000);
+        assert_eq!(grace_cutoff(1_000_000, 1), 1_000_000 - DAY);
     }
 
     /// Grace-window boundary (§9 Q6): day 29 survives, day 30 (exactly the
