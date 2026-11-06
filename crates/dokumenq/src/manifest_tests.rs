@@ -75,11 +75,29 @@ async fn readiness_probe_acquires_write_lock_without_mutating() {
 async fn app_credential_round_trip_and_revocation() {
     let (_dir, store) = temp_store().await;
     store
-        .insert_app_credential("app_a", "hash-a", 1_000)
+        .insert_app_credential(crate::manifest::NewAppCredential {
+            app_id: "app_a",
+            secret_hash: "hash-a",
+            allowed_origins_json: "[]",
+            data_class: crate::manifest::DataClass::General,
+            quota_bytes: None,
+            quota_objects: None,
+            max_upload_bytes: None,
+            created_at: 1_000,
+        })
         .await
         .unwrap();
     store
-        .insert_app_credential("app_b", "hash-b", 1_000)
+        .insert_app_credential(crate::manifest::NewAppCredential {
+            app_id: "app_b",
+            secret_hash: "hash-b",
+            allowed_origins_json: "[]",
+            data_class: crate::manifest::DataClass::General,
+            quota_bytes: None,
+            quota_objects: None,
+            max_upload_bytes: None,
+            created_at: 1_000,
+        })
         .await
         .unwrap();
 

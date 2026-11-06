@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -36,9 +36,10 @@ use crate::audit::{audit, audit_best_effort};
 use crate::byte_endpoints;
 use crate::canonical::{normalize_subject_field, valid_canonical_field};
 use crate::config::{AdminToken, Config};
+use crate::cors;
 use crate::documents;
 use crate::error::{ApiError, uniform_404};
-use crate::manifest::{AppCredential, Store};
+use crate::manifest::{AppCredential, DataClass, NewAppCredential, Store};
 use crate::rate_limit::{RateLimiter, Surface};
 use crate::signing::{Disposition, Method, MintRequest, SignedUrl, Signer};
 use crate::upload::upload_cap;
@@ -91,7 +92,14 @@ pub fn public_router(state: AppState) -> Router {
 /// boundary, the token is defense in depth (§5.8).
 pub fn admin_router(state: AppState) -> Router {
     Router::new()
-        .route("/v1/internal/admin/apps", internal_post(register_app))
+        .route(
+            "/v1/internal/admin/apps",
+            internal_methods(register_app, list_apps),
+        )
+        .route(
+            "/v1/internal/admin/apps/{app_id}/revoke",
+            internal_post(revoke_app),
+        )
         // §6 admin & ops: the GC sweep trigger (§3.2 refcounted GC, §9 Q6).
         // Same gate family as registration: admin token + private interface
         // (§5.8), enforced inside the handler — `internal_post` carries the
@@ -311,6 +319,34 @@ where
     any(wrong_method_fallback).post(handler)
 }
 
+/// The mixed POST+GET internal route (the §6 apps registration/list pair):
+/// the same `any(fallback).post(h).get(h)` shape — the `any()` marker
+/// suppresses axum's Allow stamping on the fallback, and the fallback names
+/// BOTH routed methods (RFC 9110 §10.2.2 lists every accepted one) on
+/// loopback, the headerless route-miss 404 elsewhere.
+pub(crate) fn internal_methods<HPost, TPost, HGet, TGet>(
+    post_handler: HPost,
+    get_handler: HGet,
+) -> MethodRouter<Arc<AppState>>
+where
+    HPost: Handler<TPost, Arc<AppState>>,
+    TPost: 'static,
+    HGet: Handler<TGet, Arc<AppState>>,
+    TGet: 'static,
+{
+    any(wrong_method_fallback_get_post)
+        .post(post_handler)
+        .get(get_handler)
+}
+
+/// Two-method twin of [`wrong_method_fallback`].
+async fn wrong_method_fallback_get_post(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
+    if private_interface(&addr) {
+        return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "GET, POST")]).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
 /// Wrong-method fallback shared by the internal/admin surface (R6-A4): a
 /// non-loopback peer asking the wrong method gets the same empty route-miss
 /// 404 the POST gate gives it — never axum's route-confirming 405, and with
@@ -328,35 +364,149 @@ async fn wrong_method_fallback(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Re
     StatusCode::NOT_FOUND.into_response()
 }
 
+/// The §6 registration request body (§2.3, §2.6, §5.4): every field is
+/// optional with a safe default — no origins (server-side app), `general`
+/// data class, no aggregate quotas, the config-default upload cap.
+#[derive(Debug, Default, Deserialize)]
+pub struct RegisterAppRequest {
+    /// §2.6 CORS allowlist for browser transfers (Mode B). Empty = the app
+    /// is server-side only (Mode A) and byte endpoints answer no CORS
+    /// headers for it.
+    pub allowed_origins: Option<Vec<String>>,
+    /// §5.4 data class: `general` (default) or `identity` (requires the
+    /// vps-written LUKS attestation, §5.4 amendment 1 #4).
+    pub data_class: Option<String>,
+    /// Aggregate live-bytes quota in bytes (§2.3: logical bytes, not deduped
+    /// disk). `None`/`null` = unlimited.
+    pub quota_bytes: Option<i64>,
+    /// Aggregate live-object-count quota. `None`/`null` = unlimited.
+    pub quota_objects: Option<i64>,
+    /// Per-object upload cap override (§2.3: the override wins over the
+    /// config default, clamped to the config ceiling).
+    pub max_upload_bytes: Option<i64>,
+}
+
+/// The admin-token gate shared by the §6 internal/admin handlers (§5.8):
+/// the private-interface check runs FIRST (empty route-miss 404
+/// off-loopback, token never compared, no rows), then the constant-time
+/// token check (a failure writes the audited reject row and answers the
+/// typed 401). The `Err` side IS the response to return.
+async fn admin_gate(
+    state: &AppState,
+    addr: &SocketAddr,
+    ctx: &crate::audit::RequestCtx,
+    headers: &HeaderMap,
+) -> Result<(), Box<Response>> {
+    if !private_interface(addr) {
+        return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
+    }
+    if !bearer(headers).is_some_and(|t| state.admin_token.matches(&t)) {
+        audit_best_effort(state, ctx, None, None, "admin.reject", None, "unauthorized").await;
+        return Err(Box::new(
+            ApiError::Unauthorized("invalid admin token").into_response(),
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /v1/internal/admin/apps` (§6): issues `app_id` + 256-bit secret
-/// once. The response body is the only plaintext secret that ever exists
-/// (§2.3); the manifest keeps the SHA-256 hash.
+/// once, together with the §2.3/§2.6/§5.4 policy (`allowed_origins`,
+/// `data_class`, quotas). The response body is the only plaintext secret
+/// that ever exists (§2.3); the manifest keeps the SHA-256 hash. An empty
+/// body means "all defaults" — the credential-plus-policy shape a
+/// server-side app needs is one POST away.
 async fn register_app(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     ctx: crate::audit::AuditCtx,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
     // Non-loopback peers get the same empty 404 a missing route would —
     // indistinguishable, per the §2.3 no-existence-leak style — and the
     // token is never even compared (before any audit work, too: a route
     // miss leaves no rows).
-    if !private_interface(&addr) {
-        return Ok(StatusCode::NOT_FOUND.into_response());
-    }
     let ctx = ctx.0;
-    if !bearer(&headers).is_some_and(|t| state.admin_token.matches(&t)) {
-        audit_best_effort(
-            &state,
-            &ctx,
-            None,
-            None,
-            "admin.reject",
-            None,
-            "unauthorized",
-        )
-        .await;
-        return Err(ApiError::Unauthorized("invalid admin token"));
+    if let Err(response) = admin_gate(&state, &addr, &ctx, &headers).await {
+        return Ok(*response);
+    }
+
+    let req: RegisterAppRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        RegisterAppRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?
+    };
+
+    // §2.6: origin strings are validated here so the byte path can echo a
+    // matched origin verbatim without re-parsing attacker input.
+    let origins: Vec<String> = match &req.allowed_origins {
+        None => Vec::new(),
+        Some(list) => {
+            let mut seen: Vec<String> = Vec::with_capacity(list.len());
+            for origin in list {
+                let normalized = cors::validate_origin(origin)
+                    .map_err(|e| ApiError::BadRequest(format!("allowed_origins: {e}")))?;
+                let normalized = normalized.as_str().to_string();
+                if !seen.contains(&normalized) {
+                    seen.push(normalized);
+                }
+            }
+            seen
+        }
+    };
+    let allowed_origins_json =
+        serde_json::to_string(&origins).expect("a JSON array of strings serializes");
+
+    // §5.4 (amendment 1 #4): identity-class data is a provisioning gate —
+    // no LUKS attestation on this host, no identity registration. Fail
+    // closed BEFORE the credential row exists: an identity app must never
+    // come to life unattested.
+    let data_class = match req.data_class.as_deref() {
+        None | Some("general") => DataClass::General,
+        Some("identity") => {
+            if !state.config.at_rest_attested() {
+                audit_best_effort(
+                    &state,
+                    &ctx,
+                    None,
+                    None,
+                    "admin.app.reject",
+                    None,
+                    "at_rest_unattested",
+                )
+                .await;
+                return Err(ApiError::Unavailable(
+                    "data_class=identity requires the §5.4 at-rest attestation on this host",
+                ));
+            }
+            DataClass::Identity
+        }
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "data_class must be general or identity, got {other:?}"
+            )));
+        }
+    };
+
+    // §2.3 quotas: positive, and the per-object override clamped to the
+    // §7.3 ceiling. Zero would silently mean "unlimited" under a
+    // `IS NOT NULL` read; the registration rejects it instead.
+    for (name, value) in [
+        ("quota_bytes", req.quota_bytes),
+        ("quota_objects", req.quota_objects),
+        ("max_upload_bytes", req.max_upload_bytes),
+    ] {
+        if value.is_some_and(|v| v <= 0) {
+            return Err(ApiError::BadRequest(format!("{name} must be > 0")));
+        }
+    }
+    if let Some(max) = req.max_upload_bytes
+        && max > i64::try_from(state.config.max_upload_bytes_ceiling).unwrap_or(i64::MAX)
+    {
+        return Err(ApiError::BadRequest(
+            "max_upload_bytes exceeds the configured ceiling".into(),
+        ));
     }
 
     let app_id = format!("app_{}", util::new_ulid());
@@ -364,7 +514,16 @@ async fn register_app(
     let secret_hash = util::sha256_hex(secret.as_bytes());
     state
         .store
-        .insert_app_credential(&app_id, &secret_hash, util::unix_now())
+        .insert_app_credential(NewAppCredential {
+            app_id: &app_id,
+            secret_hash: &secret_hash,
+            allowed_origins_json: &allowed_origins_json,
+            data_class,
+            quota_bytes: req.quota_bytes,
+            quota_objects: req.quota_objects,
+            max_upload_bytes: req.max_upload_bytes,
+            created_at: util::unix_now(),
+        })
         .await?;
     audit_best_effort(
         &state,
@@ -379,7 +538,98 @@ async fn register_app(
 
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "app_id": app_id, "secret": secret })),
+        Json(json!({
+            "app_id": app_id,
+            "secret": secret,
+            "allowed_origins": origins,
+            "data_class": data_class.as_str(),
+            "quota_bytes": req.quota_bytes,
+            "quota_objects": req.quota_objects,
+            "max_upload_bytes": req.max_upload_bytes,
+        })),
+    )
+        .into_response())
+}
+
+/// `GET /v1/internal/admin/apps` (§6): the §2.3/§2.6/§5.4 policy and state
+/// of every registered app — never secret material (hashes stay in the
+/// manifest module).
+async fn list_apps(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ctx: crate::audit::AuditCtx,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let ctx = ctx.0;
+    if let Err(response) = admin_gate(&state, &addr, &ctx, &headers).await {
+        return Ok(*response);
+    }
+
+    let apps: Vec<serde_json::Value> = state
+        .store
+        .list_apps()
+        .await?
+        .into_iter()
+        .map(|app| {
+            let origins: Vec<String> =
+                serde_json::from_str(&app.allowed_origins).unwrap_or_default();
+            json!({
+                "app_id": app.app_id,
+                "allowed_origins": origins,
+                "data_class": app.data_class,
+                "quota_bytes": app.quota_bytes,
+                "quota_objects": app.quota_objects,
+                "max_upload_bytes": app.max_upload_bytes,
+                "created_at": app.created_at,
+                "revoked_at": app.revoked_at,
+            })
+        })
+        .collect();
+    Ok((StatusCode::OK, Json(json!({ "apps": apps }))).into_response())
+}
+
+/// `POST /v1/internal/admin/apps/{id}/revoke` (§6): sets `revoked_at` —
+/// the app token stops authenticating immediately, outstanding signed URLs
+/// die within one TTL (§2.3). Audited; an unknown app is a typed 404.
+async fn revoke_app(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ctx: crate::audit::AuditCtx,
+    headers: HeaderMap,
+    Path(app_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let ctx = ctx.0;
+    if let Err(response) = admin_gate(&state, &addr, &ctx, &headers).await {
+        return Ok(*response);
+    }
+
+    let revoked = state.store.revoke_app(&app_id, util::unix_now()).await?;
+    if !revoked {
+        audit_best_effort(
+            &state,
+            &ctx,
+            Some(&app_id),
+            None,
+            "admin.app.reject",
+            None,
+            "not_found",
+        )
+        .await;
+        return Err(ApiError::NotFound("app not found"));
+    }
+    audit_best_effort(
+        &state,
+        &ctx,
+        Some(&app_id),
+        None,
+        "admin.app.revoked",
+        None,
+        "ok",
+    )
+    .await;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "app_id": app_id, "revoked_at": util::unix_now() })),
     )
         .into_response())
 }

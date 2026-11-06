@@ -45,11 +45,71 @@ pub struct Store {
 }
 
 /// An app credential as seen by request handling (§2.3). The secret hash
-/// never leaves this module; lookups go by hash.
+/// never leaves this module; lookups go by hash. `allowed_origins` is the
+/// §2.6 CORS allowlist as stored JSON (`[]` = server-side apps only);
+/// `data_class` drives the §5.4 at-rest gate.
 #[derive(Debug, Clone, FromRow)]
 pub struct AppCredential {
     pub app_id: String,
     pub max_upload_bytes: Option<i64>,
+    pub allowed_origins: String,
+    pub data_class: String,
+    pub quota_bytes: Option<i64>,
+    pub quota_objects: Option<i64>,
+}
+
+/// §2.3 data classes (§5.4): `identity` is the at-rest gate — registration
+/// requires the vps-written LUKS attestation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataClass {
+    General,
+    Identity,
+}
+
+impl DataClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Identity => "identity",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "general" => Some(Self::General),
+            "identity" => Some(Self::Identity),
+            _ => None,
+        }
+    }
+}
+
+/// A new app credential to register (§2.3, §6): policy arrives at
+/// registration; the secret is stored only as its SHA-256 hash.
+#[derive(Debug, Clone)]
+pub struct NewAppCredential<'a> {
+    pub app_id: &'a str,
+    pub secret_hash: &'a str,
+    /// §2.6 CORS allowlist, stored as a JSON array of origin strings.
+    pub allowed_origins_json: &'a str,
+    pub data_class: DataClass,
+    pub quota_bytes: Option<i64>,
+    pub quota_objects: Option<i64>,
+    pub max_upload_bytes: Option<i64>,
+    pub created_at: i64,
+}
+
+/// An app as the §6 admin list shows it: policy and state, never secret
+/// material (hashes stay in the module).
+#[derive(Debug, Clone, FromRow)]
+pub struct AppAdminView {
+    pub app_id: String,
+    pub allowed_origins: String,
+    pub data_class: String,
+    pub quota_bytes: Option<i64>,
+    pub quota_objects: Option<i64>,
+    pub max_upload_bytes: Option<i64>,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
 }
 
 /// One append-only audit row (§5.5). `subject_tag` is the correlation tag
@@ -255,7 +315,9 @@ impl Store {
         secret_hash: &str,
     ) -> Result<Option<AppCredential>, StoreError> {
         Ok(sqlx::query_as::<_, AppCredential>(
-            "SELECT app_id, max_upload_bytes FROM app_credentials
+            "SELECT app_id, max_upload_bytes, allowed_origins, data_class, quota_bytes,
+                    quota_objects
+             FROM app_credentials
              WHERE secret_hash = ?1 AND revoked_at IS NULL",
         )
         .bind(secret_hash)
@@ -263,25 +325,73 @@ impl Store {
         .await?)
     }
 
-    /// Registers a credential. Only the SHA-256 hash of the secret is
-    /// stored — the plaintext exists solely in the registration response
-    /// (§2.3, §6).
-    pub async fn insert_app_credential(
-        &self,
-        app_id: &str,
-        secret_hash: &str,
-        now_unix: i64,
-    ) -> Result<(), StoreError> {
+    /// Registers a credential with its §2.3/§2.6/§5.4 policy. Only the
+    /// SHA-256 hash of the secret is stored — the plaintext exists solely
+    /// in the registration response (§2.3, §6).
+    pub async fn insert_app_credential(&self, app: NewAppCredential<'_>) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO app_credentials (app_id, secret_hash, created_at)
-             VALUES (?1, ?2, ?3)",
+            "INSERT INTO app_credentials (app_id, secret_hash, allowed_origins, data_class,
+                                        quota_bytes, quota_objects, max_upload_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
-        .bind(app_id)
-        .bind(secret_hash)
-        .bind(now_unix)
+        .bind(app.app_id)
+        .bind(app.secret_hash)
+        .bind(app.allowed_origins_json)
+        .bind(app.data_class.as_str())
+        .bind(app.quota_bytes)
+        .bind(app.quota_objects)
+        .bind(app.max_upload_bytes)
+        .bind(app.created_at)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// The §2.6 CORS allowlist for one app (by id). `None` = unknown app;
+    /// `Some(vec![])` = server-side app (no browser origins). Parsing the
+    /// stored JSON here keeps every consumer on one contract.
+    pub async fn find_app_allowed_origins(
+        &self,
+        app_id: &str,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        let row = sqlx::query("SELECT allowed_origins FROM app_credentials WHERE app_id = ?1")
+            .bind(app_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(r) => {
+                let raw: String = r.get("allowed_origins");
+                let origins = serde_json::from_str(&raw)
+                    .map_err(|e| StoreError::Query(format!("corrupt allowed_origins: {e}")))?;
+                Ok(Some(origins))
+            }
+        }
+    }
+
+    /// Lists every registered app for the §6 admin view (policy + state,
+    /// never secret material).
+    pub async fn list_apps(&self) -> Result<Vec<AppAdminView>, StoreError> {
+        Ok(sqlx::query_as::<_, AppAdminView>(
+            "SELECT app_id, allowed_origins, data_class, quota_bytes, quota_objects,
+                    max_upload_bytes, created_at, revoked_at
+             FROM app_credentials
+             ORDER BY created_at ASC, app_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Revokes a credential (§2.3, §6): sets `revoked_at`; outstanding
+    /// signed URLs die within one TTL, and the app token stops
+    /// authenticating immediately. Returns `false` for an unknown app.
+    pub async fn revoke_app(&self, app_id: &str, revoked_at: i64) -> Result<bool, StoreError> {
+        let result = sqlx::query("UPDATE app_credentials SET revoked_at = ?1 WHERE app_id = ?2")
+            .bind(revoked_at)
+            .bind(app_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// App-scoped existence check for authorize-on-existing-document.

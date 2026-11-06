@@ -197,26 +197,40 @@ async fn internal_admin_endpoint_is_loopback_only() {
 }
 
 /// R6-A4 family fix (issue #14): a wrong-method probe on the registration
-/// route must not leak route existence to outsiders — a non-loopback GET
+/// route must not leak route existence to outsiders — a non-loopback probe
 /// answers the same empty route-miss 404 the POST gate gives non-loopback
 /// peers (never axum's route-confirming 405), while a loopback probe keeps
 /// the 405 + Allow hint for the operator debugging locally. No audit rows
-/// on either shape (mirrors the GC-route test in tests/admin_gc.rs).
+/// on either shape (mirrors the GC-route test in tests/admin_gc.rs). GET is
+/// a ROUTED method on this path since the §6 list endpoint landed, so the
+/// probe shape below uses DELETE (wrong against both routed methods).
 ///
 /// D1-A1/D1-A2: the non-loopback branch pins the response HEADERS too —
 /// axum's MethodRouter stamps the routed methods' `Allow` onto custom
 /// fallback responses (status-agnostic), so without the any()-shaped
 /// builder the 404 would carry `allow: POST` and still confirm the route.
+async fn delete_admin(ta: &TestApp, uri: &str, bearer: Option<&str>) -> Response {
+    let mut builder = Request::builder().method("DELETE").uri(uri);
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    ta.admin
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn registration_endpoint_rejects_wrong_methods_like_the_rest_of_the_surface() {
     // Loopback: the operator's method hint survives.
     let ta = setup().await;
-    let res = get_with_bearer(&ta.admin, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
+    let res = delete_admin(&ta, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
     assert_eq!(res.status(), 405, "wrong method on a routed path");
     assert_eq!(
         res.headers()["allow"],
-        "POST",
-        "405 carries the allowed method (RFC 9110 §10.2.2)"
+        "GET, POST",
+        "405 carries the routed methods (RFC 9110 §10.2.2)"
     );
     assert_eq!(
         ta.store.audit_action_count("admin.reject").await.unwrap(),
@@ -228,7 +242,7 @@ async fn registration_endpoint_rejects_wrong_methods_like_the_rest_of_the_surfac
     // no Allow header — indistinguishable from a missing route (§2.3
     // no-existence-leak style).
     let ta = setup_with_peer("10.0.0.9:5000").await;
-    let res = get_with_bearer(&ta.admin, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
+    let res = delete_admin(&ta, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
     assert_eq!(
         res.status(),
         404,
