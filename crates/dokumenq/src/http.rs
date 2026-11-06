@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::handler::Handler;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{MethodRouter, any, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
@@ -59,17 +60,15 @@ pub fn router(state: AppState) -> Router {
             "/v1/authorize",
             post(authorize).layer(DefaultBodyLimit::max(AUTHORIZE_BODY_LIMIT)),
         )
-        .route("/v1/internal/admin/apps", post(register_app))
+        .route("/v1/internal/admin/apps", internal_post(register_app))
         // §6 admin & ops: the GC sweep trigger (§3.2 refcounted GC, §9 Q6).
         // Same gate family as registration: admin token + private interface
-        // (§5.8), enforced inside the handler — and the method-router
-        // fallback (R6-A4) keeps a wrong-method probe from answering axum's
-        // route-confirming 405 to outsiders: non-loopback gets the uniform
-        // route-miss 404. (register_app shares the pre-existing shape; the
-        // family-wide fix is a follow-up ticket, not this PR.)
+        // (§5.8), enforced inside the handler — `internal_post` carries the
+        // R6-A4 wrong-method fallback, so neither internal route answers
+        // axum's route-confirming 405 to outsiders.
         .route(
             "/v1/internal/admin/gc",
-            post(documents::gc::trigger_sweep).fallback(documents::gc::wrong_method_fallback),
+            internal_post(documents::gc::trigger_sweep),
         )
         .nest("/v1/documents", documents::router())
         .route("/v1/documents/", any(crate::error::uniform_404))
@@ -198,6 +197,47 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 /// (registration, GC trigger).
 pub(crate) fn private_interface(addr: &SocketAddr) -> bool {
     addr.ip().is_loopback()
+}
+
+/// The §6 internal/admin POST-route builder (R6-A4 family fix): pairs the
+/// handler with the [`wrong_method_fallback`] so a method probe on a routed
+/// internal path can never reach axum's bare 405 — the response that would
+/// prove the route exists to a peer the gate is designed to blind (§5.8).
+/// Every internal route goes through this builder; if a non-POST internal
+/// route ever lands (§6's GET list / PATCH quota shapes), give it the same
+/// pairing here rather than re-copying the fallback at its route site.
+///
+/// Built as `any(fallback).post(handler)`, NOT `post(handler).fallback(...)`
+/// (D1-A1): axum's MethodRouter stamps the routed methods' `Allow` header
+/// onto a custom fallback's response — status-agnostic — so the fallback
+/// shape would answer the non-loopback 404 with `allow: POST` and leak route
+/// existence (plus the accepted method) in header form. `any()` marks the
+/// router to skip that stamping, and the marker survives the chained
+/// `.post()`, so fallback responses are never touched; the loopback 405's
+/// `Allow: POST` is set by the fallback itself.
+pub(crate) fn internal_post<H, T>(handler: H) -> MethodRouter<Arc<AppState>>
+where
+    H: Handler<T, Arc<AppState>>,
+    T: 'static,
+{
+    any(wrong_method_fallback).post(handler)
+}
+
+/// Wrong-method fallback shared by the internal/admin surface (R6-A4): a
+/// non-loopback peer asking the wrong method gets the same empty route-miss
+/// 404 the POST gate gives it — never axum's route-confirming 405, and with
+/// NO `Allow` header, so the probe is indistinguishable from a route miss
+/// down to the headers (D1-A1: axum would otherwise stamp the routed
+/// methods' `Allow` onto this very response). Loopback keeps the 405 (+
+/// `Allow: POST`, RFC 9110 §10.2.2) as the local operator's debugging hint.
+/// No audit rows either way: a method probe is not a gated rejection (the
+/// POST gate only audits after the private-interface check, and a route
+/// miss writes no rows).
+async fn wrong_method_fallback(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
+    if private_interface(&addr) {
+        return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "POST")]).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 /// `POST /v1/internal/admin/apps` (§6): issues `app_id` + 256-bit secret

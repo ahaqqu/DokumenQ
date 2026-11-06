@@ -444,6 +444,11 @@ async fn gc_sweep_purges_orphan_bytes_not_attached_to_any_document() {
 /// gives non-loopback peers (never axum's route-confirming 405), while a
 /// loopback probe keeps the 405 + Allow hint for the operator debugging
 /// locally. No audit rows on either shape.
+///
+/// D1-A1/D1-A2: the non-loopback branch pins the response HEADERS too —
+/// axum's MethodRouter stamps the routed methods' `Allow` onto custom
+/// fallback responses (status-agnostic), so without the any()-shaped
+/// builder the 404 would carry `allow: POST` and still confirm the route.
 #[tokio::test]
 async fn gc_endpoint_rejects_wrong_methods_like_the_rest_of_the_surface() {
     let ta = setup().await;
@@ -464,8 +469,9 @@ async fn gc_endpoint_rejects_wrong_methods_like_the_rest_of_the_surface() {
         "405 carries the allowed method (RFC 9110 §10.2.2)"
     );
 
-    // Non-loopback: the route-miss 404, token ignored, no rows, no body —
-    // indistinguishable from a missing route (§2.3 no-existence-leak style).
+    // Non-loopback: the route-miss 404, token ignored, no rows, no body, and
+    // no Allow header — indistinguishable from a missing route (§2.3
+    // no-existence-leak style).
     let res = request(
         &ta,
         "10.0.0.9:5000",
@@ -479,7 +485,11 @@ async fn gc_endpoint_rejects_wrong_methods_like_the_rest_of_the_surface() {
         404,
         "wrong method off-loopback is a route miss"
     );
-    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    assert!(
+        res.headers().get("allow").is_none(),
+        "the probe's 404 must carry no Allow header (D1-A1: axum stamps it onto custom fallbacks otherwise)"
+    );
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
     assert!(
         bytes.is_empty(),
         "the probe's 404 matches the POST gate's empty route-miss shape"
