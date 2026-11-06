@@ -90,8 +90,11 @@ Outside these subtrees the default HTTP behavior applies, and it never
 consults document state: unknown top-level paths answer axum's bare empty
 404, and a wrong method on `/v1/authorize` answers a bare 405. Internal admin
 endpoints add their own uniformity: a **non-loopback** peer gets the same bare
-empty 404 a route miss would — the token is never even compared, and no audit
-row is written (§5.8). The same uniformity covers wrong-method probes on every
+empty 404 the POST gate itself answers with — byte-for-byte, headers included
+(any difference from a top-level route miss is only axum's app-wide
+`content-length: 0` stamp on exact-size bodies, which carries no route
+information) — the token is never even compared, and no audit row is written
+(§5.8). The same uniformity covers wrong-method probes on every
 internal admin route (they are routed through the shared method-gate builder):
 off-loopback they answer the bare empty 404 — no body and **no `Allow`
 header**, so the probe matches a route miss down to the headers — never axum's
