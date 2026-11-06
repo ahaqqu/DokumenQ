@@ -480,6 +480,8 @@ mod tests {
         let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
         let signer = Signer::new(
             SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+            None,
+            SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
             config.node_id.clone(),
             config.base_url.clone(),
             TTL_MAX_HARD_CAP_SECS,

@@ -55,6 +55,8 @@ async fn setup() -> TestApp {
         max_upload_bytes_ceiling: 100 * 1024 * 1024,
         disk_watermark_pct: 90,
         at_rest_attestation_file: None,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -65,6 +67,8 @@ async fn setup() -> TestApp {
 
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),
@@ -1085,6 +1089,8 @@ async fn crud_route_shapes_answer_the_uniform_404() {
 fn minted_urls_parse_for_interlock_assertions() {
     let signer = Signer::new(
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         "node-test".into(),
         "https://dokumenq.ahaqqu.com".into(),
         300,
@@ -1100,6 +1106,8 @@ fn minted_urls_parse_for_interlock_assertions() {
                 jti: None,
                 collection: None,
                 sha256: None,
+                size: None,
+                mime: None,
                 disposition: dokumenq::signing::Disposition::Attachment,
             },
             1_800_000_000,

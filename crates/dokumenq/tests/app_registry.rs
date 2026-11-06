@@ -62,6 +62,8 @@ async fn setup_with_attestation(attestation: Option<bool>) -> TestApp {
         max_upload_bytes_ceiling: 100 * 1024 * 1024,
         disk_watermark_pct: 90,
         at_rest_attestation_file: attestation_path,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         signed_url_ttl_max: TTL_MAX_HARD_CAP_SECS,
         gc_grace_days: 30,
         log_level: "info".into(),
@@ -71,6 +73,8 @@ async fn setup_with_attestation(attestation: Option<bool>) -> TestApp {
 
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),

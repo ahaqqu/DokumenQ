@@ -80,6 +80,8 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
         max_upload_bytes_ceiling: 100 * 1024 * 1024,
         disk_watermark_pct: 90,
         at_rest_attestation_file: None,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -90,6 +92,8 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
 
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),

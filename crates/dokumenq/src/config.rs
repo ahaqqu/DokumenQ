@@ -31,6 +31,8 @@ pub const ENV_MAX_UPLOAD_BYTES: &str = "DOKUMENQ_MAX_UPLOAD_BYTES_DEFAULT";
 pub const ENV_MAX_UPLOAD_BYTES_CEILING: &str = "DOKUMENQ_MAX_UPLOAD_BYTES_CEILING";
 pub const ENV_DISK_WATERMARK_PCT: &str = "DOKUMENQ_DISK_WATERMARK_PCT";
 pub const ENV_AT_REST_ATTESTATION_FILE: &str = "DOKUMENQ_AT_REST_ATTESTATION_FILE";
+pub const ENV_SIGNING_KEY_PREVIOUS_FILE: &str = "DOKUMENQ_SIGNING_KEY_PREVIOUS_FILE";
+pub const ENV_SUBJECT_TAG_KEY_FILE: &str = "DOKUMENQ_SUBJECT_TAG_KEY_FILE";
 pub const ENV_TTL_MAX: &str = "DOKUMENQ_SIGNED_URL_TTL_MAX";
 pub const ENV_GC_GRACE_DAYS: &str = "DOKUMENQ_GC_GRACE_DAYS";
 pub const ENV_LOG_LEVEL: &str = "DOKUMENQ_LOG_LEVEL";
@@ -157,6 +159,13 @@ pub struct Config {
     /// Optional vps-written LUKS attestation file (§5.4): required to be
     /// present and readable for `data_class = identity` registrations.
     pub at_rest_attestation_file: Option<PathBuf>,
+    /// Optional previous-epoch signing key (§5.12): accepted for
+    /// verification while configured; the operator retires it after one
+    /// TTL window past rotation.
+    pub signing_key_previous_file: Option<PathBuf>,
+    /// Purpose-separated subject-tag key (§5.12). `None` = fall back to the
+    /// signing key with a startup warning (single-node default).
+    pub subject_tag_key_file: Option<PathBuf>,
     /// Cap on client-requested TTL; must satisfy TTL ≤ 300 s (§5.2, §7.3).
     pub signed_url_ttl_max: u64,
     pub gc_grace_days: u32,
@@ -281,6 +290,8 @@ impl Config {
             .map_err(|_| ConfigError::Invalid(format!("{ENV_DISK_WATERMARK_PCT} out of range")))?;
 
         let at_rest_attestation_file = lookup(ENV_AT_REST_ATTESTATION_FILE).map(PathBuf::from);
+        let signing_key_previous_file = lookup(ENV_SIGNING_KEY_PREVIOUS_FILE).map(PathBuf::from);
+        let subject_tag_key_file = lookup(ENV_SUBJECT_TAG_KEY_FILE).map(PathBuf::from);
 
         let gc_grace_days = parse_u64(
             lookup(ENV_GC_GRACE_DAYS),
@@ -353,6 +364,8 @@ impl Config {
             max_upload_bytes_ceiling,
             disk_watermark_pct,
             at_rest_attestation_file,
+            signing_key_previous_file,
+            subject_tag_key_file,
             signed_url_ttl_max,
             gc_grace_days,
             log_level: lookup(ENV_LOG_LEVEL).unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string()),
@@ -455,17 +468,36 @@ fn normalize_base_url(raw: &str) -> Result<String, String> {
 }
 
 /// Secrets loaded from root-owned files (§5.9). Held in zeroizing memory;
-/// never logged, never serialized, never in fixtures.
-#[derive(Debug)]
+/// never logged, never serialized, never in fixtures. `subject_tag_key`
+/// falls back to the signing key (the §7.3 single-node default) — main
+/// logs the warning so the operator knows rotation will rewrite audit
+/// tags until a separate key is provisioned.
+#[derive(Debug, Clone)]
 pub struct Secrets {
     pub signing_key: SigningKey,
+    pub signing_key_previous: Option<SigningKey>,
+    pub subject_tag_key: SigningKey,
     pub admin_token: AdminToken,
 }
 
 impl Secrets {
     pub fn load(config: &Config) -> Result<Self, SecretsError> {
+        let signing_key = SigningKey::from_file(&config.signing_secret_file)?;
+        let signing_key_previous = match &config.signing_key_previous_file {
+            Some(path) => Some(SigningKey::from_file_with(path, |p, e| {
+                SecretsError::SigningKeyPreviousRead(p, e)
+            })?),
+            None => None,
+        };
+        let subject_tag_key = match &config.subject_tag_key_file {
+            Some(path) => SigningKey::from_file_with(path, SecretsError::SubjectTagKeyRead)?,
+            // §7.3 documented fallback: same key, warned about at startup.
+            None => signing_key.clone(),
+        };
         Ok(Self {
-            signing_key: SigningKey::from_file(&config.signing_secret_file)?,
+            signing_key,
+            signing_key_previous,
+            subject_tag_key,
             admin_token: AdminToken::from_file(&config.admin_token_file)?,
         })
     }
@@ -489,6 +521,10 @@ pub enum SecretsError {
     AdminTokenRead(String, String),
     #[error("admin token file is empty")]
     AdminTokenEmpty,
+    #[error("previous signing key file unreadable ({0}): {1}")]
+    SigningKeyPreviousRead(String, String),
+    #[error("subject-tag key file unreadable ({0}): {1}")]
+    SubjectTagKeyRead(String, String),
 }
 
 fn read_trimmed(path: &Path) -> Result<Vec<u8>, (String, String)> {

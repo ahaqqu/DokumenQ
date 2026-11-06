@@ -20,8 +20,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = manifest::Store::open(&config.manifest_db_path(), 8).await?;
     let objects = storage::ObjectStore::new(&config.data_root);
 
+    if config.subject_tag_key_file.is_none() {
+        // §5.12/§7.3: the single-node fallback derives audit subject tags
+        // from the signing key. Signing-key rotation then rewrites audit
+        // identity — warn until DOKUMENQ_SUBJECT_TAG_KEY_FILE is provisioned.
+        tracing::warn!(
+            "DOKUMENQ_SUBJECT_TAG_KEY_FILE is unset: subject tags derive from the signing key;              signing-key rotation will rewrite audit identity until a separate key is provisioned"
+        );
+    }
     let signer = signing::Signer::new(
         secrets.signing_key,
+        secrets.signing_key_previous,
+        secrets.subject_tag_key,
         config.node_id.clone(),
         config.base_url.clone(),
         config.signed_url_ttl_max,

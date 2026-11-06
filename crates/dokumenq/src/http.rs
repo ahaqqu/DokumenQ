@@ -783,20 +783,46 @@ async fn authorize_intent(
         None => None,
     };
 
-    let doc_id = match req.method {
+    // §2.4 amendment-1 descriptor: a PUT intent carries the byte length and
+    // the declared mime, both SIGNED into the URL so the browser cannot
+    // widen them (§2.6). The mime runs through the ONE §5.3 allowlist here —
+    // aliases normalize (image/jpg → image/jpeg), and a non-allowlisted
+    // declaration is rejected before anything is minted.
+    let (size, mime) = match req.method {
         Method::Put => {
             let size = req
                 .size
                 .ok_or_else(|| ApiError::BadRequest("size is required for put".into()))?;
-            if req.mime.as_ref().is_none_or(|m| m.is_empty()) {
-                return Err(ApiError::BadRequest("mime is required for put".into()));
-            }
-            // Per-object cap (§2.3). Aggregate max_bytes/max_objects quota is
-            // the premium lever later (#384/#377) and is not enforced yet
-            // (unreachable columns, PR #4 A7 — R2-A5).
+            let (_, mime) = match crate::upload::resolve_declared(req.mime.as_deref()) {
+                Ok(resolved) => resolved,
+                Err(crate::upload::DeclaredRejection::Missing) => {
+                    return Err(ApiError::BadRequest("mime is required for put".into()));
+                }
+                Err(crate::upload::DeclaredRejection::Unsupported) => {
+                    return Err(ApiError::UnsupportedMediaType("unsupported media type"));
+                }
+            };
+            // Per-object cap (§2.3). The aggregate quota reserve/settle is
+            // the quota slice's subject (§2.3, A7).
             if size > upload_cap(&credential.max_upload_bytes, &state.config) {
                 return Err(ApiError::PayloadTooLarge("size exceeds the upload cap"));
             }
+            (Some(size), Some(mime))
+        }
+        Method::Get => {
+            if req.size.is_some() || req.mime.is_some() {
+                // A GET has no body to enforce a descriptor against; the
+                // fields are PUT-only on the wire.
+                return Err(ApiError::BadRequest(
+                    "size and mime are PUT-only fields".into(),
+                ));
+            }
+            (None, None)
+        }
+    };
+
+    let doc_id = match req.method {
+        Method::Put => {
             // doc_id is a fresh ULID minted at authorize time (§4.1).
             util::new_ulid()
         }
@@ -830,6 +856,8 @@ async fn authorize_intent(
                 jti: None,
                 collection,
                 sha256: declared_sha.as_deref(),
+                size,
+                mime: mime.as_deref(),
                 disposition,
             },
             util::unix_now(),

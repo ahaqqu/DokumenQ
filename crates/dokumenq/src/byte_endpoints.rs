@@ -44,8 +44,8 @@ use crate::rate_limit::gate_ip;
 use crate::signing::{Disposition, Method, UrlToken, VerifyError};
 use crate::storage::{ObjectError, SNIFF_HEAD_BYTES};
 use crate::upload::{
-    DeclaredRejection, UploadCap, content_length_exceeds, content_mismatches, digest_mismatches,
-    resolve_declared, resolve_upload_cap,
+    UploadCap, content_length_exceeds, content_mismatches, digest_mismatches, resolve_declared,
+    resolve_upload_cap,
 };
 use crate::util;
 
@@ -406,7 +406,26 @@ async fn put_object(
         Err(e) => return ApiError::from(e).into_response(),
     };
 
-    // §5.3: size cap enforced on Content-Length *before* reading the body.
+    // §2.4 amendment-1: the signed descriptor (z = size, t = mime) is
+    // mandatory on the signed-PUT path — mint refuses to emit a PUT URL
+    // without one, so a signature-valid URL lacking the descriptor is
+    // malformed for this surface and fails closed (uniform 404).
+    let (Some(declared_size), Some(signed_mime)) = (token.size, token.mime.as_deref()) else {
+        byte_reject_audit(
+            &state,
+            &ctx,
+            "object.put.reject",
+            &doc_id,
+            Some(&token),
+            "malformed",
+        )
+        .await;
+        return uniform_not_found();
+    };
+
+    // §5.3: size cap enforced on Content-Length *before* reading the body —
+    // the per-object cap first (413), then the signed descriptor (§2.6: a
+    // body whose length differs from z is rejected, 415).
     if content_length_exceeds(&headers, cap) {
         byte_reject_audit(
             &state,
@@ -419,28 +438,32 @@ async fn put_object(
         .await;
         return ApiError::PayloadTooLarge("size exceeds the upload cap").into_response();
     }
+    let declared_length = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared_length.is_some_and(|cl| cl != declared_size) {
+        byte_reject_audit(
+            &state,
+            &ctx,
+            "object.put.reject",
+            &doc_id,
+            Some(&token),
+            "size_mismatch",
+        )
+        .await;
+        return ApiError::UnsupportedMediaType("content length does not match the signed size")
+            .into_response();
+    }
 
-    // §5.3 allowlist: the declared type must be acceptable before the body
-    // is read. Unknown declarations are unsupported (R2-B4: exact error type
-    // — this stage cannot speak about the bytes).
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok());
-    let (declared, mime) = match resolve_declared(content_type) {
+    // §5.3 allowlist, anchored on the SIGNED mime (authorize validated it;
+    // re-classify here so the sniff references exactly what was minted).
+    // A signed mime that no longer classifies is corrupt state — mint only
+    // signs allowlisted values — and fails closed.
+    let (declared, mime) = match resolve_declared(Some(signed_mime)) {
         Ok(resolved) => resolved,
-        Err(DeclaredRejection::Missing) => {
-            byte_reject_audit(
-                &state,
-                &ctx,
-                "object.put.reject",
-                &doc_id,
-                Some(&token),
-                "missing_content_type",
-            )
-            .await;
-            return ApiError::BadRequest("content-type is required".into()).into_response();
-        }
-        Err(DeclaredRejection::Unsupported) => {
+        Err(_) => {
+            tracing::error!(mime = %signed_mime, "signed mime failed classification");
             byte_reject_audit(
                 &state,
                 &ctx,
@@ -504,7 +527,7 @@ async fn put_object(
         }
     }
 
-    // §5.3: magic-byte sniff vs declared mime — mismatch → reject (415),
+    // §5.3: magic-byte sniff vs the SIGNED mime — mismatch → reject (415),
     // never override. Checked before publish so nothing is written to the
     // object store for a rejected upload.
     if content_mismatches(declared, &head) {
@@ -540,6 +563,25 @@ async fn put_object(
             return ApiError::from(e).into_response();
         }
     };
+
+    // §2.6: the delivered body must match the signed length exactly — the
+    // descriptor can no longer be widened by the browser (amendment 1).
+    // The size check runs before publish-adjacent digest verification so
+    // the descriptor failure (the §2.6 contract) is the answer, and nothing
+    // manifested either way.
+    if stored.size != declared_size {
+        byte_reject_audit(
+            &state,
+            &ctx,
+            "object.put.reject",
+            &doc_id,
+            Some(&token),
+            "size_mismatch",
+        )
+        .await;
+        return ApiError::UnsupportedMediaType("content does not match the signed size")
+            .into_response();
+    }
 
     // §6 upload descriptor `sha256?`: verify the computed digest against
     // the app-declared one (carried in the signed `s=` parameter).

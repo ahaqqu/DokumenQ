@@ -54,6 +54,8 @@ async fn setup() -> TestApp {
         max_upload_bytes_ceiling: 100 * 1024 * 1024,
         disk_watermark_pct: 90,
         at_rest_attestation_file: None,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -64,6 +66,8 @@ async fn setup() -> TestApp {
 
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),
@@ -453,29 +457,18 @@ async fn signed_put_rejects_wrong_content_type_with_typed_errors() {
     .await;
     assert_eq!(res.status(), 415);
 
-    // Declared text/html → not on the allowlist, unsupported (§5.3).
-    let (url, _doc) = authorize_put(
+    // Declared text/html → not on the §5.3 allowlist, rejected at AUTHORIZE
+    // (the signed descriptor cannot carry a non-allowlisted mime at all —
+    // amendment 1 moves the gate before the mint; §2.4, §5.3).
+    let res = post_json(
         &ta,
-        &secret,
-        json!({"method": "put", "size": 5, "mime": "text/html", "subject": "s"}),
-    )
-    .await;
-    let res = request_bytes(
-        &ta,
-        "PUT",
-        &byte_uri(&url),
-        &[("content-type", "text/html")],
-        b"hello".to_vec(),
+        "/v1/authorize",
+        Some(&secret),
+        &json!({"method": "put", "size": 5, "mime": "text/html", "subject": "s"}),
     )
     .await;
     assert_eq!(res.status(), 415);
     assert_eq!(body_json(res).await["error"], "unsupported media type");
-    let audits: i64 = sqlx::query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'object.put.reject' AND result = 'unsupported_media_type'")
-        .fetch_one(ta.store.pool())
-        .await
-        .unwrap()
-        .get("n");
-    assert_eq!(audits, 1);
 
     // No document survived any of the three rejects.
     assert_eq!(ta.store.audit_action_count("object.put").await.unwrap(), 0);
@@ -721,15 +714,24 @@ async fn signed_put_rejects_replayed_urls_and_missing_content_type_and_empty_bod
     .get("n");
     assert_eq!(conflicts, 1, "replay is audited");
 
-    // Missing Content-Type → 400 (nothing to verify the declaration against).
-    let (url2, _doc) = authorize_put(
+    // Missing Content-Type HEADER → still succeeds: on the signed-PUT path
+    // the declaration lives in the signed `t=` (§2.6), the header is
+    // advisory. The recorded mime is the signed one.
+    let (url2, doc2) = authorize_put(
         &ta,
         &secret,
         json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
     )
     .await;
     let res = request_bytes(&ta, "PUT", &byte_uri(&url2), &[], payload.clone()).await;
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 201);
+    assert_eq!(body_json(res).await["mime"], "application/octet-stream");
+    let row: (String,) = sqlx::query_as("SELECT mime FROM documents WHERE id = ?1")
+        .bind(&doc2)
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.0, "application/octet-stream");
 
     // Empty body → 400.
     let (url3, _doc) = authorize_put(
@@ -940,6 +942,13 @@ async fn byte_gate_rejections_are_byte_identical_across_all_failure_classes() {
     // Baseline: unknown doc with a *valid* signature (minted directly — an
     // app can authorize only existing docs, but signatures outlive rows).
     let mint = |doc_id: &str, app: &str, method: Method| {
+        // PUT mints structurally require the descriptor (§2.4 amendment-1);
+        // the values are irrelevant here — every case below fails before
+        // any descriptor enforcement.
+        let (size, mime) = match method {
+            Method::Put => (Some(12), Some("application/octet-stream")),
+            Method::Get => (None, None),
+        };
         ta.signer
             .mint(
                 MintRequest {
@@ -951,6 +960,8 @@ async fn byte_gate_rejections_are_byte_identical_across_all_failure_classes() {
                     jti: None,
                     collection: None,
                     sha256: None,
+                    size,
+                    mime,
                     disposition: Disposition::Attachment,
                 },
                 util::unix_now(),
@@ -1005,6 +1016,8 @@ async fn byte_gate_rejections_are_byte_identical_across_all_failure_classes() {
                 jti: None,
                 collection: None,
                 sha256: None,
+                size: None,
+                mime: None,
                 disposition: Disposition::Attachment,
             },
             util::unix_now() - 11,

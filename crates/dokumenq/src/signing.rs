@@ -1,16 +1,19 @@
 //! Signed-URL minting and verification (DESIGN.md §2.4, §5.2).
 //!
-//! `mac = HMAC-SHA256(node_signing_secret, canonical string of
-//! node|doc_id|method|expiry|app|subject_tag[|jti][|collection][|sha256]|disposition)`,
+//! `mac = HMAC-SHA256(epoch_signing_secret, canonical string of
+//! kid|node|doc_id|method|expiry|app|subject_tag[|jti][|collection][|sha256][|size][|mime]|disposition)`,
 //! carried in
-//! `https://<node>/v1/o/<doc_id>?m=get|put&e=<unix>&a=<app>&u=<subject_tag>[&jti=…][&c=…][&s=…]&d=inline|attachment&mac=<b64url>`.
+//! `https://<node>/v1/o/<doc_id>?k=<kid>&m=get|put&e=<unix>&a=<app>&u=<subject_tag>[&jti=…][&c=…][&s=…][&z=<size>][&t=<mime>]&d=inline|attachment&mac=<b64url>`.
 //!
-//! The §2.4 URL sketch names `m/e/a/u/mac` with `[|jti]` as the canonical
-//! extension point; this slice adds three more signed query parameters the
-//! byte endpoints need (§6): `d` (disposition, honored by signed GETs), `c`
-//! (collection label, recorded on manifest creation) and `s` (declared
-//! sha256, verified at PUT completion). All ride inside the MAC so they
-//! cannot be tampered with on the wire.
+//! The §2.4 amendment-1 canonical string (§9.1.2) leads with `kid` — the
+//! signing-key epoch — and carries the upload descriptor (`z` size, `t`
+//! mime) so what `/v1/authorize` declared is ENFORCED at signed-PUT
+//! completion, not re-declared by the browser (§2.6: "the descriptor can no
+//! longer be widened by the browser"). `d` (disposition), `c` (collection
+//! label) and `s` (declared sha256) ride inside the MAC for the same
+//! reason. Verification accepts the current epoch and the previous one
+//! while both are configured (§5.12: rotation is a deploy step, not a flag
+//! day — the operator retires the previous key file after one TTL window).
 //!
 //! Serialization is encoding-safe (R-B3): every path segment and query value
 //! is percent-encoded with the unreserved-plus-nothing set at mint and
@@ -95,11 +98,17 @@ impl Disposition {
     }
 }
 
-/// Per-node HMAC signing key, loaded from its root-owned 0600 file (§5.2,
-/// §5.9) and zeroized on drop. Never logged, never serialized — the Debug
-/// impl is redacted on purpose.
+/// Per-node HMAC signing key for one epoch, loaded from its root-owned
+/// 0600 file (§5.2, §5.9, §5.12) and zeroized on drop. Never logged, never
+/// serialized — the Debug impl is redacted on purpose. The `kid` (§2.4) is
+/// derived from the key material (first 8 hex of its SHA-256), so rotation
+/// (new key file) changes the epoch id with no extra configuration, and a
+/// URL's `kid` always identifies exactly one key.
 #[derive(Clone)]
-pub struct SigningKey(Zeroizing<Vec<u8>>);
+pub struct SigningKey {
+    bytes: Zeroizing<Vec<u8>>,
+    kid: String,
+}
 
 impl std::fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -109,12 +118,20 @@ impl std::fmt::Debug for SigningKey {
 
 impl SigningKey {
     pub fn from_file(path: &std::path::Path) -> Result<Self, crate::config::SecretsError> {
-        let bytes = std::fs::read(path).map_err(|e| {
-            crate::config::SecretsError::SigningSecretRead(
-                path.display().to_string(),
-                e.to_string(),
-            )
-        })?;
+        Self::from_file_with(path, |p, e| {
+            crate::config::SecretsError::SigningSecretRead(p, e)
+        })
+    }
+
+    /// Loads a key file mapping read failures onto a caller-chosen error
+    /// variant (the previous-epoch and subject-tag files have their own
+    /// §7.3 variable names to report).
+    pub fn from_file_with(
+        path: &std::path::Path,
+        map_read: impl Fn(String, String) -> crate::config::SecretsError,
+    ) -> Result<Self, crate::config::SecretsError> {
+        let bytes =
+            std::fs::read(path).map_err(|e| map_read(path.display().to_string(), e.to_string()))?;
         let mut bytes = bytes;
         while bytes.last().is_some_and(u8::is_ascii_whitespace) {
             bytes.pop();
@@ -126,20 +143,35 @@ impl SigningKey {
         if bytes.len() < MIN_KEY_BYTES {
             return Err(crate::config::SecretsError::SigningSecretTooShort);
         }
-        Ok(Self(Zeroizing::new(bytes)))
+        let kid = crate::util::sha256_hex(&bytes)[..8].to_string();
+        Ok(Self {
+            bytes: Zeroizing::new(bytes),
+            kid,
+        })
+    }
+
+    /// The §2.4 key-epoch id (`k=` on the wire) — derived from the key
+    /// material, so one kid names exactly one key.
+    pub fn kid(&self) -> &str {
+        &self.kid
     }
 
     fn expose(&self) -> &[u8] {
-        &self.0
+        &self.bytes
     }
 }
 
 const MIN_KEY_BYTES: usize = 32;
 
-/// The node's signing context: key + identity + public base URL + TTL cap.
+/// The node's signing context: the current-epoch key, the optional
+/// previous-epoch key (accepted while configured — §5.12 rotation), the
+/// purpose-separated subject-tag key, the node identity, the public base
+/// URL, and the TTL cap.
 #[derive(Clone)]
 pub struct Signer {
     key: SigningKey,
+    previous: Option<SigningKey>,
+    subject_tag_key: SigningKey,
     node_id: String,
     base_url: String,
     ttl_max: u64,
@@ -161,6 +193,14 @@ pub struct MintRequest<'a> {
     /// App-declared content digest (§6 upload descriptor); the signed-PUT
     /// completion verifies the stored sha256 against it when present.
     pub sha256: Option<&'a str>,
+    /// §2.4 amendment-1 upload descriptor: the byte length the signed PUT
+    /// must deliver exactly (`z=` on the wire). Required for PUT mints,
+    /// absent for GETs.
+    pub size: Option<u64>,
+    /// §2.4 amendment-1 upload descriptor: the canonical declared mime the
+    /// sniff is verified against (`t=` on the wire). Required for PUT
+    /// mints, absent for GETs.
+    pub mime: Option<&'a str>,
     /// GET transfer posture (§6); defaults to [`Disposition::Attachment`].
     pub disposition: Disposition,
 }
@@ -172,10 +212,13 @@ pub struct SignedUrl {
     pub method: Method,
     pub expires_at: i64,
     pub node: String,
+    pub kid: String,
     pub subject_tag: String,
     pub jti: Option<String>,
     pub collection: Option<String>,
     pub sha256: Option<String>,
+    pub size: Option<u64>,
+    pub mime: Option<String>,
     pub disposition: Disposition,
 }
 
@@ -183,6 +226,7 @@ pub struct SignedUrl {
 /// (`/v1/o/{doc_id}`); the rest from the query string (§2.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlToken {
+    pub kid: String,
     pub method: Method,
     pub doc_id: String,
     pub expires_at: i64,
@@ -191,6 +235,8 @@ pub struct UrlToken {
     pub jti: Option<String>,
     pub collection: Option<String>,
     pub sha256: Option<String>,
+    pub size: Option<u64>,
+    pub mime: Option<String>,
     pub disposition: Disposition,
     mac: Vec<u8>,
 }
@@ -215,9 +261,23 @@ fn canonical_field(value: &str) -> Result<(), VerifyError> {
 }
 
 impl Signer {
-    pub fn new(key: SigningKey, node_id: String, base_url: String, ttl_max: u64) -> Self {
+    /// Builds the signing context. `previous` is the retired-epoch key,
+    /// accepted for verification while the operator keeps it configured
+    /// (§5.12: retire it after one TTL window past rotation). The
+    /// subject-tag key is purpose-separated (§5.12) so audit identity
+    /// survives signing-key rotation.
+    pub fn new(
+        key: SigningKey,
+        previous: Option<SigningKey>,
+        subject_tag_key: SigningKey,
+        node_id: String,
+        base_url: String,
+        ttl_max: u64,
+    ) -> Self {
         Self {
             key,
+            previous,
+            subject_tag_key,
             node_id,
             base_url,
             ttl_max: ttl_max.clamp(1, TTL_MAX_HARD_CAP_SECS),
@@ -225,26 +285,31 @@ impl Signer {
     }
 
     fn mac_bytes(&self, canonical: &[u8]) -> [u8; 32] {
-        let mut mac =
-            HmacSha256::new_from_slice(self.key.expose()).expect("HMAC accepts any key length");
-        mac.update(canonical);
-        mac.finalize().into_bytes().into()
+        self.mac_bytes_with(&self.key, canonical)
     }
 
     /// Truncated HMAC of the subject (§2.4): lets audit correlate activity
     /// without putting raw user identifiers into URLs or logs. Keyed by the
-    /// node signing secret, domain-separated, truncated to 64 bits.
+    /// PURPOSE-SEPARATED subject-tag key (§5.12 — not the signing key, so
+    /// signing-key rotation does not rewrite audit identity), domain-
+    /// separated, truncated to 64 bits.
     pub fn subject_tag(&self, subject: &str) -> String {
-        let mut mac =
-            HmacSha256::new_from_slice(self.key.expose()).expect("HMAC accepts any key length");
+        let mut mac = HmacSha256::new_from_slice(self.subject_tag_key.expose())
+            .expect("HMAC accepts any key length");
         mac.update(b"subject-tag:");
         mac.update(subject.as_bytes());
         hex::encode(mac.finalize().into_bytes())[..16].to_string()
     }
 
+    /// The §2.4 canonical string:
+    /// `kid|node|doc_id|method|expiry|app_id|subject_tag[|jti][|collection][|sha256][|size][|mime]|disposition`.
+    /// Optional fields are present exactly when their query parameter is,
+    /// and every parameter is covered by the MAC, so adding, removing or
+    /// reordering anything invalidates the signature.
     fn canonical(&self, token: &UrlToken) -> Vec<u8> {
         let mut s = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
+            token.kid,
             self.node_id,
             token.doc_id,
             token.method.as_str(),
@@ -263,6 +328,14 @@ impl Signer {
         if let Some(sha256) = &token.sha256 {
             s.push('|');
             s.push_str(sha256);
+        }
+        if let Some(size) = token.size {
+            s.push('|');
+            s.push_str(&size.to_string());
+        }
+        if let Some(mime) = &token.mime {
+            s.push('|');
+            s.push_str(mime);
         }
         s.push('|');
         s.push_str(token.disposition.as_str());
@@ -293,6 +366,24 @@ impl Signer {
             .sha256
             .map(|s| normalize_sha256_field(s).ok_or(VerifyError::Malformed))
             .transpose()?;
+        // §2.4 amendment-1: the upload descriptor is MANDATORY on PUT mints
+        // (authorize validates the values; this is the structural backstop),
+        // and a GET mint carries neither field — the descriptor exists to be
+        // enforced against a body, which a GET never has.
+        let (size, mime) = match req.method {
+            Method::Put => {
+                let size = req.size.ok_or(VerifyError::Malformed)?;
+                let mime = req.mime.ok_or(VerifyError::Malformed)?;
+                canonical_field(mime)?;
+                (Some(size), Some(mime.to_string()))
+            }
+            Method::Get => {
+                if req.size.is_some() || req.mime.is_some() {
+                    return Err(VerifyError::Malformed);
+                }
+                (None, None)
+            }
+        };
         let ttl = req
             .ttl_secs
             .unwrap_or(DEFAULT_TTL_SECS)
@@ -300,6 +391,7 @@ impl Signer {
         let expires_at = now_unix.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX));
         let subject_tag = self.subject_tag(req.subject);
         let token = UrlToken {
+            kid: self.key.kid().to_string(),
             method: req.method,
             doc_id: req.doc_id.to_string(),
             expires_at,
@@ -308,14 +400,17 @@ impl Signer {
             jti: req.jti.map(ToOwned::to_owned),
             collection: req.collection.map(ToOwned::to_owned),
             sha256,
+            size,
+            mime,
             disposition: req.disposition,
             mac: Vec::new(),
         };
         let mac_b64 = URL_SAFE_NO_PAD.encode(self.mac_bytes(&self.canonical(&token)));
         let mut url = format!(
-            "{}/v1/o/{}?m={}&e={}&a={}&u={}",
+            "{}/v1/o/{}?k={}&m={}&e={}&a={}&u={}",
             self.base_url,
             utf8_percent_encode(&token.doc_id),
+            token.kid,
             token.method.as_str(),
             token.expires_at,
             utf8_percent_encode(&token.app_id),
@@ -333,6 +428,14 @@ impl Signer {
             url.push_str("&s=");
             url.push_str(sha256);
         }
+        if let Some(size) = token.size {
+            url.push_str("&z=");
+            url.push_str(&size.to_string());
+        }
+        if let Some(mime) = &token.mime {
+            url.push_str("&t=");
+            url.push_str(&utf8_percent_encode(mime));
+        }
         url.push_str("&d=");
         url.push_str(token.disposition.as_str());
         url.push_str("&mac=");
@@ -343,10 +446,13 @@ impl Signer {
             method: token.method,
             expires_at,
             node: self.node_id.clone(),
+            kid: token.kid,
             subject_tag,
             jti: token.jti,
             collection: token.collection,
             sha256: token.sha256,
+            size: token.size,
+            mime: token.mime,
             disposition: token.disposition,
         })
     }
@@ -361,10 +467,20 @@ impl Signer {
         expected: Method,
         now_unix: i64,
     ) -> Result<UrlToken, VerifyError> {
+        // §5.2/§5.12: the URL's `kid` names the epoch — only the current and
+        // the configured previous key can verify. An unknown kid is exactly
+        // as fatal as a bad MAC (fail closed, uniform response).
+        let epoch_key: &SigningKey = if token.kid == self.key.kid() {
+            &self.key
+        } else if let Some(prev) = self.previous.as_ref().filter(|p| token.kid == p.kid()) {
+            prev
+        } else {
+            return Err(VerifyError::BadSignature);
+        };
         if token.mac.len() != 32 {
             return Err(VerifyError::BadSignature);
         }
-        let expected_mac = self.mac_bytes(&self.canonical(token));
+        let expected_mac = self.mac_bytes_with(epoch_key, &self.canonical(token));
         if !bool::from(expected_mac.as_slice().ct_eq(token.mac.as_slice())) {
             return Err(VerifyError::BadSignature);
         }
@@ -375,6 +491,13 @@ impl Signer {
             return Err(VerifyError::MethodMismatch);
         }
         Ok(token.clone())
+    }
+
+    fn mac_bytes_with(&self, key: &SigningKey, canonical: &[u8]) -> [u8; 32] {
+        let mut mac =
+            HmacSha256::new_from_slice(key.expose()).expect("HMAC accepts any key length");
+        mac.update(canonical);
+        mac.finalize().into_bytes().into()
     }
 }
 
@@ -408,9 +531,12 @@ impl UrlToken {
     /// a separator past the check; every canonical-string field is then
     /// rejected when empty, oversized, `|`-bearing or control-bearing (see
     /// [`crate::canonical::validate_canonical_field`]).
-    /// `m`/`e`/`s`/`d`/`mac` are covered by their own decode/parse checks.
+    /// `m`/`e`/`s`/`z`/`t`/`d`/`mac` are covered by their own decode/parse
+    /// checks; `k` (the epoch id) must be a canonical field and must name a
+    /// configured key at verify time (§5.12).
     pub fn parse(path_doc_id: &str, query: &str) -> Result<Self, VerifyError> {
         canonical_field(path_doc_id)?;
+        let mut kid = None;
         let mut method = None;
         let mut expires_at = None;
         let mut app_id = None;
@@ -419,11 +545,14 @@ impl UrlToken {
         let mut jti = None;
         let mut collection = None;
         let mut sha256 = None;
+        let mut size = None;
+        let mut mime = None;
         let mut disposition = None;
 
         for pair in query.split('&') {
             let (k, v) = pair.split_once('=').ok_or(VerifyError::Malformed)?;
             match k {
+                "k" if kid.is_none() => kid = Some(v),
                 "m" if method.is_none() => method = Some(v),
                 "e" if expires_at.is_none() => expires_at = Some(v),
                 "a" if app_id.is_none() => app_id = Some(v),
@@ -432,11 +561,15 @@ impl UrlToken {
                 "jti" if jti.is_none() => jti = Some(v),
                 "c" if collection.is_none() => collection = Some(v),
                 "s" if sha256.is_none() => sha256 = Some(v),
+                "z" if size.is_none() => size = Some(v),
+                "t" if mime.is_none() => mime = Some(v),
                 "d" if disposition.is_none() => disposition = Some(v),
                 _ => {}
             }
         }
 
+        let kid = kid.ok_or(VerifyError::Malformed)?;
+        canonical_field(kid)?;
         let method = match method.ok_or(VerifyError::Malformed)? {
             "get" => Method::Get,
             "put" => Method::Put,
@@ -465,6 +598,21 @@ impl UrlToken {
         let disposition =
             Disposition::parse(&percent_decode(disposition.ok_or(VerifyError::Malformed)?)?)
                 .ok_or(VerifyError::Malformed)?;
+        // §2.4 amendment-1 descriptor: `z` is decimal digits only; `t` is a
+        // bounded canonical field (the MAC covers both, so these checks are
+        // malformed-input hygiene, not trust decisions).
+        let size = match size {
+            Some(v) => Some(v.parse::<u64>().map_err(|_| VerifyError::Malformed)?),
+            None => None,
+        };
+        let mime = match mime {
+            Some(v) => {
+                let decoded = percent_decode(v)?;
+                canonical_field(&decoded)?;
+                Some(decoded)
+            }
+            None => None,
+        };
         canonical_field(&app_id)?;
         canonical_field(&subject_tag)?;
         if let Some(jti) = &jti {
@@ -479,6 +627,7 @@ impl UrlToken {
             .map_err(|_| VerifyError::Malformed)?;
 
         Ok(Self {
+            kid: kid.to_string(),
             method,
             doc_id: path_doc_id.to_string(),
             expires_at,
@@ -487,6 +636,8 @@ impl UrlToken {
             jti,
             collection,
             sha256,
+            size,
+            mime,
             disposition,
             mac,
         })
@@ -497,9 +648,15 @@ impl UrlToken {
 mod tests {
     use super::*;
 
+    fn key(byte: u8) -> SigningKey {
+        SigningKey::from_bytes(vec![byte; 32]).unwrap()
+    }
+
     fn signer(node: &str, key_byte: u8) -> Signer {
         Signer::new(
-            SigningKey::from_bytes(vec![key_byte; 32]).unwrap(),
+            key(key_byte),
+            None,
+            key(key_byte),
             node.to_string(),
             "https://dokumenq.ahaqqu.com".to_string(),
             TTL_MAX_HARD_CAP_SECS,
@@ -507,24 +664,36 @@ mod tests {
     }
 
     const NOW: i64 = 1_800_000_000;
+    const DOC: &str = "01JEXAMPLEDOCID0000000000";
 
     fn mint(signer: &Signer, method: Method, ttl: Option<u64>) -> SignedUrl {
         signer
-            .mint(
-                MintRequest {
-                    method,
-                    doc_id: "01JEXAMPLEDOCID0000000000",
-                    app_id: "app_test",
-                    subject: "household:1",
-                    ttl_secs: ttl,
-                    jti: None,
-                    collection: None,
-                    sha256: None,
-                    disposition: Disposition::Attachment,
-                },
-                NOW,
-            )
+            .mint(mint_req(method, ttl, None, None, None, None), NOW)
             .expect("mintable")
+    }
+
+    /// A parametrized mint request; `size`/`mime` ride only on PUT mints.
+    fn mint_req<'a>(
+        method: Method,
+        ttl: Option<u64>,
+        collection: Option<&'a str>,
+        sha256: Option<&'a str>,
+        size: Option<u64>,
+        mime: Option<&'a str>,
+    ) -> MintRequest<'a> {
+        MintRequest {
+            method,
+            doc_id: DOC,
+            app_id: "app_test",
+            subject: "household:1",
+            ttl_secs: ttl,
+            jti: None,
+            collection,
+            sha256,
+            size,
+            mime,
+            disposition: Disposition::Attachment,
+        }
     }
 
     fn token_of(minted: &SignedUrl) -> UrlToken {
@@ -534,14 +703,27 @@ mod tests {
     }
 
     #[test]
+    fn kid_is_derived_from_key_material() {
+        let k = key(0x42);
+        let expected = crate::util::sha256_hex(&[0x42; 32])[..8].to_string();
+        assert_eq!(k.kid(), expected);
+        // A different key is a different epoch (rotation changes the kid).
+        assert_ne!(k.kid(), key(0x43).kid());
+    }
+
+    #[test]
     fn minted_url_round_trips_through_verification() {
         let s = signer("n1", 0x42);
         let minted = mint(&s, Method::Get, None);
         assert!(
-            minted
-                .url
-                .starts_with("https://dokumenq.ahaqqu.com/v1/o/01JEXAMPLEDOCID0000000000?m=get&e=")
+            minted.url.starts_with(&format!(
+                "https://dokumenq.ahaqqu.com/v1/o/{DOC}?k={}&m=get&e=",
+                s.key.kid()
+            )),
+            "the kid names the signing epoch: {}",
+            minted.url
         );
+        assert_eq!(minted.kid, s.key.kid());
         assert_eq!(
             minted.expires_at - NOW,
             i64::try_from(DEFAULT_TTL_SECS).unwrap()
@@ -549,10 +731,85 @@ mod tests {
 
         let token = token_of(&minted);
         let verified = s.verify(&token, Method::Get, NOW + 10).unwrap();
-        assert_eq!(verified.doc_id, "01JEXAMPLEDOCID0000000000");
+        assert_eq!(verified.doc_id, DOC);
         assert_eq!(verified.app_id, "app_test");
         assert_eq!(verified.method, Method::Get);
         assert_eq!(verified.disposition, Disposition::Attachment);
+    }
+
+    /// §2.4 amendment-1: the descriptor rides the URL and survives the
+    /// round trip.
+    #[test]
+    fn put_mint_carries_the_signed_descriptor() {
+        let s = signer("n1", 0x42);
+        let minted = s
+            .mint(
+                mint_req(
+                    Method::Put,
+                    None,
+                    None,
+                    None,
+                    Some(1234),
+                    Some("image/jpeg"),
+                ),
+                NOW,
+            )
+            .unwrap();
+        assert!(minted.url.contains("&z=1234"));
+        assert!(minted.url.contains("&t=image%2Fjpeg"));
+        assert_eq!(minted.size, Some(1234));
+        assert_eq!(minted.mime.as_deref(), Some("image/jpeg"));
+        let token = token_of(&minted);
+        assert_eq!(token.size, Some(1234));
+        assert_eq!(token.mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(s.verify(&token, Method::Put, NOW).map(|_| ()), Ok(()));
+        // Flipping either descriptor field without re-signing fails closed.
+        let widened = UrlToken {
+            size: Some(999_999),
+            ..token.clone()
+        };
+        let resniffed = UrlToken {
+            mime: Some("image/png".to_string()),
+            ..token.clone()
+        };
+        assert_eq!(
+            s.verify(&widened, Method::Put, NOW),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            s.verify(&resniffed, Method::Put, NOW),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    /// A PUT mint without the full descriptor is refused structurally, and
+    /// a GET mint cannot carry descriptor fields (they are PUT-only).
+    #[test]
+    fn descriptor_presence_is_enforced_by_method() {
+        let s = signer("n1", 0x42);
+        assert_eq!(
+            s.mint(mint_req(Method::Put, None, None, None, None, None), NOW)
+                .unwrap_err(),
+            VerifyError::Malformed
+        );
+        assert_eq!(
+            s.mint(mint_req(Method::Put, None, None, None, Some(1), None), NOW)
+                .unwrap_err(),
+            VerifyError::Malformed
+        );
+        assert_eq!(
+            s.mint(mint_req(Method::Get, None, None, None, Some(1), None), NOW)
+                .unwrap_err(),
+            VerifyError::Malformed
+        );
+        assert_eq!(
+            s.mint(
+                mint_req(Method::Get, None, None, None, None, Some("text/plain")),
+                NOW
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
     }
 
     #[test]
@@ -589,8 +846,118 @@ mod tests {
         );
     }
 
-    /// Signed query parameters ride inside the MAC: flipping `d`, `c` or
-    /// `s` on the wire breaks the signature (§5.2 fail-closed).
+    #[test]
+    fn tampered_kid_is_rejected() {
+        let s = signer("n1", 0x42);
+        let minted = mint(&s, Method::Get, None);
+        let mut token = token_of(&minted);
+        token.kid = "deadbeef".to_string();
+        assert_eq!(
+            s.verify(&token, Method::Get, NOW),
+            Err(VerifyError::BadSignature),
+            "the kid is part of the canonical string"
+        );
+    }
+
+    /// §5.2: an unknown epoch is exactly as fatal as a bad MAC.
+    #[test]
+    fn unknown_kid_fails_closed() {
+        let s = signer("n1", 0x42);
+        let minted = mint(&s, Method::Get, None);
+        let mut token = token_of(&minted);
+        token.kid = key(0x99).kid().to_string(); // plausible-looking, unconfigured
+        assert_eq!(
+            s.verify(&token, Method::Get, NOW),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    /// §5.12: rotation = new current key + the old one as `previous`;
+    /// URLs minted pre-rotation keep working while the previous key is
+    /// configured, and a fresh-epoch URL verifies under the same signer.
+    #[test]
+    fn previous_epoch_is_accepted_while_configured() {
+        let old_key = key(0x42);
+        let new_key = key(0x43);
+        let old_signer = Signer::new(
+            old_key.clone(),
+            None,
+            old_key.clone(),
+            "n1".into(),
+            "https://dokumenq.ahaqqu.com".into(),
+            TTL_MAX_HARD_CAP_SECS,
+        );
+        let minted = mint(&old_signer, Method::Get, None);
+        let token = token_of(&minted);
+
+        // Post-rotation signer: new current, old as previous.
+        let rotated = Signer::new(
+            new_key.clone(),
+            Some(old_key.clone()),
+            old_key,
+            "n1".into(),
+            "https://dokumenq.ahaqqu.com".into(),
+            TTL_MAX_HARD_CAP_SECS,
+        );
+        assert_eq!(rotated.verify(&token, Method::Get, NOW).map(|_| ()), Ok(()));
+
+        // New mints use the NEW epoch and still verify.
+        let fresh = rotated
+            .mint(mint_req(Method::Get, None, None, None, None, None), NOW)
+            .unwrap();
+        assert_eq!(fresh.kid, new_key.kid());
+        assert_eq!(
+            rotated
+                .verify(&token_of(&fresh), Method::Get, NOW)
+                .map(|_| ()),
+            Ok(())
+        );
+
+        // Retire the previous key after the TTL window: old URLs die (fail
+        // closed), which is the documented rotation end state.
+        let retired = Signer::new(
+            new_key,
+            None,
+            SigningKey::from_bytes(vec![0x44; 32]).unwrap(),
+            "n1".into(),
+            "https://dokumenq.ahaqqu.com".into(),
+            TTL_MAX_HARD_CAP_SECS,
+        );
+        assert_eq!(
+            retired.verify(&token, Method::Get, NOW),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    /// §5.12: the subject-tag key is purpose-separated — signing-key
+    /// rotation does not rewrite audit identity while the tag key stands.
+    #[test]
+    fn subject_tags_survive_signing_key_rotation() {
+        let tag_key = key(0x77);
+        let before = Signer::new(
+            key(0x42),
+            None,
+            tag_key.clone(),
+            "n1".into(),
+            "https://dokumenq.ahaqqu.com".into(),
+            TTL_MAX_HARD_CAP_SECS,
+        );
+        let after = Signer::new(
+            key(0x43),
+            None,
+            tag_key,
+            "n1".into(),
+            "https://dokumenq.ahaqqu.com".into(),
+            TTL_MAX_HARD_CAP_SECS,
+        );
+        assert_eq!(
+            before.subject_tag("household:1"),
+            after.subject_tag("household:1")
+        );
+    }
+
+    /// Signed query parameters ride inside the MAC: flipping `d`, `c`, `s`,
+    /// `z` or `t` on the wire breaks the signature (§5.2 fail-closed).
     #[test]
     fn tampered_signed_query_params_are_rejected() {
         let s = signer("n1", 0x42);
@@ -605,6 +972,8 @@ mod tests {
                     jti: None,
                     collection: Some("vault"),
                     sha256: Some("A".repeat(64).as_str()),
+                    size: None,
+                    mime: None,
                     disposition: Disposition::Inline,
                 },
                 NOW,
@@ -654,7 +1023,12 @@ mod tests {
     #[test]
     fn signature_is_method_scoped() {
         let s = signer("n1", 0x42);
-        let minted = mint(&s, Method::Put, None);
+        let minted = s
+            .mint(
+                mint_req(Method::Put, None, None, None, Some(5), Some("text/plain")),
+                NOW,
+            )
+            .unwrap();
         let token = token_of(&minted);
         assert!(s.verify(&token, Method::Put, NOW).is_ok());
         assert_eq!(
@@ -683,16 +1057,20 @@ mod tests {
 
     #[test]
     fn malformed_query_is_rejected() {
+        let k = key(0x42);
+        let kid = k.kid();
         for bad in [
-            "m=get&e=1&a=app&u=tag&mac=AAAA", // missing d (disposition is signed, always present)
-            "m=get&e=notanumber&a=app&u=tag&mac=AAAA", // bad expiry
-            "m=fly&e=1&a=app&u=tag&mac=AAAA&d=inline", // unknown method
-            "m=get&e=1&a=app&u=tag&d=inline", // missing mac
-            "m=get&e=1&a=app&u=tag&mac=!!!!&d=inline", // undecodable mac
-            "m=get&e=1&u=tag&mac=AAAA&d=inline", // missing app
-            "m=get&e=1&a=app&u=tag&mac=AAAA&d=sneaky", // unknown disposition
-            "m=get&e=1&a=app&u=tag&mac=AAAA&d=", // empty disposition
-            "m=get&e=1&a=app&u=tag&mac=AAAA&s=xyz&d=inline", // bad declared sha256
+            "m=get&e=1&a=app&u=tag&mac=AAAA&d=inline", // missing k (the epoch is signed, always present)
+            "m=get&e=1&a=app&u=tag&mac=AAAA&d=inline&k=", // empty kid
+            &format!("m=get&e=notanumber&a=app&u=tag&mac=AAAA&d=inline&k={kid}"), // bad expiry
+            &format!("m=fly&e=1&a=app&u=tag&mac=AAAA&d=inline&k={kid}"), // unknown method
+            &format!("m=get&e=1&a=app&u=tag&d=inline&k={kid}"), // missing mac
+            &format!("m=get&e=1&a=app&u=tag&mac=!!!!&d=inline&k={kid}"), // undecodable mac
+            &format!("m=get&e=1&u=tag&mac=AAAA&d=inline&k={kid}"), // missing app
+            &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=sneaky&k={kid}"), // unknown disposition
+            &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=&k={kid}"), // empty disposition
+            &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=inline&k={kid}&s=xyz"), // bad declared sha256
+            &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=inline&k={kid}&z=12x"), // non-numeric size
         ] {
             assert_eq!(
                 UrlToken::parse("doc", bad).unwrap_err(),
@@ -708,32 +1086,53 @@ mod tests {
     /// Encoded separators (`%7C`) must not survive decoding past validation.
     #[test]
     fn parse_rejects_empty_and_separator_fields() {
+        let k = key(0x42);
+        let kid = k.kid();
         for (doc_id, query) in [
-            ("", "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment"), // empty path doc_id
-            ("do|c", "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment"), // | in path doc_id
-            ("do\x7fc", "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment"), // control char in doc_id
+            (
+                "",
+                &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&k={kid}"),
+            ), // empty path doc_id
+            (
+                "do|c",
+                &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&k={kid}"),
+            ), // | in doc_id
+            (
+                "do\x7fc",
+                &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&k={kid}"),
+            ), // control char in doc_id
             (
                 "doc",
-                "m=get&e=1&a=&u=tag&mac=AAAA&d=attachment", // empty app_id
-            ),
-            ("doc", "m=get&e=1&a=ap%7Cp&u=tag&mac=AAAA&d=attachment"), // encoded | in app_id
-            ("doc", "m=get&e=1&a=app&u=&mac=AAAA&d=attachment"),       // empty subject_tag
+                &format!("m=get&e=1&a=&u=tag&mac=AAAA&d=attachment&k={kid}"),
+            ), // empty app_id
             (
                 "doc",
-                "m=get&e=1&a=app&u=ta%7Cg&mac=AAAA&d=attachment", // encoded | in tag
-            ),
+                &format!("m=get&e=1&a=ap%7Cp&u=tag&mac=AAAA&d=attachment&k={kid}"),
+            ), // encoded | in app_id
             (
                 "doc",
-                "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&jti=", // empty jti
-            ),
+                &format!("m=get&e=1&a=app&u=&mac=AAAA&d=attachment&k={kid}"),
+            ), // empty subject_tag
             (
                 "doc",
-                "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&jti=no%7Cce", // encoded | in jti
-            ),
+                &format!("m=get&e=1&a=app&u=ta%7Cg&mac=AAAA&d=attachment&k={kid}"),
+            ), // encoded | in tag
             (
                 "doc",
-                "m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&c=%7Ccoll", // encoded | in collection
-            ),
+                &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&k={kid}&jti="),
+            ), // empty jti
+            (
+                "doc",
+                &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&k={kid}&jti=no%7Cce"),
+            ), // encoded | in jti
+            (
+                "doc",
+                &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&k={kid}&c=%7Ccoll"),
+            ), // encoded | in collection
+            (
+                "doc",
+                &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=attachment&k={kid}&t=do%7Cc"),
+            ), // encoded | in mime
         ] {
             assert_eq!(
                 UrlToken::parse(doc_id, query).unwrap_err(),
@@ -757,6 +1156,8 @@ mod tests {
             jti: None,
             collection: None,
             sha256: None,
+            size: None,
+            mime: None,
             disposition: Disposition::Attachment,
         };
         for bad in [
@@ -802,6 +1203,14 @@ mod tests {
             },
             MintRequest {
                 sha256: Some("a".repeat(63).as_str()),
+                ..base.clone()
+            },
+            MintRequest {
+                mime: Some("co|l"),
+                ..base.clone()
+            },
+            MintRequest {
+                mime: Some(""),
                 ..base
             },
         ] {
@@ -833,6 +1242,8 @@ mod tests {
                         jti: None,
                         collection: None,
                         sha256: None,
+                        size: None,
+                        mime: None,
                         disposition: Disposition::Attachment,
                     },
                     NOW,
@@ -878,6 +1289,8 @@ mod tests {
                     jti: None,
                     collection: Some("vault docs #1"),
                     sha256: None,
+                    size: Some(9),
+                    mime: Some("image/png"),
                     disposition: Disposition::Inline,
                 },
                 NOW,
@@ -924,6 +1337,8 @@ mod tests {
                     jti: Some("nonce-1"),
                     collection: None,
                     sha256: None,
+                    size: None,
+                    mime: None,
                     disposition: Disposition::Attachment,
                 },
                 NOW,
@@ -959,6 +1374,8 @@ mod tests {
                     jti: None,
                     collection: None,
                     sha256: None,
+                    size: None,
+                    mime: None,
                     disposition: Disposition::Attachment,
                 },
                 NOW,
@@ -967,7 +1384,7 @@ mod tests {
             VerifyError::Malformed
         );
         assert_eq!(
-            UrlToken::parse(&long, "m=get&e=1&a=app&u=tag&mac=AAAA&d=inline").unwrap_err(),
+            UrlToken::parse(&long, "m=get&e=1&a=app&u=tag&mac=AAAA&d=inline&k=k").unwrap_err(),
             VerifyError::Malformed
         );
     }

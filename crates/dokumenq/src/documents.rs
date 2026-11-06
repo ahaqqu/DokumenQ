@@ -610,6 +610,8 @@ mod tests {
     fn audit_subject_tag_follows_the_record_kind() {
         let signer = Signer::new(
             crate::signing::SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+            None,
+            crate::signing::SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
             "n1".into(),
             "https://dokumenq.ahaqqu.com".into(),
             crate::signing::TTL_MAX_HARD_CAP_SECS,

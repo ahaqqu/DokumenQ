@@ -59,6 +59,8 @@ async fn setup_with_peer(peer: &str) -> TestApp {
         max_upload_bytes_ceiling: 100 * 1024 * 1024,
         disk_watermark_pct: 90,
         at_rest_attestation_file: None,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: TTL_MAX_HARD_CAP_SECS,
         gc_grace_days: 30,
@@ -70,6 +72,8 @@ async fn setup_with_peer(peer: &str) -> TestApp {
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     // Synthetic 32-byte key for tests only (§5.9).
     let signer = Signer::new(
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),
@@ -581,6 +585,8 @@ async fn state_with_listen(addr: &str) -> (tempfile::TempDir, AppState) {
         max_upload_bytes_ceiling: 100 * 1024 * 1024,
         disk_watermark_pct: 90,
         at_rest_attestation_file: None,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: TTL_MAX_HARD_CAP_SECS,
         gc_grace_days: 30,
@@ -591,6 +597,8 @@ async fn state_with_listen(addr: &str) -> (tempfile::TempDir, AppState) {
 
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),
