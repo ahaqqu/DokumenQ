@@ -16,6 +16,7 @@
   must pass before any PR. Keep the HTTP/streaming layer thin
   (web-standard streams) so a runtime exit stays a port, not a rewrite.
 - Never commit or push directly to `main` — PRs only; review + CI before merge.
+- When a work unit is orchestrated by the manager, follow `/home/ahaqqu/Projects/RumaQ/.agents/skills/manager/SKILL.md` ([ahaqqu/RumaQ manager skill](https://github.com/ahaqqu/RumaQ/blob/main/.agents/skills/manager/SKILL.md)); this file wins on repo-specific rules.
 - Host configuration (nginx, systemd units, TLS, sudoers) goes through
   [ahaqqu/vps](https://github.com/ahaqqu/vps) under `dokumenq/` — never edit
   the box directly or add a second apply path.
