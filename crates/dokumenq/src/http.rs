@@ -206,21 +206,33 @@ pub(crate) fn private_interface(addr: &SocketAddr) -> bool {
 /// Every internal route goes through this builder; if a non-POST internal
 /// route ever lands (§6's GET list / PATCH quota shapes), give it the same
 /// pairing here rather than re-copying the fallback at its route site.
+///
+/// Built as `any(fallback).post(handler)`, NOT `post(handler).fallback(...)`
+/// (D1-A1): axum's MethodRouter stamps the routed methods' `Allow` header
+/// onto a custom fallback's response — status-agnostic — so the fallback
+/// shape would answer the non-loopback 404 with `allow: POST` and leak route
+/// existence (plus the accepted method) in header form. `any()` marks the
+/// router to skip that stamping, and the marker survives the chained
+/// `.post()`, so fallback responses are never touched; the loopback 405's
+/// `Allow: POST` is set by the fallback itself.
 pub(crate) fn internal_post<H, T>(handler: H) -> MethodRouter<Arc<AppState>>
 where
     H: Handler<T, Arc<AppState>>,
     T: 'static,
 {
-    post(handler).fallback(wrong_method_fallback)
+    any(wrong_method_fallback).post(handler)
 }
 
 /// Wrong-method fallback shared by the internal/admin surface (R6-A4): a
 /// non-loopback peer asking the wrong method gets the same empty route-miss
-/// 404 the POST gate gives it — never axum's route-confirming 405 with its
-/// `Allow` hint. Loopback keeps the 405 (+ `Allow: POST`, RFC 9110 §10.2.2)
-/// as the local operator's debugging hint. No audit rows either way: a
-/// method probe is not a gated rejection (the POST gate only audits after
-/// the private-interface check, and a route miss writes no rows).
+/// 404 the POST gate gives it — never axum's route-confirming 405, and with
+/// NO `Allow` header, so the probe is indistinguishable from a route miss
+/// down to the headers (D1-A1: axum would otherwise stamp the routed
+/// methods' `Allow` onto this very response). Loopback keeps the 405 (+
+/// `Allow: POST`, RFC 9110 §10.2.2) as the local operator's debugging hint.
+/// No audit rows either way: a method probe is not a gated rejection (the
+/// POST gate only audits after the private-interface check, and a route
+/// miss writes no rows).
 async fn wrong_method_fallback(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
     if private_interface(&addr) {
         return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "POST")]).into_response();

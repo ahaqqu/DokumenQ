@@ -193,6 +193,11 @@ async fn internal_admin_endpoint_is_loopback_only() {
 /// peers (never axum's route-confirming 405), while a loopback probe keeps
 /// the 405 + Allow hint for the operator debugging locally. No audit rows
 /// on either shape (mirrors the GC-route test in tests/admin_gc.rs).
+///
+/// D1-A1/D1-A2: the non-loopback branch pins the response HEADERS too —
+/// axum's MethodRouter stamps the routed methods' `Allow` onto custom
+/// fallback responses (status-agnostic), so without the any()-shaped
+/// builder the 404 would carry `allow: POST` and still confirm the route.
 #[tokio::test]
 async fn registration_endpoint_rejects_wrong_methods_like_the_rest_of_the_surface() {
     // Loopback: the operator's method hint survives.
@@ -210,14 +215,19 @@ async fn registration_endpoint_rejects_wrong_methods_like_the_rest_of_the_surfac
         "a method probe is not a gated rejection"
     );
 
-    // Non-loopback: the route-miss 404, token ignored, no rows, no body —
-    // indistinguishable from a missing route (§2.3 no-existence-leak style).
+    // Non-loopback: the route-miss 404, token ignored, no rows, no body, and
+    // no Allow header — indistinguishable from a missing route (§2.3
+    // no-existence-leak style).
     let ta = setup_with_peer("10.0.0.9:5000").await;
     let res = get_with_bearer(&ta.app, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
     assert_eq!(
         res.status(),
         404,
         "wrong method off-loopback is a route miss"
+    );
+    assert!(
+        res.headers().get("allow").is_none(),
+        "the probe's 404 must carry no Allow header (D1-A1: axum stamps it onto custom fallbacks otherwise)"
     );
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     assert!(
@@ -229,6 +239,36 @@ async fn registration_endpoint_rejects_wrong_methods_like_the_rest_of_the_surfac
         0,
         "no rows for probes"
     );
+}
+
+/// D1-B1 family sweep: every internal route literal must answer a
+/// wrong-method probe with the headerless route-miss shape. Enumerating the
+/// family here makes the `internal_post` builder's guarantee testable — a
+/// new internal route that skips the builder (and this list) re-leaks route
+/// existence in header form (D1-A1), so the sweep is updated in the same PR
+/// that adds the route.
+#[tokio::test]
+async fn every_internal_route_hides_the_allow_header_from_wrong_method_probes() {
+    const INTERNAL_ROUTES: [&str; 2] = ["/v1/internal/admin/apps", "/v1/internal/admin/gc"];
+
+    let ta = setup_with_peer("10.0.0.9:5000").await;
+    for path in INTERNAL_ROUTES {
+        let res = get_with_bearer(&ta.app, path, Some(ADMIN_TOKEN)).await;
+        assert_eq!(
+            res.status(),
+            404,
+            "wrong method off-loopback is a route miss on {path}"
+        );
+        assert!(
+            res.headers().get("allow").is_none(),
+            "{path} leaked its accepted method to an off-loopback probe"
+        );
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            bytes.is_empty(),
+            "{path} probe must match the route-miss body shape"
+        );
+    }
 }
 
 #[tokio::test]

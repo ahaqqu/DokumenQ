@@ -93,8 +93,10 @@ endpoints add their own uniformity: a **non-loopback** peer gets the same bare
 empty 404 a route miss would — the token is never even compared, and no audit
 row is written (§5.8). The same uniformity covers wrong-method probes on every
 internal admin route (they are routed through the shared method-gate builder):
-off-loopback they answer the bare empty 404, never axum's route-confirming 405;
-loopback keeps `405` + `Allow` as the operator's debugging hint.
+off-loopback they answer the bare empty 404 — no body and **no `Allow`
+header**, so the probe matches a route miss down to the headers — never axum's
+route-confirming 405; loopback keeps `405` + `Allow` as the operator's
+debugging hint.
 
 ---
 
@@ -449,7 +451,7 @@ Every typed error is a JSON body with a single `error` field:
 | 400 | Malformed body/query/path | Specific message (e.g. `invalid cursor`, `upload body is empty`) |
 | 401 | Missing/invalid app or admin token | `missing app token` / `invalid app token` / `invalid admin token` |
 | 404 | Uniform not-found (§1.3) | `document not found` — body is byte-identical for every gated rejection and every route miss under `/v1/documents` and `/v1/o` |
-| 404 | Bare route-miss / non-loopback internal probe | empty body (never references document state) |
+| 404 | Bare route-miss / non-loopback internal probe | empty body, no `Allow` header (never references document state) |
 | 405 | Wrong method | `Allow` header on loopback internal-admin probes; axum defaults elsewhere |
 | 409 | Signed-PUT replay / duplicate doc_id | `document already exists` |
 | 413 | Over-cap upload | `size exceeds the upload cap` |
