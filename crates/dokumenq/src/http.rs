@@ -1,16 +1,30 @@
 //! Thin HTTP layer (DESIGN.md §6, §9 Q1): axum handlers that delegate to the
 //! signer, the manifest store, the object store, and the config — no
-//! business logic lives here. This module owns the router and the
-//! app-token endpoints (`/v1/authorize`, admin registration); the
-//! signed-URL byte subdomain lives in [`crate::byte_endpoints`] (R2-B2).
+//! business logic lives here. This module owns the two §2.5.2 listeners' routers:
+//!
+//! - the **public** router ([`public_router`]): `/v1/authorize`,
+//!   `/v1/documents*`, `/v1/o/*`, `/v1/healthz`, `/v1/readyz`. Admin paths
+//!   are a uniform 404 here — the admin surface lives on its own listener
+//!   entirely (§2.5.2).
+//! - the **admin** router ([`admin_router`]): `/v1/internal/admin/*`, served
+//!   on a loopback listener that is **never proxied** — the bind is the
+//!   boundary, the admin token stays required (defense in depth).
+//!
+//! The signed-URL byte subdomain lives in [`crate::byte_endpoints`] (R2-B2).
+//!
+//! Every listener wraps its routes in the §6 request-id middleware: a ULID
+//! `request_id` is minted per request, echoed as `X-Request-Id`, logged with
+//! the (query-free) path, and copied into every audit row the request
+//! produces (§5.5).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::handler::Handler;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get, post};
 use axum::{Json, Router};
@@ -23,7 +37,7 @@ use crate::byte_endpoints;
 use crate::canonical::{normalize_subject_field, valid_canonical_field};
 use crate::config::{AdminToken, Config};
 use crate::documents;
-use crate::error::ApiError;
+use crate::error::{ApiError, uniform_404};
 use crate::manifest::{AppCredential, Store};
 use crate::rate_limit::{RateLimiter, Surface};
 use crate::signing::{Disposition, Method, MintRequest, SignedUrl, Signer};
@@ -34,6 +48,9 @@ use crate::util;
 /// request bodies from being buffered (§5.3 spirit). The byte endpoints use
 /// their own streaming cap instead of this limit.
 const AUTHORIZE_BODY_LIMIT: usize = 64 * 1024;
+
+/// §5.5/§6 response header carrying the request correlation id.
+const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -47,19 +64,33 @@ pub struct AppState {
     pub limiter: Arc<RateLimiter>,
 }
 
-/// Builds the §6 router. Unauthenticated surface: `GET /v1/healthz` plus the
-/// signed-URL byte endpoints under `/v1/o` (§6 sanctions these; the listener
-/// is loopback-bound and nginx restricts what it forwards, §5.8). The
-/// explicit trailing-slash routes cover the shapes axum's nest leaves
-/// unrouted, so every `/v1/o/…` and `/v1/documents/…` shape answers the
-/// uniform response (R2-A3).
-pub fn router(state: AppState) -> Router {
+/// The §6 public router: app-token endpoints, the signed-URL byte path, and
+/// the health/readiness probes. Admin paths answer the uniform 404 (§2.5.2)
+/// — they exist only on the admin listener.
+pub fn public_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/healthz", get(healthz))
         .route(
             "/v1/authorize",
             post(authorize).layer(DefaultBodyLimit::max(AUTHORIZE_BODY_LIMIT)),
         )
+        .nest("/v1/documents", documents::router())
+        .route("/v1/documents/", any(crate::error::uniform_404))
+        .nest("/v1/o", byte_endpoints::router())
+        .route("/v1/o/", any(byte_endpoints::gated_fallback))
+        // §2.5.2: admin paths on the public listener are a uniform 404 —
+        // indistinguishable from any other unknown path.
+        .fallback(uniform_404)
+        .layer(middleware::from_fn(request_id_middleware))
+        .with_state(Arc::new(state))
+}
+
+/// The §2.5.2 admin router: internal/admin endpoints only, served on a
+/// loopback listener that is never proxied. Handlers still assert the
+/// private interface and require the admin token — the bind is the
+/// boundary, the token is defense in depth (§5.8).
+pub fn admin_router(state: AppState) -> Router {
+    Router::new()
         .route("/v1/internal/admin/apps", internal_post(register_app))
         // §6 admin & ops: the GC sweep trigger (§3.2 refcounted GC, §9 Q6).
         // Same gate family as registration: admin token + private interface
@@ -70,11 +101,43 @@ pub fn router(state: AppState) -> Router {
             "/v1/internal/admin/gc",
             internal_post(documents::gc::trigger_sweep),
         )
-        .nest("/v1/documents", documents::router())
-        .route("/v1/documents/", any(crate::error::uniform_404))
-        .nest("/v1/o", byte_endpoints::router())
-        .route("/v1/o/", any(byte_endpoints::gated_fallback))
+        .fallback(uniform_404)
+        .layer(middleware::from_fn(request_id_middleware))
         .with_state(Arc::new(state))
+}
+
+/// The §6 request-id middleware (§5.5): mints a ULID per request, exposes it
+/// to handlers (and from there to audit rows), echoes it as `X-Request-Id`,
+/// and writes the structured request log line. The log carries the PATH only
+/// — never the query string, which on the byte path is a live capability
+/// (§5.11).
+pub(crate) async fn request_id_middleware(req: Request, next: Next) -> Response {
+    let request_id = util::new_ulid();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let start = std::time::Instant::now();
+
+    let (mut parts, body) = req.into_parts();
+    parts
+        .extensions
+        .insert(crate::audit::RequestId(request_id.clone()));
+    let response = next.run(Request::from_parts(parts, body)).await;
+
+    let status = response.status().as_u16();
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        request_id = %request_id,
+        method = %method,
+        path = %path,
+        status,
+        duration_ms,
+        "request"
+    );
+    let (mut parts, body) = response.into_parts();
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        parts.headers.insert(X_REQUEST_ID, value);
+    }
+    Response::from_parts(parts, body)
 }
 
 /// Header-read timeout for HTTP/1 connections (R5-A1): a client that
@@ -87,7 +150,7 @@ pub fn router(state: AppState) -> Router {
 /// whole-stream constraint and the streaming cap.
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Binds the loopback listener and serves until `shutdown` resolves. The
+/// Binds BOTH §2.5.2 listeners and serves until `shutdown` resolves. The
 /// per-connection loop mirrors axum's own serve internals (hyper-util auto
 /// builder) with one addition axum::serve does not expose: the §5.7
 /// per-IP gate's peer address rides on every request (ConnectInfo), and
@@ -96,22 +159,47 @@ pub async fn serve(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), std::io::Error> {
-    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-    use hyper_util::server::conn::auto::Builder as HyperBuilder;
-    use hyper_util::service::TowerToHyperService;
-
-    let addr = state.config.listen_addr;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, node = %state.config.node_id, "dokumenq listening");
-
-    let router = router(state);
-    let (close_tx, mut close_rx) = tokio::sync::watch::channel(());
+    let public_addr = state.config.listen_addr;
+    let admin_addr = state.config.admin_listen_addr;
+    let (close_tx, close_rx) = tokio::sync::watch::channel(());
     tokio::spawn(async move {
         shutdown.await;
         // Dropping the sender closes every receiver: each connection task
         // starts its graceful shutdown.
         drop(close_tx);
     });
+
+    let public_listener = tokio::net::TcpListener::bind(public_addr).await?;
+    let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
+    tracing::info!(
+        node = %state.config.node_id,
+        public = %public_addr,
+        admin = %admin_addr,
+        "dokumenq listening"
+    );
+
+    let public_router = public_router(state.clone());
+    let admin_router = admin_router(state);
+
+    tokio::try_join!(
+        accept_loop(public_listener, public_router, close_rx.clone()),
+        accept_loop(admin_listener, admin_router, close_rx),
+    )
+    .map(|_| ())
+}
+
+/// One listener's accept loop: for each connection, spawn a task serving the
+/// router until the graceful-shutdown signal closes its receiver. Shared by
+/// the public and admin listeners — the per-connection serving shape (the
+/// ConnectInfo injection and the pinned header-read timeout) is identical.
+async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    mut close_rx: tokio::sync::watch::Receiver<()>,
+) -> Result<(), std::io::Error> {
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use hyper_util::server::conn::auto::Builder as HyperBuilder;
+    use hyper_util::service::TowerToHyperService;
 
     loop {
         tokio::select! {
@@ -192,9 +280,9 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 /// private interface. The token check lives in the handler; this is the
 /// in-process half of the private-interface gate — never trust the default
 /// listen address alone (a single env change would otherwise expose the
-/// route). Behind nginx the direct peer is always loopback, so the check is
-/// free in the deployed topology. Shared by every internal handler
-/// (registration, GC trigger).
+/// route). The §2.5.2 admin listener is loopback-bound by construction
+/// (config fail-fast), so this check is defense in depth behind the bind.
+/// Shared by every internal handler (registration, GC trigger).
 pub(crate) fn private_interface(addr: &SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
@@ -246,6 +334,7 @@ async fn wrong_method_fallback(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Re
 async fn register_app(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ctx: crate::audit::AuditCtx,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     // Non-loopback peers get the same empty 404 a missing route would —
@@ -255,22 +344,22 @@ async fn register_app(
     if !private_interface(&addr) {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
-    let ip = addr.ip().to_string();
+    let ctx = ctx.0;
     if !bearer(&headers).is_some_and(|t| state.admin_token.matches(&t)) {
         audit_best_effort(
             &state,
+            &ctx,
             None,
             None,
             "admin.reject",
             None,
-            Some(ip.as_str()),
             "unauthorized",
         )
         .await;
         return Err(ApiError::Unauthorized("invalid admin token"));
     }
 
-    let app_id = format!("app_{}", ulid::Ulid::new().to_string().to_lowercase());
+    let app_id = format!("app_{}", util::new_ulid());
     let secret = random_secret();
     let secret_hash = util::sha256_hex(secret.as_bytes());
     state
@@ -279,11 +368,11 @@ async fn register_app(
         .await?;
     audit_best_effort(
         &state,
+        &ctx,
         Some(&app_id),
         None,
         "admin.app.registered",
         None,
-        Some(ip.as_str()),
         "ok",
     )
     .await;
@@ -313,7 +402,9 @@ async fn authorize(
     identity: AppIdentity<AuthorizeAction>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let AppIdentity { credential, ip, .. } = identity;
+    let AppIdentity {
+        credential, ctx, ..
+    } = identity;
 
     // §5.7: the per-app authorize bucket (default 60/min), keyed on the
     // authenticated app_id. Runs after the per-IP gate (AppIdentity) and
@@ -336,11 +427,11 @@ async fn authorize(
             // unaudited URL.
             audit(
                 &state,
+                &ctx,
                 Some(&credential.app_id),
                 Some(&minted.subject_tag),
                 "authorize.mint",
                 Some(&minted.doc_id),
-                Some(ip.as_str()),
                 "ok",
             )
             .await
@@ -362,11 +453,11 @@ async fn authorize(
         Err(e) => {
             audit_best_effort(
                 &state,
+                &ctx,
                 Some(&credential.app_id),
                 None,
                 "authorize.reject",
                 None,
-                Some(ip.as_str()),
                 e.rejection_result(),
             )
             .await;
@@ -457,7 +548,7 @@ async fn authorize_intent(
                 return Err(ApiError::PayloadTooLarge("size exceeds the upload cap"));
             }
             // doc_id is a fresh ULID minted at authorize time (§4.1).
-            ulid::Ulid::new().to_string()
+            util::new_ulid()
         }
         Method::Get => {
             let doc_id = req

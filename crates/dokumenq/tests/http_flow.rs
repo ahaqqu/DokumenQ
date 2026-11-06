@@ -17,7 +17,7 @@ use sqlx::Row;
 use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
-use dokumenq::http::{AppState, router};
+use dokumenq::http::{AppState, admin_router, public_router};
 use dokumenq::manifest::Store;
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Method, Signer, SigningKey, TTL_MAX_HARD_CAP_SECS, UrlToken};
@@ -28,6 +28,7 @@ const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
 
 struct TestApp {
     app: Router,
+    admin: Router,
     store: Store,
     signer: Signer,
     _dir: tempfile::TempDir,
@@ -53,6 +54,11 @@ async fn setup_with_peer(peer: &str) -> TestApp {
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admin_listen_addr: "127.0.0.1:8081".parse().unwrap(),
+        role: dokumenq::config::Role::ControlData,
+        max_upload_bytes_ceiling: 100 * 1024 * 1024,
+        disk_watermark_pct: 90,
+        at_rest_attestation_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: TTL_MAX_HARD_CAP_SECS,
         gc_grace_days: 30,
@@ -78,9 +84,12 @@ async fn setup_with_peer(peer: &str) -> TestApp {
         objects: ObjectStore::new(&data_root),
         limiter,
     };
-    let app = router(state).layer(MockConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    let app =
+        public_router(state.clone()).layer(MockConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    let admin = admin_router(state).layer(MockConnectInfo(peer.parse::<SocketAddr>().unwrap()));
     TestApp {
         app,
+        admin,
         store,
         signer,
         _dir: dir,
@@ -125,7 +134,7 @@ async fn body_json(response: Response) -> Value {
 
 /// Registers an app through the real endpoint; returns (app_id, secret).
 async fn register_app(ta: &TestApp) -> (String, String) {
-    let res = post(&ta.app, "/v1/internal/admin/apps", Some(ADMIN_TOKEN), "").await;
+    let res = post(&ta.admin, "/v1/internal/admin/apps", Some(ADMIN_TOKEN), "").await;
     assert_eq!(res.status(), 201, "registration must succeed");
     let body = body_json(res).await;
     (
@@ -150,7 +159,7 @@ async fn healthz_reports_ok_with_readiness_checks() {
 async fn admin_registration_requires_the_admin_token() {
     let ta = setup().await;
     for bearer in [None, Some("wrong-token")] {
-        let res = post(&ta.app, "/v1/internal/admin/apps", bearer, "").await;
+        let res = post(&ta.admin, "/v1/internal/admin/apps", bearer, "").await;
         assert_eq!(res.status(), 401);
         assert_eq!(body_json(res).await["error"], "invalid admin token");
     }
@@ -167,7 +176,7 @@ async fn internal_admin_endpoint_is_loopback_only() {
     // missing route would — with or without a valid token.
     let ta = setup_with_peer("203.0.113.9:4242").await;
     for bearer in [None, Some(ADMIN_TOKEN)] {
-        let res = post(&ta.app, "/v1/internal/admin/apps", bearer, "").await;
+        let res = post(&ta.admin, "/v1/internal/admin/apps", bearer, "").await;
         assert_eq!(res.status(), 404);
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         assert!(
@@ -202,7 +211,7 @@ async fn internal_admin_endpoint_is_loopback_only() {
 async fn registration_endpoint_rejects_wrong_methods_like_the_rest_of_the_surface() {
     // Loopback: the operator's method hint survives.
     let ta = setup().await;
-    let res = get_with_bearer(&ta.app, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
+    let res = get_with_bearer(&ta.admin, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
     assert_eq!(res.status(), 405, "wrong method on a routed path");
     assert_eq!(
         res.headers()["allow"],
@@ -219,7 +228,7 @@ async fn registration_endpoint_rejects_wrong_methods_like_the_rest_of_the_surfac
     // no Allow header — indistinguishable from a missing route (§2.3
     // no-existence-leak style).
     let ta = setup_with_peer("10.0.0.9:5000").await;
-    let res = get_with_bearer(&ta.app, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
+    let res = get_with_bearer(&ta.admin, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
     assert_eq!(
         res.status(),
         404,
@@ -253,7 +262,7 @@ async fn every_internal_route_hides_the_allow_header_from_wrong_method_probes() 
 
     let ta = setup_with_peer("10.0.0.9:5000").await;
     for path in INTERNAL_ROUTES {
-        let res = get_with_bearer(&ta.app, path, Some(ADMIN_TOKEN)).await;
+        let res = get_with_bearer(&ta.admin, path, Some(ADMIN_TOKEN)).await;
         assert_eq!(
             res.status(),
             404,
@@ -553,6 +562,11 @@ async fn state_with_listen(addr: &str) -> (tempfile::TempDir, AppState) {
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: addr.parse().unwrap(),
+        admin_listen_addr: "127.0.0.1:8081".parse().unwrap(),
+        role: dokumenq::config::Role::ControlData,
+        max_upload_bytes_ceiling: 100 * 1024 * 1024,
+        disk_watermark_pct: 90,
+        at_rest_attestation_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: TTL_MAX_HARD_CAP_SECS,
         gc_grace_days: 30,
@@ -585,12 +599,19 @@ async fn state_with_listen(addr: &str) -> (tempfile::TempDir, AppState) {
 /// and shutdown terminates cleanly.
 #[tokio::test]
 async fn serve_loop_serves_requests_and_shuts_down() {
-    // Reserve a port so the test knows where to connect.
+    // Reserve ports so the test knows where to connect: public + admin
+    // (§2.5.2 — two listeners, one process).
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
+    let admin_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_port = admin_probe.local_addr().unwrap().port();
+    drop(admin_probe);
 
-    let (_dir, state) = state_with_listen(&format!("127.0.0.1:{port}")).await;
+    let (_dir, mut state) = state_with_listen(&format!("127.0.0.1:{port}")).await;
+    Arc::get_mut(&mut state.config)
+        .expect("single owner")
+        .admin_listen_addr = format!("127.0.0.1:{admin_port}").parse().unwrap();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(dokumenq::http::serve(state, async move {
         let _ = shutdown_rx.await;
@@ -620,9 +641,8 @@ async fn serve_loop_serves_requests_and_shuts_down() {
     );
     assert!(response.contains("\"status\":\"ok\""), "{response}");
 
-    // ConnectInfo reaches the handler: the admin gate reads the peer from
-    // ConnectInfo and answers its token check (401 for a wrong token) —
-    // a missing ConnectInfo would fail the extractor with a 500 instead.
+    // §2.5.2: admin paths on the PUBLIC listener are a uniform 404 — the
+    // admin surface exists only on its own listener.
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -640,8 +660,29 @@ async fn serve_loop_serves_requests_and_shuts_down() {
     stream.read_to_end(&mut buf).await.unwrap();
     let response = String::from_utf8_lossy(&buf);
     assert!(
+        response.starts_with("HTTP/1.1 404 Not Found"),
+        "admin path on the public listener is a uniform 404: {response}"
+    );
+    assert!(response.contains("document not found"), "{response}");
+
+    // ConnectInfo reaches the handler on the ADMIN listener: the admin gate
+    // reads the peer from ConnectInfo and answers its token check (401 for a
+    // wrong token) — a missing ConnectInfo would fail the extractor with a
+    // 500 instead.
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", admin_port))
+        .await
+        .unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let response = String::from_utf8_lossy(&buf);
+    assert!(
         response.starts_with("HTTP/1.1 401 Unauthorized"),
         "the admin gate answered through ConnectInfo: {response}"
+    );
+    assert!(
+        response.contains("x-request-id:"),
+        "X-Request-Id echoed: {response}"
     );
 
     // Shutdown: dropping the sender resolves the serve future.

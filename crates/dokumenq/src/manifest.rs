@@ -69,6 +69,10 @@ pub struct AuditEntry<'a> {
     /// outcome" (§5.5 audit outlives the data). Every other action carries
     /// `None`.
     pub detail: Option<&'a str>,
+    /// Request correlation id (migration 0005, §5.5/§6): the ULID the
+    /// response carries as `X-Request-Id`, so audit rows join with nginx and
+    /// operator tooling. `None` for background rows (the GC sweep).
+    pub request_id: Option<&'a str>,
 }
 
 /// A live document as needed by the byte path (§6 signed GET/PUT): the
@@ -463,8 +467,8 @@ impl Store {
         }
         sqlx::query(
             "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result,
-                                    detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    detail, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(util::unix_now())
         .bind(audit.app_id)
@@ -475,6 +479,7 @@ impl Store {
         .bind(audit.ip)
         .bind(audit.result)
         .bind(audit.detail)
+        .bind(audit.request_id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -569,8 +574,8 @@ impl Store {
         }
         sqlx::query(
             "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result,
-                                    detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    detail, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(util::unix_now())
         .bind(audit.app_id)
@@ -581,6 +586,7 @@ impl Store {
         .bind(audit.ip)
         .bind(audit.result)
         .bind(audit.detail)
+        .bind(audit.request_id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -729,8 +735,8 @@ impl Store {
             .await?;
         sqlx::query(
             "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result,
-                                    detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    detail, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(util::unix_now())
         .bind(audit.app_id)
@@ -741,6 +747,7 @@ impl Store {
         .bind(audit.ip)
         .bind(audit.result)
         .bind(audit.detail)
+        .bind(audit.request_id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -752,8 +759,8 @@ impl Store {
     pub async fn audit(&self, entry: AuditEntry<'_>) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result,
-                                    detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    detail, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(util::unix_now())
         .bind(entry.app_id)
@@ -764,6 +771,7 @@ impl Store {
         .bind(entry.ip)
         .bind(entry.result)
         .bind(entry.detail)
+        .bind(entry.request_id)
         .execute(&self.pool)
         .await?;
         Ok(())

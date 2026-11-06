@@ -57,6 +57,7 @@ use axum::response::{IntoResponse, Response};
 
 use super::{AppAction, document_json, reject_row};
 use crate::app_auth::AppIdentity;
+use crate::audit::RequestCtx;
 use crate::canonical::{normalize_sha256_field, normalize_subject_field, valid_canonical_field};
 use crate::error::ApiError;
 use crate::http::AppState;
@@ -104,7 +105,9 @@ pub(crate) async fn upload_document(
     headers: HeaderMap,
     request: Request,
 ) -> Response {
-    let AppIdentity { credential, ip, .. } = identity;
+    let AppIdentity {
+        credential, ctx, ..
+    } = identity;
 
     // Per-object upload cap (§2.3) — resolved before any body byte is read
     // so the Content-Length pre-check can run first (§5.3), exactly as the
@@ -114,7 +117,7 @@ pub(crate) async fn upload_document(
         Ok(UploadCap::Ok(cap)) => cap,
         Ok(UploadCap::AppUnknown) => {
             tracing::error!(app_id = %credential.app_id, "credential row missing at upload");
-            upload_reject_row(&state, &credential.app_id, None, &ip, "app_unknown").await;
+            upload_reject_row(&state, &credential.app_id, None, &ctx, "app_unknown").await;
             return ApiError::Unavailable("service temporarily unavailable").into_response();
         }
         Err(e) => return ApiError::from(e).into_response(),
@@ -126,7 +129,7 @@ pub(crate) async fn upload_document(
     // (chunked, HTTP/2) are bounded instead by the whole-stream constraint
     // below (R5-A1).
     if content_length_exceeds(&headers, cap) {
-        upload_reject_row(&state, &credential.app_id, None, &ip, "too_large").await;
+        upload_reject_row(&state, &credential.app_id, None, &ctx, "too_large").await;
         return ApiError::PayloadTooLarge("size exceeds the upload cap").into_response();
     }
 
@@ -149,7 +152,7 @@ pub(crate) async fn upload_document(
                 &state,
                 &credential.app_id,
                 None,
-                &ip,
+                &ctx,
                 "expected a multipart/form-data body with a boundary",
             )
             .await;
@@ -174,7 +177,7 @@ pub(crate) async fn upload_document(
     let mut declared_sha: Option<String> = None;
     for part in 1.. {
         if part > MAX_PARTS {
-            upload_reject_row(&state, &credential.app_id, None, &ip, "too_many_parts").await;
+            upload_reject_row(&state, &credential.app_id, None, &ctx, "too_many_parts").await;
             return ApiError::BadRequest("too many multipart parts".into()).into_response();
         }
         match multipart.next_field().await {
@@ -188,7 +191,7 @@ pub(crate) async fn upload_document(
                         return store_uploaded_file(
                             &state,
                             &credential,
-                            &ip,
+                            &ctx,
                             cap,
                             field,
                             UploadMetadata {
@@ -209,7 +212,7 @@ pub(crate) async fn upload_document(
                                     &state,
                                     &credential.app_id,
                                     None,
-                                    &ip,
+                                    &ctx,
                                     "multipart metadata is malformed or oversized",
                                 )
                                 .await;
@@ -228,7 +231,7 @@ pub(crate) async fn upload_document(
                                 &state,
                                 &credential.app_id,
                                 None,
-                                &ip,
+                                &ctx,
                                 "multipart metadata is malformed or oversized",
                             )
                             .await;
@@ -237,7 +240,7 @@ pub(crate) async fn upload_document(
                 }
             }
             Ok(None) => break,
-            Err(e) => return multipart_reject(&state, &credential.app_id, None, &ip, &e).await,
+            Err(e) => return multipart_reject(&state, &credential.app_id, None, &ctx, &e).await,
         }
     }
 
@@ -246,7 +249,7 @@ pub(crate) async fn upload_document(
         &state,
         &credential.app_id,
         None,
-        &ip,
+        &ctx,
         "the file part is required",
     )
     .await
@@ -261,7 +264,7 @@ pub(crate) async fn upload_document(
 async fn store_uploaded_file(
     state: &AppState,
     credential: &AppCredential,
-    ip: &str,
+    ctx: &RequestCtx,
     cap: u64,
     mut file: multer::Field<'_>,
     metadata: UploadMetadata,
@@ -282,7 +285,7 @@ async fn store_uploaded_file(
                 state,
                 &credential.app_id,
                 None,
-                ip,
+                ctx,
                 "subject is required (non-empty, at most 128 bytes, no control characters)",
             )
             .await;
@@ -303,7 +306,7 @@ async fn store_uploaded_file(
                 state,
                 &credential.app_id,
                 Some(&subject_tag),
-                ip,
+                ctx,
                 "collection is not acceptable",
             )
             .await;
@@ -320,7 +323,7 @@ async fn store_uploaded_file(
                     state,
                     &credential.app_id,
                     Some(&subject_tag),
-                    ip,
+                    ctx,
                     "sha256 must be a 64-character hex digest",
                 )
                 .await;
@@ -351,7 +354,7 @@ async fn store_uploaded_file(
                 state,
                 &credential.app_id,
                 Some(&subject_tag),
-                ip,
+                ctx,
                 "missing_content_type",
             )
             .await;
@@ -363,7 +366,7 @@ async fn store_uploaded_file(
                 state,
                 &credential.app_id,
                 Some(&subject_tag),
-                ip,
+                ctx,
                 "unsupported_media_type",
             )
             .await;
@@ -400,7 +403,7 @@ async fn store_uploaded_file(
                                 state,
                                 &credential.app_id,
                                 Some(&subject_tag),
-                                ip,
+                                ctx,
                                 "too_large",
                             )
                             .await;
@@ -422,7 +425,7 @@ async fn store_uploaded_file(
                         state,
                         &credential.app_id,
                         Some(&subject_tag),
-                        ip,
+                        ctx,
                         "too_large",
                     )
                     .await;
@@ -443,7 +446,7 @@ async fn store_uploaded_file(
             state,
             &credential.app_id,
             Some(&subject_tag),
-            ip,
+            ctx,
             "content_mismatch",
         )
         .await;
@@ -458,7 +461,7 @@ async fn store_uploaded_file(
                 state,
                 &credential.app_id,
                 Some(&subject_tag),
-                ip,
+                ctx,
                 "empty_body",
             )
             .await;
@@ -474,7 +477,7 @@ async fn store_uploaded_file(
             state,
             &credential.app_id,
             Some(&subject_tag),
-            ip,
+            ctx,
             "sha_mismatch",
         )
         .await;
@@ -507,7 +510,8 @@ async fn store_uploaded_file(
         subject_tag: Some(&subject_tag),
         action: "document.upload",
         document_id: Some(&doc_id),
-        ip: Some(ip),
+        ip: ctx.ip.as_deref(),
+        request_id: ctx.request_id.as_deref(),
         result: "ok",
         detail: None,
     };
@@ -518,7 +522,7 @@ async fn store_uploaded_file(
                     state,
                     &credential.app_id,
                     Some(&subject_tag),
-                    ip,
+                    ctx,
                     "conflict",
                 )
                 .await;
@@ -566,14 +570,14 @@ async fn multipart_reject(
     state: &AppState,
     app_id: &str,
     subject_tag: Option<&str>,
-    ip: &str,
+    ctx: &RequestCtx,
     error: &multer::Error,
 ) -> Response {
     if matches!(error, multer::Error::StreamSizeExceeded { .. }) {
-        upload_reject_row(state, app_id, subject_tag, ip, "too_large").await;
+        upload_reject_row(state, app_id, subject_tag, ctx, "too_large").await;
         return ApiError::PayloadTooLarge("size exceeds the upload cap").into_response();
     }
-    upload_reject_row(state, app_id, subject_tag, ip, "bad_request").await;
+    upload_reject_row(state, app_id, subject_tag, ctx, "bad_request").await;
     ApiError::BadRequest("malformed multipart body".into()).into_response()
 }
 
@@ -586,16 +590,16 @@ async fn upload_reject_row(
     state: &AppState,
     app_id: &str,
     subject_tag: Option<&str>,
-    ip: &str,
+    ctx: &RequestCtx,
     result: &'static str,
 ) {
     reject_row(
         state,
+        ctx,
         Some(app_id),
         DocumentUploadAction::REJECT_ACTION,
         subject_tag,
         None,
-        ip,
         result,
     )
     .await;
@@ -607,10 +611,10 @@ async fn upload_reject_bad_request(
     state: &AppState,
     app_id: &str,
     subject_tag: Option<&str>,
-    ip: &str,
+    ctx: &RequestCtx,
     message: &'static str,
 ) -> Response {
-    upload_reject_row(state, app_id, subject_tag, ip, "bad_request").await;
+    upload_reject_row(state, app_id, subject_tag, ctx, "bad_request").await;
     ApiError::BadRequest(message.into()).into_response()
 }
 

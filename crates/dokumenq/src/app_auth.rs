@@ -24,7 +24,7 @@ use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 
-use crate::audit::audit_best_effort;
+use crate::audit::{RequestCtx, audit_best_effort};
 use crate::error::ApiError;
 use crate::http::AppState;
 use crate::manifest::AppCredential;
@@ -82,13 +82,15 @@ async fn resolve_app<A: AppAction>(
     parts: &mut Parts,
     state: &Arc<AppState>,
     doc_id: Option<&str>,
-) -> Result<(AppCredential, String), Box<Response>> {
+) -> Result<(AppCredential, RequestCtx), Box<Response>> {
     // §5.7: the per-IP bucket runs before authentication, so unauthenticated
     // floods are throttled before they can write any reject-audit row
     // (R2-A4: reject rows were unbounded per unauthenticated request — this
     // gate is what bounds them). A tripped bucket is a bare typed 429 with
     // Retry-After; no audit row.
     let ip = gate_ip(parts, state, A::SURFACE).await?;
+    let mut ctx = RequestCtx::from_parts(parts);
+    ctx.ip = Some(ip);
 
     let credential = match authenticate_app(state, &parts.headers).await {
         Ok(credential) => credential,
@@ -97,25 +99,25 @@ async fn resolve_app<A: AppAction>(
             // closed, so a lost row is a warn, never a changed response.
             audit_best_effort(
                 state,
+                &ctx,
                 None,
                 None,
                 A::REJECT_ACTION,
                 doc_id.and_then(util::audit_bounded),
-                Some(&ip),
                 e.rejection_result(),
             )
             .await;
             return Err(Box::new(e.into_response()));
         }
     };
-    Ok((credential, ip))
+    Ok((credential, ctx))
 }
 
 /// Authenticated identity for app-token routes without a `{doc_id}`
 /// segment (`POST /v1/authorize`, `GET /v1/documents`).
 pub(crate) struct AppIdentity<A: AppAction> {
     pub credential: AppCredential,
-    pub ip: String,
+    pub ctx: RequestCtx,
     _action: PhantomData<A>,
 }
 
@@ -126,12 +128,12 @@ impl<A: AppAction> FromRequestParts<Arc<AppState>> for AppIdentity<A> {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Response> {
-        let (credential, ip) = resolve_app::<A>(parts, state, None)
+        let (credential, ctx) = resolve_app::<A>(parts, state, None)
             .await
             .map_err(|rejection| *rejection)?;
         Ok(Self {
             credential,
-            ip,
+            ctx,
             _action: PhantomData,
         })
     }
@@ -143,7 +145,7 @@ impl<A: AppAction> FromRequestParts<Arc<AppState>> for AppIdentity<A> {
 /// [`crate::util::audit_bounded`]).
 pub(crate) struct DocIdentity<A: AppAction> {
     pub credential: AppCredential,
-    pub ip: String,
+    pub ctx: RequestCtx,
     pub doc_id: String,
     _action: PhantomData<A>,
 }
@@ -163,12 +165,12 @@ impl<A: AppAction> FromRequestParts<Arc<AppState>> for DocIdentity<A> {
         let Path(doc_id) = Path::<String>::from_request_parts(parts, state)
             .await
             .map_err(|_| ApiError::BadRequest("invalid path parameter".into()).into_response())?;
-        let (credential, ip) = resolve_app::<A>(parts, state, Some(&doc_id))
+        let (credential, ctx) = resolve_app::<A>(parts, state, Some(&doc_id))
             .await
             .map_err(|rejection| *rejection)?;
         Ok(Self {
             credential,
-            ip,
+            ctx,
             doc_id,
             _action: PhantomData,
         })

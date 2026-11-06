@@ -124,6 +124,7 @@ async fn audit_is_append_only_and_counts() {
             ip: Some("127.0.0.1"),
             result: "ok",
             detail: None,
+            request_id: None,
         })
         .await
         .unwrap();
@@ -185,6 +186,7 @@ async fn live_document_lookup_is_app_scoped_and_hides_deletions() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -251,6 +253,7 @@ async fn record_upload_commits_documents_refs_and_audit_atomically() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -314,6 +317,7 @@ async fn record_upload_maps_a_pk_collision_to_a_typed_duplicate() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -333,6 +337,7 @@ async fn record_upload_maps_a_pk_collision_to_a_typed_duplicate() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -493,6 +498,7 @@ async fn seed_kind(
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -721,6 +727,7 @@ async fn soft_delete_hides_document_keeps_refs_and_audits() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -783,6 +790,7 @@ async fn soft_delete_hides_document_keeps_refs_and_audits() {
                     ip: Some("127.0.0.1"),
                     result: "ok",
                     detail: None,
+                    request_id: None,
                 },
             )
             .await
@@ -827,6 +835,7 @@ async fn soft_delete_rolls_back_when_audit_fails() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -872,6 +881,7 @@ async fn soft_delete_keeps_shared_object_referenced() {
                     ip: Some("127.0.0.1"),
                     result: "ok",
                     detail: None,
+                    request_id: None,
                 },
             )
             .await
@@ -891,6 +901,7 @@ async fn soft_delete_keeps_shared_object_referenced() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -939,6 +950,7 @@ async fn seed_gc_document(store: &Store, id: &str, sha: &str) {
                 ip: None,
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -1058,6 +1070,7 @@ async fn collect_document_hard_deletes_children_and_row_with_its_audit_row() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await

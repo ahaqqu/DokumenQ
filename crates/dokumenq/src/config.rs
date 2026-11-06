@@ -25,7 +25,12 @@ pub const ENV_SIGNING_SECRET_FILE: &str = "DOKUMENQ_SIGNING_SECRET_FILE";
 pub const ENV_ADMIN_TOKEN_FILE: &str = "DOKUMENQ_ADMIN_TOKEN_FILE";
 pub const ENV_BASE_URL: &str = "DOKUMENQ_BASE_URL";
 pub const ENV_LISTEN_ADDR: &str = "DOKUMENQ_LISTEN_ADDR";
+pub const ENV_ADMIN_LISTEN_ADDR: &str = "DOKUMENQ_ADMIN_LISTEN_ADDR";
+pub const ENV_ROLE: &str = "DOKUMENQ_ROLE";
 pub const ENV_MAX_UPLOAD_BYTES: &str = "DOKUMENQ_MAX_UPLOAD_BYTES_DEFAULT";
+pub const ENV_MAX_UPLOAD_BYTES_CEILING: &str = "DOKUMENQ_MAX_UPLOAD_BYTES_CEILING";
+pub const ENV_DISK_WATERMARK_PCT: &str = "DOKUMENQ_DISK_WATERMARK_PCT";
+pub const ENV_AT_REST_ATTESTATION_FILE: &str = "DOKUMENQ_AT_REST_ATTESTATION_FILE";
 pub const ENV_TTL_MAX: &str = "DOKUMENQ_SIGNED_URL_TTL_MAX";
 pub const ENV_GC_GRACE_DAYS: &str = "DOKUMENQ_GC_GRACE_DAYS";
 pub const ENV_LOG_LEVEL: &str = "DOKUMENQ_LOG_LEVEL";
@@ -39,7 +44,16 @@ pub const ENV_RATE_LIMIT_BUCKETS_MAX: &str = "DOKUMENQ_RATE_LIMIT_BUCKETS_MAX";
 pub const DEFAULT_DATA_ROOT: &str = "/srv/dokumenq";
 /// Loopback listener for the reverse proxy (§7.3); TLS terminates at nginx.
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
-pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
+/// Admin listener (§2.5.2): internal/admin + metrics only, **never proxied**.
+pub const DEFAULT_ADMIN_LISTEN_ADDR: &str = "127.0.0.1:8081";
+/// Default per-object cap (§7.3, amendment 1 #6): 10 MiB, matching RumaQ's
+/// pinned vault policy instead of the former 100 MiB implicit default.
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
+/// Hard ceiling an app-level `max_upload_bytes` override may not exceed
+/// (§7.3, amendment 1 #6).
+pub const DEFAULT_MAX_UPLOAD_BYTES_CEILING: u64 = 100 * 1024 * 1024;
+/// Uploads answer 503 and readiness flips above this used-% (§7.5).
+pub const DEFAULT_DISK_WATERMARK_PCT: u32 = 90;
 /// Soft-delete → hard-delete window (§9 Q6: 30 days confirmed).
 pub const DEFAULT_GC_GRACE_DAYS: u32 = 30;
 pub const DEFAULT_LOG_LEVEL: &str = "info";
@@ -90,6 +104,33 @@ impl Default for RateLimitConfig {
 /// HMAC signing keys must carry at least 256 bits (§5.2).
 const MIN_SIGNING_KEY_BYTES: usize = 32;
 
+/// This node's cluster role (§4.1, §7.3). The M1 single-node MVP is the same
+/// binary with `role = control+data`; the split roles arrive with the M3
+/// cluster slice and are rejected here so a misconfigured deploy fails fast
+/// instead of half-serving a role the binary cannot honor yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Role {
+    /// Authoritative manifest + credentials + byte serving on one node.
+    #[default]
+    ControlData,
+}
+
+impl Role {
+    /// Parses the §7.3 value set. `control` / `data` are M3 values: rejected
+    /// with a pointer to the milestone, never silently downgraded.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "control+data" => Ok(Self::ControlData),
+            "control" | "data" => Err(format!(
+                "{raw:?} is an M3 cluster role; the M1 binary only supports \"control+data\""
+            )),
+            other => Err(format!(
+                "unknown role {other:?}; expected \"control+data\" (M1) or \"control\"/\"data\" (M3)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub data_root: PathBuf,
@@ -101,7 +142,21 @@ pub struct Config {
     /// trailing slash.
     pub base_url: String,
     pub listen_addr: SocketAddr,
+    /// Admin listener (§2.5.2): `/v1/internal/admin/*` + `/metrics` only,
+    /// **never proxied** — the bind is the boundary, so it must be loopback.
+    pub admin_listen_addr: SocketAddr,
+    /// Cluster role (§4.1): M1 ships `control+data` only.
+    pub role: Role,
     pub max_upload_bytes_default: u64,
+    /// Hard ceiling any per-app `max_upload_bytes` override is clamped to
+    /// (§7.3, amendment 1 #6).
+    pub max_upload_bytes_ceiling: u64,
+    /// Disk used-% above which uploads answer 503 and readiness flips
+    /// (§7.5, `DOKUMENQ_DISK_WATERMARK_PCT`).
+    pub disk_watermark_pct: u32,
+    /// Optional vps-written LUKS attestation file (§5.4): required to be
+    /// present and readable for `data_class = identity` registrations.
+    pub at_rest_attestation_file: Option<PathBuf>,
     /// Cap on client-requested TTL; must satisfy TTL ≤ 300 s (§5.2, §7.3).
     pub signed_url_ttl_max: u64,
     pub gc_grace_days: u32,
@@ -150,6 +205,26 @@ impl Config {
             .parse()
             .map_err(|e| ConfigError::Invalid(format!("{ENV_LISTEN_ADDR}: {e}")))?;
 
+        // §2.5.2: the admin listener is never proxied — the loopback bind IS
+        // the boundary, so a non-loopback value is a startup error, not a
+        // runtime surprise.
+        let admin_listen_addr: SocketAddr = lookup(ENV_ADMIN_LISTEN_ADDR)
+            .unwrap_or_else(|| DEFAULT_ADMIN_LISTEN_ADDR.to_string())
+            .parse()
+            .map_err(|e| ConfigError::Invalid(format!("{ENV_ADMIN_LISTEN_ADDR}: {e}")))?;
+        if !admin_listen_addr.ip().is_loopback() {
+            return Err(ConfigError::Invalid(format!(
+                "{ENV_ADMIN_LISTEN_ADDR} must be loopback (the admin listener is never proxied, §2.5.2)"
+            )));
+        }
+
+        let role = match lookup(ENV_ROLE) {
+            None => Role::default(),
+            Some(raw) => {
+                Role::parse(&raw).map_err(|e| ConfigError::Invalid(format!("{ENV_ROLE}: {e}")))?
+            }
+        };
+
         let base_url = normalize_base_url(&base_url.unwrap())
             .map_err(|e| ConfigError::Invalid(format!("{ENV_BASE_URL}: {e}")))?;
 
@@ -170,6 +245,42 @@ impl Config {
                 "{ENV_MAX_UPLOAD_BYTES} must be > 0"
             )));
         }
+
+        let max_upload_bytes_ceiling = parse_u64(
+            lookup(ENV_MAX_UPLOAD_BYTES_CEILING),
+            DEFAULT_MAX_UPLOAD_BYTES_CEILING,
+            ENV_MAX_UPLOAD_BYTES_CEILING,
+        )?;
+        if max_upload_bytes_ceiling == 0 {
+            return Err(ConfigError::Invalid(format!(
+                "{ENV_MAX_UPLOAD_BYTES_CEILING} must be > 0"
+            )));
+        }
+        // The ceiling bounds the per-app override (§7.3): a default above it
+        // would make the ceiling meaningless.
+        if max_upload_bytes_default > max_upload_bytes_ceiling {
+            return Err(ConfigError::Invalid(format!(
+                "{ENV_MAX_UPLOAD_BYTES} must not exceed {ENV_MAX_UPLOAD_BYTES_CEILING}"
+            )));
+        }
+
+        let disk_watermark_pct = parse_u64(
+            lookup(ENV_DISK_WATERMARK_PCT),
+            u64::from(DEFAULT_DISK_WATERMARK_PCT),
+            ENV_DISK_WATERMARK_PCT,
+        )?;
+        // 0 would disable the watermark (a full disk stops being a clean
+        // 503), 100 would flip readiness at every request; both are
+        // misconfigurations, rejected fail-fast (§7.3).
+        if !(1..=99).contains(&disk_watermark_pct) {
+            return Err(ConfigError::Invalid(format!(
+                "{ENV_DISK_WATERMARK_PCT} must be in 1..=99"
+            )));
+        }
+        let disk_watermark_pct = u32::try_from(disk_watermark_pct)
+            .map_err(|_| ConfigError::Invalid(format!("{ENV_DISK_WATERMARK_PCT} out of range")))?;
+
+        let at_rest_attestation_file = lookup(ENV_AT_REST_ATTESTATION_FILE).map(PathBuf::from);
 
         let gc_grace_days = parse_u64(
             lookup(ENV_GC_GRACE_DAYS),
@@ -236,7 +347,12 @@ impl Config {
             admin_token_file: PathBuf::from(admin_token_file.unwrap()),
             base_url,
             listen_addr,
+            admin_listen_addr,
+            role,
             max_upload_bytes_default,
+            max_upload_bytes_ceiling,
+            disk_watermark_pct,
+            at_rest_attestation_file,
             signed_url_ttl_max,
             gc_grace_days,
             log_level: lookup(ENV_LOG_LEVEL).unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string()),
@@ -246,10 +362,28 @@ impl Config {
 
     /// Creates the state directories the service owns (§7.2). State dirs are
     /// never hand-edited (AGENTS.md); the service creates them itself.
+    /// `snapshots/` holds the hourly WAL-safe manifest snapshots (§5.6).
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.data_root.join("data"))?;
         std::fs::create_dir_all(self.data_root.join("manifest"))?;
+        std::fs::create_dir_all(self.data_root.join("snapshots"))?;
         Ok(())
+    }
+
+    /// Snapshot directory for the hourly manifest snapshots (§5.6).
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.data_root.join("snapshots")
+    }
+
+    /// §5.4 at-rest gate for `data_class = identity` (amendment 1 #4): the
+    /// registration of an identity-class app is refused unless the
+    /// vps-written attestation file exists and is readable. A missing
+    /// `DOKUMENQ_AT_REST_ATTESTATION_FILE` configuration is itself the
+    /// refusal: no attestation was provisioned for this host.
+    pub fn at_rest_attested(&self) -> bool {
+        self.at_rest_attestation_file
+            .as_ref()
+            .is_some_and(|path| path.is_file())
     }
 
     /// Readiness probe: data root reachable (§6).
@@ -599,5 +733,98 @@ mod tests {
         assert_eq!(cfg.rate_limits.ip_per_min, 1_000_000);
         assert_eq!(cfg.rate_limits.upload_subject_per_min, 1);
         assert_eq!(cfg.rate_limits.buckets_max, 1);
+    }
+
+    /// §2.5.2/§7.3 defaults: admin listener on loopback :8081, M1 role,
+    /// amendment-1 #6 cap alignment (10 MiB default under a 100 MiB
+    /// ceiling), watermark at 90%.
+    #[test]
+    fn applies_listener_role_and_cap_defaults() {
+        let cfg = Config::load(lookup_from(&required())).unwrap();
+        assert_eq!(cfg.admin_listen_addr.to_string(), DEFAULT_ADMIN_LISTEN_ADDR);
+        assert_eq!(cfg.role, Role::ControlData);
+        assert_eq!(cfg.max_upload_bytes_default, 10 * 1024 * 1024);
+        assert_eq!(cfg.max_upload_bytes_ceiling, 100 * 1024 * 1024);
+        assert_eq!(cfg.disk_watermark_pct, 90);
+        assert!(cfg.at_rest_attestation_file.is_none());
+        assert!(!cfg.at_rest_attested());
+    }
+
+    /// §2.5.2: the admin listener is never proxied — a non-loopback bind is
+    /// a startup error, not a runtime surprise.
+    #[test]
+    fn rejects_a_non_loopback_admin_listener() {
+        let mut vars = required();
+        vars.insert(ENV_ADMIN_LISTEN_ADDR, "0.0.0.0:8081".to_string());
+        let err = Config::load(lookup_from(&vars)).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(ref m) if m.contains(ENV_ADMIN_LISTEN_ADDR)));
+    }
+
+    /// §4.1/§7.3: `control`/`data` are M3 roles the M1 binary cannot honor —
+    /// they fail fast instead of half-serving.
+    #[test]
+    fn rejects_m3_roles_and_unknown_values() {
+        for bad in ["control", "data", "cluster", ""] {
+            let mut vars = required();
+            vars.insert(ENV_ROLE, bad.to_string());
+            assert!(
+                matches!(Config::load(lookup_from(&vars)), Err(ConfigError::Invalid(ref m)) if m.contains(ENV_ROLE)),
+                "should reject role {bad:?}"
+            );
+        }
+        let mut vars = required();
+        vars.insert(ENV_ROLE, "control+data".to_string());
+        assert_eq!(
+            Config::load(lookup_from(&vars)).unwrap().role,
+            Role::ControlData
+        );
+    }
+
+    /// §7.5 fail-fast: watermark 0 would disable the full-disk 503 and 100
+    /// would flip readiness at every request.
+    #[test]
+    fn rejects_an_out_of_range_disk_watermark() {
+        for bad in ["0", "100", "101"] {
+            let mut vars = required();
+            vars.insert(ENV_DISK_WATERMARK_PCT, bad.to_string());
+            assert!(
+                matches!(Config::load(lookup_from(&vars)), Err(ConfigError::Invalid(ref m)) if m.contains(ENV_DISK_WATERMARK_PCT)),
+                "should reject watermark {bad}"
+            );
+        }
+        let mut vars = required();
+        vars.insert(ENV_DISK_WATERMARK_PCT, "1".to_string());
+        assert_eq!(
+            Config::load(lookup_from(&vars)).unwrap().disk_watermark_pct,
+            1
+        );
+    }
+
+    /// Amendment 1 #6: the ceiling bounds the per-app override, so a default
+    /// above the ceiling would make it meaningless.
+    #[test]
+    fn rejects_a_default_cap_above_the_ceiling() {
+        let mut vars = required();
+        vars.insert(ENV_MAX_UPLOAD_BYTES, (200 * 1024 * 1024).to_string());
+        let err = Config::load(lookup_from(&vars)).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(ref m)
+                if m.contains(ENV_MAX_UPLOAD_BYTES) && m.contains(ENV_MAX_UPLOAD_BYTES_CEILING)));
+    }
+
+    /// §5.4: the identity-data gate keys on the attestation file's presence
+    /// and readability (content is the vps automation's contract).
+    #[test]
+    fn at_rest_gate_requires_a_readable_attestation_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let attestation = dir.path().join("luks.attest");
+        let mut vars = required();
+        vars.insert(
+            ENV_AT_REST_ATTESTATION_FILE,
+            attestation.display().to_string(),
+        );
+        let cfg = Config::load(lookup_from(&vars)).unwrap();
+        assert!(!cfg.at_rest_attested(), "missing file is not attested");
+        std::fs::write(&attestation, b"attested 2026-11-07").unwrap();
+        assert!(cfg.at_rest_attested());
     }
 }

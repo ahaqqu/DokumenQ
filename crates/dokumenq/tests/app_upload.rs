@@ -20,7 +20,7 @@ use sqlx::Row;
 use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
-use dokumenq::http::{AppState, router};
+use dokumenq::http::{AppState, admin_router, public_router};
 use dokumenq::manifest::{AuditEntry, NewDocument, Store, SubjectKind};
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Signer, SigningKey};
@@ -31,6 +31,7 @@ const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
 
 struct TestApp {
     app: Router,
+    admin: Router,
     store: Store,
     signer: Signer,
     objects: ObjectStore,
@@ -74,6 +75,11 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admin_listen_addr: "127.0.0.1:8081".parse().unwrap(),
+        role: dokumenq::config::Role::ControlData,
+        max_upload_bytes_ceiling: 100 * 1024 * 1024,
+        disk_watermark_pct: 90,
+        at_rest_attestation_file: None,
         max_upload_bytes_default,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -99,11 +105,15 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
         objects: objects.clone(),
         limiter,
     };
-    let app = router(state).layer(MockConnectInfo(
+    let app = public_router(state.clone()).layer(MockConnectInfo(
+        "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let admin = admin_router(state).layer(MockConnectInfo(
         "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
     ));
     TestApp {
         app,
+        admin,
         store,
         signer,
         objects,
@@ -114,7 +124,7 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
 
 async fn register_app(ta: &TestApp) -> (String, String) {
     let res = ta
-        .app
+        .admin
         .clone()
         .oneshot(
             Request::builder()
@@ -415,6 +425,7 @@ async fn raw_subject_looking_like_a_tag_round_trips_as_raw() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await

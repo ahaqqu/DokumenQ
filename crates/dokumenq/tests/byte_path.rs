@@ -17,7 +17,7 @@ use sqlx::Row;
 use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
-use dokumenq::http::{AppState, router};
+use dokumenq::http::{AppState, admin_router, public_router};
 use dokumenq::manifest::{NewDocument, Store, SubjectKind};
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Disposition, Method, MintRequest, Signer, SigningKey, UrlToken};
@@ -30,6 +30,7 @@ const UNIFORM_404_BODY: &[u8] = br#"{"error":"document not found"}"#;
 
 struct TestApp {
     app: Router,
+    admin: Router,
     store: Store,
     signer: Signer,
     objects: ObjectStore,
@@ -48,6 +49,11 @@ async fn setup() -> TestApp {
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admin_listen_addr: "127.0.0.1:8081".parse().unwrap(),
+        role: dokumenq::config::Role::ControlData,
+        max_upload_bytes_ceiling: 100 * 1024 * 1024,
+        disk_watermark_pct: 90,
+        at_rest_attestation_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -74,11 +80,15 @@ async fn setup() -> TestApp {
         objects: objects.clone(),
         limiter,
     };
-    let app = router(state).layer(MockConnectInfo(
+    let app = public_router(state.clone()).layer(MockConnectInfo(
+        "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let admin = admin_router(state).layer(MockConnectInfo(
         "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
     ));
     TestApp {
         app,
+        admin,
         store,
         signer,
         objects,
@@ -89,13 +99,22 @@ async fn setup() -> TestApp {
 
 const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
 
+/// The §2.5.2 listener split: internal/admin paths live on the admin
+/// listener router, everything else on the public one.
+fn router_for(ta: &TestApp, uri: &str) -> Router {
+    if uri.starts_with("/v1/internal") {
+        ta.admin.clone()
+    } else {
+        ta.app.clone()
+    }
+}
+
 async fn post_json(ta: &TestApp, uri: &str, bearer: Option<&str>, body: &Value) -> Response {
     let mut builder = Request::builder().method("POST").uri(uri);
     if let Some(token) = bearer {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
-    ta.app
-        .clone()
+    router_for(ta, uri)
         .oneshot(
             builder
                 .header("content-type", "application/json")
@@ -764,6 +783,7 @@ async fn seed_document(ta: &TestApp, app_id: &str, doc_id: &str, payload: &[u8],
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await

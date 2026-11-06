@@ -36,7 +36,7 @@ use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::json;
 
-use crate::audit::{audit, audit_best_effort};
+use crate::audit::{RequestCtx, audit, audit_best_effort};
 use crate::error::{ApiError, uniform_not_found};
 use crate::http::AppState;
 use crate::manifest::{AuditEntry, NewDocument, StoreError, SubjectKind};
@@ -113,7 +113,7 @@ pub(crate) async fn gated_fallback(_limit: ByteIpLimit) -> Response {
 pub(crate) struct VerifiedByteToken {
     pub(crate) token: UrlToken,
     pub(crate) doc_id: String,
-    pub(crate) ip: String,
+    pub(crate) ctx: RequestCtx,
 }
 
 impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
@@ -138,7 +138,8 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
         let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
             .await
             .map_err(|_| uniform_not_found())?;
-        let ip = addr.ip().to_string();
+        let mut ctx = RequestCtx::from_parts(parts);
+        ctx.ip = Some(addr.ip().to_string());
 
         let expected = match parts.method {
             HttpMethod::GET => Method::Get,
@@ -148,14 +149,14 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
         };
         byte_gate(
             state,
-            &ip,
+            &ctx,
             reject_action(expected),
             expected,
             &doc_id,
             query.as_deref(),
         )
         .await
-        .map(|token| Self { token, doc_id, ip })
+        .map(|token| Self { token, doc_id, ctx })
         .map_err(|()| uniform_not_found())
     }
 }
@@ -166,7 +167,7 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
 /// the [`VerifiedByteToken`] rejection.
 async fn byte_gate(
     state: &AppState,
-    ip: &str,
+    ctx: &RequestCtx,
     reject_action: &'static str,
     expected: Method,
     doc_id: &str,
@@ -175,7 +176,7 @@ async fn byte_gate(
     let token = match UrlToken::parse(doc_id, query.unwrap_or("")) {
         Ok(token) => token,
         Err(_) => {
-            byte_reject_audit(state, ip, reject_action, doc_id, None, "malformed").await;
+            byte_reject_audit(state, ctx, reject_action, doc_id, None, "malformed").await;
             return Err(());
         }
     };
@@ -186,7 +187,7 @@ async fn byte_gate(
             VerifyError::MethodMismatch => "method_mismatch",
             VerifyError::Malformed => "malformed",
         };
-        byte_reject_audit(state, ip, reject_action, doc_id, Some(&token), result).await;
+        byte_reject_audit(state, ctx, reject_action, doc_id, Some(&token), result).await;
         return Err(());
     }
     Ok(token)
@@ -205,7 +206,7 @@ fn reject_action(method: Method) -> &'static str {
 /// the action/node/IP/result always remain.
 async fn byte_reject_audit(
     state: &AppState,
-    ip: &str,
+    ctx: &RequestCtx,
     action: &'static str,
     doc_id: &str,
     token: Option<&UrlToken>,
@@ -213,6 +214,7 @@ async fn byte_reject_audit(
 ) {
     audit_best_effort(
         state,
+        ctx,
         token
             .map(|t| t.app_id.as_str())
             .and_then(util::audit_bounded),
@@ -221,7 +223,6 @@ async fn byte_reject_audit(
             .and_then(util::audit_bounded),
         action,
         util::audit_bounded(doc_id),
-        Some(ip),
         result,
     )
     .await;
@@ -233,7 +234,7 @@ async fn byte_reject_audit(
 async fn get_object(
     State(state): State<Arc<AppState>>,
     _limit: ByteIpLimit,
-    VerifiedByteToken { token, doc_id, ip }: VerifiedByteToken,
+    VerifiedByteToken { token, doc_id, ctx }: VerifiedByteToken,
 ) -> Response {
     // App-scoped, live-only lookup (§5.2, §2.3): missing, foreign, or
     // soft-deleted documents all map to the uniform response.
@@ -242,7 +243,7 @@ async fn get_object(
         Ok(None) => {
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.get.reject",
                 &doc_id,
                 Some(&token),
@@ -263,7 +264,7 @@ async fn get_object(
             tracing::error!(doc_id, sha256 = %doc.sha256, "object missing for live document");
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.get.reject",
                 &doc_id,
                 Some(&token),
@@ -286,7 +287,7 @@ async fn get_object(
         );
         byte_reject_audit(
             &state,
-            &ip,
+            &ctx,
             "object.get.reject",
             &doc_id,
             Some(&token),
@@ -300,11 +301,11 @@ async fn get_object(
     // (the same rule PR #6 A2 pinned for mints).
     if let Err(e) = audit(
         &state,
+        &ctx,
         Some(&token.app_id),
         Some(&token.subject_tag),
         "object.get",
         Some(&doc_id),
-        Some(&ip),
         "ok",
     )
     .await
@@ -341,7 +342,7 @@ async fn get_object(
 async fn put_object(
     State(state): State<Arc<AppState>>,
     _limit: ByteIpLimit,
-    VerifiedByteToken { token, doc_id, ip }: VerifiedByteToken,
+    VerifiedByteToken { token, doc_id, ctx }: VerifiedByteToken,
     headers: HeaderMap,
     request: Request,
 ) -> Response {
@@ -368,7 +369,7 @@ async fn put_object(
         Ok(true) => {
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.put.reject",
                 &doc_id,
                 Some(&token),
@@ -393,7 +394,7 @@ async fn put_object(
             tracing::error!(app_id = %token.app_id, "credential row missing at PUT completion");
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.put.reject",
                 &doc_id,
                 Some(&token),
@@ -409,7 +410,7 @@ async fn put_object(
     if content_length_exceeds(&headers, cap) {
         byte_reject_audit(
             &state,
-            &ip,
+            &ctx,
             "object.put.reject",
             &doc_id,
             Some(&token),
@@ -430,7 +431,7 @@ async fn put_object(
         Err(DeclaredRejection::Missing) => {
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.put.reject",
                 &doc_id,
                 Some(&token),
@@ -442,7 +443,7 @@ async fn put_object(
         Err(DeclaredRejection::Unsupported) => {
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.put.reject",
                 &doc_id,
                 Some(&token),
@@ -479,7 +480,7 @@ async fn put_object(
                         ObjectError::TooLarge => {
                             byte_reject_audit(
                                 &state,
-                                &ip,
+                                &ctx,
                                 "object.put.reject",
                                 &doc_id,
                                 Some(&token),
@@ -509,7 +510,7 @@ async fn put_object(
     if content_mismatches(declared, &head) {
         byte_reject_audit(
             &state,
-            &ip,
+            &ctx,
             "object.put.reject",
             &doc_id,
             Some(&token),
@@ -525,7 +526,7 @@ async fn put_object(
         Err(ObjectError::Empty) => {
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.put.reject",
                 &doc_id,
                 Some(&token),
@@ -545,7 +546,7 @@ async fn put_object(
     if digest_mismatches(token.sha256.as_deref(), &stored.sha256) {
         byte_reject_audit(
             &state,
-            &ip,
+            &ctx,
             "object.put.reject",
             &doc_id,
             Some(&token),
@@ -590,7 +591,8 @@ async fn put_object(
         subject_tag: Some(&token.subject_tag),
         action: "object.put",
         document_id: Some(&doc_id),
-        ip: Some(&ip),
+        ip: ctx.ip.as_deref(),
+        request_id: ctx.request_id.as_deref(),
         result: "ok",
         detail: None,
     };
@@ -599,7 +601,7 @@ async fn put_object(
             StoreError::DuplicateDocument => {
                 byte_reject_audit(
                     &state,
-                    &ip,
+                    &ctx,
                     "object.put.reject",
                     &doc_id,
                     Some(&token),

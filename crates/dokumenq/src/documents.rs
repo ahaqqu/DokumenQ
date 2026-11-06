@@ -64,7 +64,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::app_auth::{AppAction, AppIdentity, DocIdentity};
-use crate::audit::{audit, audit_best_effort};
+use crate::audit::{RequestCtx, audit, audit_best_effort};
 use crate::canonical::{normalize_subject_field, valid_canonical_field};
 use crate::error::{ApiError, uniform_404, uniform_not_found};
 use crate::http::AppState;
@@ -171,7 +171,7 @@ async fn get_document(
 ) -> Result<Response, ApiError> {
     let DocIdentity {
         credential,
-        ip,
+        ctx,
         doc_id,
         ..
     } = identity;
@@ -185,11 +185,11 @@ async fn get_document(
         None => {
             reject_row(
                 &state,
+                &ctx,
                 Some(&credential.app_id),
                 "document.get.reject",
                 None,
                 Some(&doc_id),
-                &ip,
                 "not_found",
             )
             .await;
@@ -203,11 +203,11 @@ async fn get_document(
     let subject_tag = audit_subject_tag(&state.signer, &record);
     if let Err(e) = audit(
         &state,
+        &ctx,
         Some(&credential.app_id),
         Some(&subject_tag),
         "document.get",
         Some(&record.id),
-        Some(&ip),
         "ok",
     )
     .await
@@ -228,15 +228,17 @@ async fn list_documents(
     identity: AppIdentity<DocumentListAction>,
     query: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let AppIdentity { credential, ip, .. } = identity;
+    let AppIdentity {
+        credential, ctx, ..
+    } = identity;
 
     let params = match query {
         Ok(Query(params)) => params,
         Err(_) => {
             return Err(bad_list_request(
                 &state,
+                &ctx,
                 &credential.app_id,
-                &ip,
                 "invalid query parameters",
             )
             .await);
@@ -252,8 +254,8 @@ async fn list_documents(
         Some(_) => {
             return Err(bad_list_request(
                 &state,
+                &ctx,
                 &credential.app_id,
-                &ip,
                 "collection is not acceptable",
             )
             .await);
@@ -268,7 +270,7 @@ async fn list_documents(
         Some(Some(s)) => Some(s),
         Some(None) => {
             return Err(
-                bad_list_request(&state, &credential.app_id, &ip, "subject is required").await,
+                bad_list_request(&state, &ctx, &credential.app_id, "subject is required").await,
             );
         }
     };
@@ -277,8 +279,8 @@ async fn list_documents(
     {
         return Err(bad_list_request(
             &state,
+            &ctx,
             &credential.app_id,
-            &ip,
             "since must be a unix timestamp",
         )
         .await);
@@ -289,8 +291,8 @@ async fn list_documents(
         Some(_) => {
             return Err(bad_list_request(
                 &state,
+                &ctx,
                 &credential.app_id,
-                &ip,
                 "limit must be between 1 and 200",
             )
             .await);
@@ -304,7 +306,7 @@ async fn list_documents(
             Some(after) => Some(after),
             None => {
                 return Err(
-                    bad_list_request(&state, &credential.app_id, &ip, "invalid cursor").await,
+                    bad_list_request(&state, &ctx, &credential.app_id, "invalid cursor").await,
                 );
             }
         },
@@ -339,11 +341,11 @@ async fn list_documents(
 
     audit_best_effort(
         &state,
+        &ctx,
         Some(&credential.app_id),
         subject_tag.as_deref(),
         "document.list",
         None,
-        Some(&ip),
         "ok",
     )
     .await;
@@ -367,7 +369,7 @@ async fn delete_document(
 ) -> Result<Response, ApiError> {
     let DocIdentity {
         credential,
-        ip,
+        ctx,
         doc_id,
         ..
     } = identity;
@@ -384,11 +386,11 @@ async fn delete_document(
         None => {
             reject_row(
                 &state,
+                &ctx,
                 Some(&credential.app_id),
                 "document.delete.reject",
                 None,
                 Some(&doc_id),
-                &ip,
                 "not_found",
             )
             .await;
@@ -409,7 +411,8 @@ async fn delete_document(
                 subject_tag: Some(&subject_tag),
                 action: "document.delete",
                 document_id: Some(&record.id),
-                ip: Some(&ip),
+                ip: ctx.ip.as_deref(),
+                request_id: ctx.request_id.as_deref(),
                 result: "ok",
                 detail: None,
             },
@@ -425,11 +428,11 @@ async fn delete_document(
         SoftDeleteOutcome::NotFound => {
             reject_row(
                 &state,
+                &ctx,
                 Some(&credential.app_id),
                 "document.delete.reject",
                 None,
                 Some(&doc_id),
-                &ip,
                 "not_found",
             )
             .await;
@@ -443,17 +446,17 @@ async fn delete_document(
 /// validation.
 async fn bad_list_request(
     state: &AppState,
+    ctx: &RequestCtx,
     app_id: &str,
-    ip: &str,
     message: &'static str,
 ) -> ApiError {
     reject_row(
         state,
+        ctx,
         Some(app_id),
         "document.list.reject",
         None,
         None,
-        ip,
         "bad_request",
     )
     .await;
@@ -468,20 +471,20 @@ async fn bad_list_request(
 /// (§5.5 A1 pattern).
 async fn reject_row(
     state: &AppState,
+    ctx: &RequestCtx,
     app_id: Option<&str>,
     action: &'static str,
     subject_tag: Option<&str>,
     doc_id: Option<&str>,
-    ip: &str,
     result: &str,
 ) {
     audit_best_effort(
         state,
+        ctx,
         app_id,
         subject_tag,
         action,
         doc_id.and_then(util::audit_bounded),
-        Some(ip),
         result,
     )
     .await;
