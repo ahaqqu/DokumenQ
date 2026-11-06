@@ -91,10 +91,10 @@ consults document state: unknown top-level paths answer axum's bare empty
 404, and a wrong method on `/v1/authorize` answers a bare 405. Internal admin
 endpoints add their own uniformity: a **non-loopback** peer gets the same bare
 empty 404 a route miss would — the token is never even compared, and no audit
-row is written (§5.8). One known exception: a wrong-method probe on
-`/v1/internal/admin/apps` still answers axum's default 405 to outsiders (the
-GC route got the family-wide fix first; registration follows in a separate
-ticket).
+row is written (§5.8). The same uniformity covers wrong-method probes on every
+internal admin route (they are routed through the shared method-gate builder):
+off-loopback they answer the bare empty 404, never axum's route-confirming 405;
+loopback keeps `405` + `Allow` as the operator's debugging hint.
 
 ---
 
@@ -403,7 +403,8 @@ Response `200`:
 
 Not rate-limited (§5.7 enumerates app-facing surfaces only). Wrong method:
 non-loopback answers the bare empty 404, loopback answers `405` +
-`Allow: POST` as the operator's debugging hint.
+`Allow: POST` as the operator's debugging hint (the internal-route
+method-gate shape, §1.3 — shared with registration).
 
 ```sh
 curl -X POST 'http://127.0.0.1:8080/v1/internal/admin/gc' -H 'Authorization: Bearer <ADMIN_TOKEN>'
@@ -449,7 +450,7 @@ Every typed error is a JSON body with a single `error` field:
 | 401 | Missing/invalid app or admin token | `missing app token` / `invalid app token` / `invalid admin token` |
 | 404 | Uniform not-found (§1.3) | `document not found` — body is byte-identical for every gated rejection and every route miss under `/v1/documents` and `/v1/o` |
 | 404 | Bare route-miss / non-loopback internal probe | empty body (never references document state) |
-| 405 | Wrong method | `Allow` header on loopback GC probes; axum defaults elsewhere |
+| 405 | Wrong method | `Allow` header on loopback internal-admin probes; axum defaults elsewhere |
 | 409 | Signed-PUT replay / duplicate doc_id | `document already exists` |
 | 413 | Over-cap upload | `size exceeds the upload cap` |
 | 415 | Unlisted Content-Type, or sniff mismatch | `unsupported media type` / `content does not match the declared type` |

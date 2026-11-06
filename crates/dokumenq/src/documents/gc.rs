@@ -400,25 +400,6 @@ async fn purge_candidate(
     Ok(outcome)
 }
 
-/// Wrong-method fallback for `/v1/internal/admin/gc` (R6-A4): a non-POST on
-/// the path must not leak route existence to unauthenticated outsiders, so a
-/// non-loopback peer gets the same empty route-miss 404 the POST gate gives
-/// it — axum's bare 405 would confirm the route is there. Loopback keeps the
-/// 405 (+ `Allow: POST`) as the local operator's debugging hint. No audit
-/// rows either way: a method probe is not a gated rejection (the POST gate
-/// only audits after the private-interface check, and a route miss writes no
-/// rows).
-///
-/// Family note (R6-A4): `/v1/internal/admin/apps` (`register_app`) shares
-/// this pre-existing 405-probe shape; only the GC route is fixed in this PR
-/// — the registration route gets the same treatment in a follow-up ticket.
-pub(crate) async fn wrong_method_fallback(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
-    if private_interface(&addr) {
-        return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "POST")]).into_response();
-    }
-    StatusCode::NOT_FOUND.into_response()
-}
-
 /// `POST /v1/internal/admin/gc` (§6 admin & ops, §5.8): the explicit sweep
 /// trigger. Same gate shape as app registration: non-loopback peers get the
 /// route-miss 404 (token never compared), then the admin bearer token.

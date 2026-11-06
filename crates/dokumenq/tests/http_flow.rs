@@ -104,14 +104,16 @@ async fn post(app: &Router, uri: &str, bearer: Option<&str>, body: &str) -> Resp
 }
 
 async fn get(app: &Router, uri: &str) -> Response {
+    get_with_bearer(app, uri, None).await
+}
+
+async fn get_with_bearer(app: &Router, uri: &str, bearer: Option<&str>) -> Response {
+    let mut builder = Request::builder().method("GET").uri(uri);
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
     app.clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(uri)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(builder.body(Body::empty()).unwrap())
         .await
         .unwrap()
 }
@@ -183,6 +185,50 @@ async fn internal_admin_endpoint_is_loopback_only() {
     // normally from a non-loopback peer (401, not 404).
     let res = post(&ta.app, "/v1/authorize", None, "{}").await;
     assert_eq!(res.status(), 401);
+}
+
+/// R6-A4 family fix (issue #14): a wrong-method probe on the registration
+/// route must not leak route existence to outsiders — a non-loopback GET
+/// answers the same empty route-miss 404 the POST gate gives non-loopback
+/// peers (never axum's route-confirming 405), while a loopback probe keeps
+/// the 405 + Allow hint for the operator debugging locally. No audit rows
+/// on either shape (mirrors the GC-route test in tests/admin_gc.rs).
+#[tokio::test]
+async fn registration_endpoint_rejects_wrong_methods_like_the_rest_of_the_surface() {
+    // Loopback: the operator's method hint survives.
+    let ta = setup().await;
+    let res = get_with_bearer(&ta.app, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
+    assert_eq!(res.status(), 405, "wrong method on a routed path");
+    assert_eq!(
+        res.headers()["allow"],
+        "POST",
+        "405 carries the allowed method (RFC 9110 §10.2.2)"
+    );
+    assert_eq!(
+        ta.store.audit_action_count("admin.reject").await.unwrap(),
+        0,
+        "a method probe is not a gated rejection"
+    );
+
+    // Non-loopback: the route-miss 404, token ignored, no rows, no body —
+    // indistinguishable from a missing route (§2.3 no-existence-leak style).
+    let ta = setup_with_peer("10.0.0.9:5000").await;
+    let res = get_with_bearer(&ta.app, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
+    assert_eq!(
+        res.status(),
+        404,
+        "wrong method off-loopback is a route miss"
+    );
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        bytes.is_empty(),
+        "the probe's 404 matches the POST gate's empty route-miss shape"
+    );
+    assert_eq!(
+        ta.store.audit_action_count("admin.reject").await.unwrap(),
+        0,
+        "no rows for probes"
+    );
 }
 
 #[tokio::test]
