@@ -131,6 +131,43 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// The app-scoped digest payload of a `409 document_exists` (issue #23,
+/// OQ-3(i) of docs/OFFLINE-SYNC.md): mirrors the 201 body's shape so a
+/// retrying client can compare the EXISTING object's digest against its own
+/// and reconcile — match = already-synced, mismatch = permanent conflict
+/// (same key, different bytes are never overwritten; the byte path stays
+/// create-only). Sourced from `documents` (DESIGN.md §3.2, the authoritative
+/// manifest row), disclosed to the row's own app only.
+#[derive(Debug, Clone)]
+pub struct DocumentExists {
+    pub doc_id: String,
+    pub size: i64,
+    pub sha256: String,
+    pub mime: String,
+}
+
+/// The signed-PUT replay conflict (§3.3 step 5): the same envelope
+/// [`ApiError::Conflict`] produces, optionally enriched with the existing
+/// object's [`DocumentExists`] payload under `error.existing`. A foreign
+/// app's replay passes `None` and answers the SAME bare envelope as before
+/// (§2.3: no cross-app existence or content oracle — the payload's
+/// app-scoping is by construction at the caller).
+pub fn document_exists_response(existing: Option<DocumentExists>) -> Response {
+    let mut error = json!({
+        "code": "document_exists",
+        "message": "document already exists",
+    });
+    if let Some(existing) = existing {
+        error["existing"] = json!({
+            "doc_id": existing.doc_id,
+            "size": existing.size,
+            "sha256": existing.sha256,
+            "mime": existing.mime,
+        });
+    }
+    (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response()
+}
+
 /// The one response every no-existence-leak gate rejection must produce
 /// (R-A2 of issue #5): unknown, foreign-app, and soft-deleted documents all
 /// map to this exact body — on the signed-URL byte path and on the

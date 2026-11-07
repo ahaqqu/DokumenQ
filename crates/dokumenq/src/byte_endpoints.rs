@@ -3,7 +3,12 @@
 //! bytes, and `OPTIONS` answers the §2.6 CORS preflight. Extracted from
 //! `http.rs` (R2-B2) as its own HTTP subdomain: it shares nothing with the
 //! app-token handlers beyond [`crate::http::AppState`] and carries its own
-//! response vocabulary — the uniform R-A2 404 and typed 413/415/409.
+//! response vocabulary — the uniform R-A2 404 and typed 413/415/409. The
+//! PUT stays create-only (DESIGN.md §6: "never a silent overwrite"); its
+//! `409 document_exists` carries the existing object's digest payload for
+//! the row's OWN app (issue #23, OQ-3(i) — the reconcile answer a lost
+//! response retries against), and the same bare envelope as before for a
+//! foreign app (§2.3).
 //!
 //! Browser contract (§2.6, amendment 1): `Accept-Ranges: bytes` with a
 //! single `Range` → `206` + `Content-Range` (multi-range → the full 200),
@@ -55,7 +60,7 @@ use crate::byte_contract::{
     ByteDocument, ByteRange, apply_byte_headers, if_none_match_matches, parse_range, preflight,
     resolve_byte_document,
 };
-use crate::error::{ApiError, uniform_not_found};
+use crate::error::{ApiError, DocumentExists, document_exists_response, uniform_not_found};
 use crate::http::AppState;
 use crate::manifest::{AuditEntry, NewDocument, StoreError, SubjectKind};
 use crate::rate_limit::gate_ip;
@@ -519,14 +524,17 @@ async fn put_object(
         return ApiError::Unavailable("service temporarily unavailable").into_response();
     }
 
-    // Replay guard: doc_ids are fresh ULIDs minted per authorize (§4.1), so
-    // a live-or-deleted row for the id means a replayed URL (the predicate
-    // mirrors the PK, R2-A1). Post-gate rejection — distinguishable only to
-    // the (legitimate) URL holder. Advisory: the PK is authoritative (see
-    // record_upload below), closing the concurrent interleaving this
-    // pre-check cannot.
-    match state.store.document_id_taken(&doc_id).await {
-        Ok(true) => {
+    // Replay guard: a live-or-deleted row for the id means a replayed URL
+    // or a client-bound key that already committed (§4.1 / issue #23
+    // OQ-3(i); the predicate mirrors the PK, R2-A1). Post-gate rejection —
+    // distinguishable only to the (legitimate) URL holder. Advisory: the PK
+    // is authoritative (see record_upload below), closing the concurrent
+    // interleaving this pre-check cannot. The 409 carries the existing
+    // object's digest payload for the row's OWN app (§3.3 step 5) so the
+    // retrying client can reconcile; a foreign app's replay answers the
+    // same bare conflict as before (§2.3).
+    match state.store.find_document_any_state(&doc_id).await {
+        Ok(Some(_)) => {
             let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
@@ -537,9 +545,9 @@ async fn put_object(
                 "conflict",
             )
             .await;
-            return ApiError::Conflict("document already exists").into_response();
+            return document_exists_conflict(&state, &token, &doc_id).await;
         }
-        Ok(false) => {}
+        Ok(None) => {}
         Err(e) => return ApiError::from(e).into_response(),
     }
 
@@ -825,7 +833,11 @@ async fn put_object(
                     "conflict",
                 )
                 .await;
-                ApiError::Conflict("document already exists").into_response()
+                // Same conflict the advisory pre-check reports (R2-A1) —
+                // including the OQ-3(i) digest payload (issue #23): the
+                // winner's row is exactly the "existing object" a losing
+                // retry reconciles against.
+                document_exists_conflict(&state, &token, &doc_id).await
             }
             // §2.3 A7: the commit-time quota re-check failed — the streamed
             // bytes stay an orphan object until GC reclaims them (§3.3); the
@@ -882,6 +894,32 @@ async fn put_object(
         })),
     )
         .into_response()
+}
+
+/// The §3.3 step-5 replay conflict with the OQ-3(i) digest payload (issue
+/// #23): the existing row's `{doc_id, size, sha256, mime}` — sourced from
+/// `documents` (DESIGN.md §3.2, the authoritative manifest row) — is
+/// disclosed only when the row belongs to the SIGNING app; a foreign
+/// replay answers the same bare envelope as before (§2.3: no cross-app
+/// existence or content oracle; the app-scoping is by construction here).
+/// The lookup is best-effort: the 409 outcome is already fixed by the
+/// guard, so a store fault degrades to the bare envelope instead of
+/// masking the conflict with a 500.
+async fn document_exists_conflict(state: &AppState, token: &UrlToken, doc_id: &str) -> Response {
+    let existing = match state.store.find_document_any_state(doc_id).await {
+        Ok(Some(row)) if row.app_id == token.app_id => Some(DocumentExists {
+            doc_id: doc_id.to_string(),
+            size: row.size,
+            sha256: row.sha256,
+            mime: row.mime,
+        }),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::error!(error = %e, "conflict payload lookup failed; answering bare 409");
+            None
+        }
+    };
+    document_exists_response(existing)
 }
 
 /// Extracts `filename=` from a Content-Disposition header value (quoted or
