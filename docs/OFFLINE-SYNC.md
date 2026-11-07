@@ -378,7 +378,12 @@ Transport failures are classified by *this* table, never by
 - **Oversize fails at enqueue**: `file.size > config.maxUploadBytes` →
   `failed{permanent: oversize}` before the blob is stored, with the limit
   surfaced in the UI. Whole-file PUT only in v1; chunked/resumable is gated on
-  a server-side chunk protocol (not in M1).
+  a server-side chunk protocol (not in M1). This is a deliberate deviation from
+  RumaQ#504's decision comment ("chunked upload with client-UUID idempotency
+  keys"): M1 has no chunk protocol, and a 10 MiB whole-file PUT over a flaky
+  link is retried from zero rather than resumed. Recorded here so the trade-off
+  is visible; if the owner wants resumability in v1, it becomes an M1.x item
+  alongside OQ-3(i), not an engine change.
 - **`413` split:** both over-cap and quota answer `413 payload_too_large`
   (API.md §7), so the **phase** is the discriminator — the cap is checked
   locally at enqueue, therefore any 413 at upload is aggregate quota. Quota is
