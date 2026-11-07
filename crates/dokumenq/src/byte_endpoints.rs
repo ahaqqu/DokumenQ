@@ -1,8 +1,22 @@
 //! Signed-URL byte endpoints (DESIGN.md §6): `GET /v1/o/{doc_id}` streams
-//! bytes, `PUT /v1/o/{doc_id}` receives bytes. Extracted from `http.rs`
-//! (R2-B2) as its own HTTP subdomain: it shares nothing with the app-token
-//! handlers beyond [`crate::http::AppState`] and carries its own response
-//! vocabulary — the uniform R-A2 404 and typed 413/415/409.
+//! bytes, `HEAD` answers headers under a get signature, `PUT` receives
+//! bytes, and `OPTIONS` answers the §2.6 CORS preflight. Extracted from
+//! `http.rs` (R2-B2) as its own HTTP subdomain: it shares nothing with the
+//! app-token handlers beyond [`crate::http::AppState`] and carries its own
+//! response vocabulary — the uniform R-A2 404 and typed 413/415/409.
+//!
+//! Browser contract (§2.6, amendment 1): `Accept-Ranges: bytes` with a
+//! single `Range` → `206` + `Content-Range` (multi-range → the full 200),
+//! unsatisfiable → `416` + `Content-Range: bytes */<size>`; a strong
+//! `ETag: "<sha256>"` with `If-None-Match` → `304` (content addressing
+//! makes the digest the identity); preflight is answered BEFORE signature
+//! verification (a preflight carries no signed method), bounded by the
+//! per-IP bucket, and writes no audit row. Every byte response carries the
+//! §2.6 hygiene set: `X-Content-Type-Options: nosniff`,
+//! `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy:
+//! cross-origin`, `Content-Security-Policy: default-src 'none'; sandbox`,
+//! `Cache-Control: private, no-store`. CORS echo applies only when the
+//! verified app's allowlist matches the request Origin (never `*`).
 //!
 //! R-A2 by construction (R2-B3): the parse-and-verify gate is the
 //! [`VerifiedByteToken`] extractor. Its rejection IS the uniform response —
@@ -60,7 +74,9 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
         .route(
             "/{doc_id}",
             get(get_object)
+                .head(head_object)
                 .put(put_object)
+                .options(preflight)
                 .fallback(gated_fallback)
                 .layer(DefaultBodyLimit::disable()),
         )
@@ -142,9 +158,11 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
         ctx.ip = Some(addr.ip().to_string());
 
         let expected = match parts.method {
-            HttpMethod::GET => Method::Get,
+            // §2.6: HEAD answers under a GET signature — the same method
+            // scope, headers only.
+            HttpMethod::GET | HttpMethod::HEAD => Method::Get,
             HttpMethod::PUT => Method::Put,
-            // Routing only admits GET/PUT; anything else fails closed.
+            // Routing only admits GET/HEAD/PUT; anything else fails closed.
             _ => return Err(uniform_not_found()),
         };
         byte_gate(
@@ -203,7 +221,9 @@ fn reject_action(method: Method) -> &'static str {
 /// Audit row for a byte-endpoint rejection (§5.5). Presented app_id /
 /// subject_tag / doc_id are attacker-controlled there, so they pass through
 /// [`util::audit_bounded`] — unfit values are simply omitted from the row,
-/// the action/node/IP/result always remain.
+/// the action/node/IP/result always remain. Signed-PUT rejections double as
+/// the §7.5 upload-reject counters (reason labels in the fixed
+/// [`crate::metrics::Metrics`] set; unknown labels fold into `other`).
 async fn byte_reject_audit(
     state: &AppState,
     ctx: &RequestCtx,
@@ -212,6 +232,9 @@ async fn byte_reject_audit(
     token: Option<&UrlToken>,
     result: &'static str,
 ) {
+    if action == "object.put.reject" {
+        state.metrics.upload_rejected(result);
+    }
     audit_best_effort(
         state,
         ctx,
@@ -228,13 +251,249 @@ async fn byte_reject_audit(
     .await;
 }
 
-/// `GET /v1/o/{doc_id}?m=get&e=…&a=…&u=…&d=…&mac=…` (§6): stream bytes.
-/// Disposition honored (inline vs attachment); `Cache-Control: private,
-/// no-store`; audited.
+// ---------------------------------------------------------------------------
+// §2.6 browser transfer contract: CORS echo, hygiene headers, Range, ETag
+// ---------------------------------------------------------------------------
+
+/// The §2.6 hygiene set on every byte response (nosniff, no-referrer, CORP,
+/// sandbox CSP, private no-store). `Range`-shaping headers are added by the
+/// handlers.
+const BYTE_HYGIENE: [(&str, &str); 5] = [
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+    ("cross-origin-resource-policy", "cross-origin"),
+    ("content-security-policy", "default-src 'none'; sandbox"),
+    ("cache-control", "private, no-store"),
+];
+
+/// Applies the hygiene set (and the §2.6 CORS echo when the request carried
+/// a matched Origin) onto a byte response. `allow_origins` is the verified
+/// app's allowlist — the echo names the MATCHED entry, never `*` (§2.6).
+fn apply_byte_headers(response: &mut Response, origin: Option<&str>, allowlist: &[String]) {
+    let headers = response.headers_mut();
+    for (name, value) in BYTE_HYGIENE {
+        if let Ok(value) = value.parse::<axum::http::HeaderValue>() {
+            headers.insert(axum::http::HeaderName::from_static(name), value);
+        }
+    }
+    let Some(origin) = origin else {
+        return;
+    };
+    let Some(matched) = crate::cors::match_origin(origin, allowlist) else {
+        return;
+    };
+    if let Ok(value) = matched.parse::<axum::http::HeaderValue>() {
+        headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.append(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Origin"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        axum::http::HeaderValue::from_static(
+            "content-disposition, content-length, etag, x-request-id",
+        ),
+    );
+}
+
+/// Resolves the CORS echo inputs for a verified byte request: the request's
+/// Origin header and the signing app's allowlist (`None` = unknown app —
+/// corrupt state, treated as an empty allowlist).
+async fn cors_inputs(
+    state: &AppState,
+    headers: &HeaderMap,
+    app_id: &str,
+) -> (Option<String>, Vec<String>) {
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let allowlist = state
+        .store
+        .find_app_allowed_origins(app_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    (origin, allowlist)
+}
+
+/// The §2.6 CORS preflight: `OPTIONS /v1/o/{doc_id}` is answered BEFORE
+/// signature verification (a preflight carries no signed method), bounded
+/// by the per-IP bucket, and writes NO audit row. The allowlist is looked
+/// up from the URL's `a=` app id — the request is unsigned, so nothing here
+/// authorizes anything: a preflight that echoes a matched origin still
+/// faces the signature gate on the actual request. No `Access-Control-
+/// Allow-Credentials`: the signed URL IS the credential (§2.6).
+async fn preflight(
+    State(state): State<Arc<AppState>>,
+    _limit: ByteIpLimit,
+    Path(doc_id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let _ = doc_id; // the preflight authorizes nothing; the id is never read
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers_mut = response.headers_mut();
+    headers_mut.append(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Origin"),
+    );
+    let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return response;
+    };
+    // The app id from the (unsigned) query — bounded through the same
+    // canonical-field policy before it reaches a manifest lookup.
+    let app_id = query
+        .as_deref()
+        .and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == "a").then_some(v)
+            })
+        })
+        .and_then(percent_decode_query)
+        .and_then(|a| util::audit_bounded(&a).map(str::to_owned));
+    let Some(app_id) = app_id else {
+        return response;
+    };
+    let allowlist = state
+        .store
+        .find_app_allowed_origins(&app_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let Some(matched) = crate::cors::match_origin(origin, &allowlist) else {
+        // No entry matched: no CORS headers → the browser blocks the actual
+        // request. The preflight itself still answers 204 (§2.6 contract).
+        return response;
+    };
+    let headers_mut = response.headers_mut();
+    for (name, value) in [
+        (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, matched),
+        (
+            axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+            "GET, PUT, HEAD, OPTIONS",
+        ),
+        (
+            axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "content-type, content-disposition",
+        ),
+        (
+            axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "content-disposition, content-length, etag, x-request-id",
+        ),
+        (axum::http::header::ACCESS_CONTROL_MAX_AGE, "600"),
+    ] {
+        if let Ok(value) = value.parse::<axum::http::HeaderValue>() {
+            headers_mut.insert(name, value);
+        }
+    }
+    response
+}
+
+/// Percent-decodes a query value leniently (the preflight's `a=` is
+/// unsigned; an undecodable value simply matches nothing).
+fn percent_decode_query(value: &str) -> Option<String> {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8()
+        .ok()
+        .map(|c| c.into_owned())
+}
+
+/// One parsed single-byte-range (§2.6: "a single `Range` → 206"; multi-range
+/// is answered with the full 200).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRange {
+    /// Inclusive (start, end) clamped to the object size.
+    Single(u64, u64),
+    /// Syntactically valid but outside the object → 416.
+    Unsatisfiable,
+    /// Malformed or multi-range → ignore the header, serve the full 200
+    /// (RFC 9110 §14.2: an invalid Range is ignored, not an error).
+    Ignore,
+}
+
+/// Parses a `Range` header against an object of `size` bytes (§2.6).
+/// Supported: `bytes=start-end`, `bytes=start-`, `bytes=-suffix`. A comma
+/// (multi-range) or any malformed shape is [`ByteRange::Ignore`].
+fn parse_range(header: &str, size: u64) -> ByteRange {
+    let header = header.trim();
+    let Some(spec) = header.strip_prefix("bytes=") else {
+        return ByteRange::Ignore;
+    };
+    // Multi-range: one range only, per §2.6 (the full 200 otherwise).
+    if spec.contains(',') {
+        return ByteRange::Ignore;
+    }
+    let spec = spec.trim();
+    if let Some((start_raw, end_raw)) = spec.split_once('-') {
+        let start_raw = start_raw.trim();
+        let end_raw = end_raw.trim();
+        if start_raw.is_empty() {
+            // Suffix form: last N bytes.
+            let Ok(n) = end_raw.parse::<u64>() else {
+                return ByteRange::Ignore;
+            };
+            if n == 0 || size == 0 {
+                return ByteRange::Unsatisfiable;
+            }
+            let start = size.saturating_sub(n);
+            return ByteRange::Single(start, size - 1);
+        }
+        let Ok(start) = start_raw.parse::<u64>() else {
+            return ByteRange::Ignore;
+        };
+        if start >= size {
+            return ByteRange::Unsatisfiable;
+        }
+        let end = match end_raw.parse::<u64>() {
+            Ok(end) if end >= start => end.min(size - 1),
+            Ok(_) => return ByteRange::Ignore, // end < start: malformed
+            Err(_) => size - 1,                // open form: bytes=start-
+        };
+        ByteRange::Single(start, end)
+    } else {
+        ByteRange::Ignore
+    }
+}
+
+/// Strong ETag (§2.6): the sha256 IS the identity — content addressing makes
+/// the digest the version tag for free.
+fn etag_value(sha256: &str) -> String {
+    format!("\"{sha256}\"")
+}
+
+/// Evaluates `If-None-Match` against the object's ETag (§2.6: 304 on
+/// match). Handles `*`, comma lists, and `W/` weak prefixes (compared
+/// weakly — our tags are always strong, so a weak marker never matches a
+/// different digest).
+fn if_none_match_matches(header: &str, etag: &str) -> bool {
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        if candidate == "*" {
+            return true;
+        }
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+        candidate == etag
+    })
+}
+
+/// `GET /v1/o/{doc_id}?…` (§6, §2.6): stream bytes. Range (single → 206,
+/// multi/invalid → 200 full, unsatisfiable → 416), strong ETag +
+/// `If-None-Match` → 304, the §2.6 hygiene set, and the CORS echo for a
+/// matched Origin. Disposition honored (inline vs attachment); audited
+/// fail-closed before any byte leaves the node.
 async fn get_object(
     State(state): State<Arc<AppState>>,
     _limit: ByteIpLimit,
     VerifiedByteToken { token, doc_id, ctx }: VerifiedByteToken,
+    headers: HeaderMap,
 ) -> Response {
     // App-scoped, live-only lookup (§5.2, §2.3): missing, foreign, or
     // soft-deleted documents all map to the uniform response.
@@ -258,10 +517,11 @@ async fn get_object(
     // Object presence and size sanity before any bytes or audit rows: a
     // manifest row whose bytes vanished is a corruption signal (§3.1 free
     // integrity checks), not a 404.
-    let (file, len) = match state.objects.open(&doc.sha256).await {
+    let (mut file, len) = match state.objects.open(&doc.sha256).await {
         Ok(found) => found,
         Err(ObjectError::Missing) => {
             tracing::error!(doc_id, sha256 = %doc.sha256, "object missing for live document");
+            state.metrics.object_missing();
             byte_reject_audit(
                 &state,
                 &ctx,
@@ -314,26 +574,214 @@ async fn get_object(
         return ApiError::Unavailable("service temporarily unavailable").into_response();
     }
 
-    // Stream from disk — never fully buffered (§2.4). Disposition per the
-    // signed `d` parameter (§6), always with a sanitized basename (§5.3).
+    let (origin, allowlist) = cors_inputs(&state, &headers, &token.app_id).await;
+    let etag = etag_value(&doc.sha256);
+
+    // §2.6: If-None-Match is evaluated before Range — a match is a 304 with
+    // the metadata set and no body.
+    if let Some(inm) = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && if_none_match_matches(inm, &etag)
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, etag.parse().unwrap());
+        apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+        return response;
+    }
+
+    // §2.6: single Range → 206 + Content-Range; unsatisfiable → 416 +
+    // `Content-Range: bytes */<size>`; malformed or multi-range → the full
+    // 200 (RFC 9110 §14.2).
+    let range = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|header| parse_range(header, len))
+        .unwrap_or(ByteRange::Ignore);
+
+    // Disposition per the signed `d` parameter (§6), always with a
+    // sanitized basename (§5.3).
     let filename = util::sanitize_filename(&doc.filename);
     let disposition = match token.disposition {
         Disposition::Inline => format!("inline; filename=\"{filename}\""),
         Disposition::Attachment => format!("attachment; filename=\"{filename}\""),
     };
-    let stream = tokio_util::io::ReaderStream::new(file);
-    (
+
+    match range {
+        ByteRange::Single(start, end) => {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            let slice_len = end - start + 1;
+            if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
+                tracing::error!(doc_id, error = %e, "range seek failed");
+                return ApiError::Internal("internal error".into()).into_response();
+            }
+            state.metrics.bytes_out(slice_len);
+            let stream = tokio_util::io::ReaderStream::new(file.take(slice_len));
+            let mut response = (
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    ("content-type", doc.mime.as_str()),
+                    ("content-length", slice_len.to_string().as_str()),
+                    (
+                        "content-range",
+                        format!("bytes {start}-{end}/{len}").as_str(),
+                    ),
+                    ("accept-ranges", "bytes"),
+                    ("etag", etag.as_str()),
+                    ("content-disposition", disposition.as_str()),
+                ],
+                Body::from_stream(stream),
+            )
+                .into_response();
+            apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+            response
+        }
+        ByteRange::Unsatisfiable => {
+            let mut response = (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [
+                    ("content-range", format!("bytes */{len}").as_str()),
+                    ("accept-ranges", "bytes"),
+                    ("etag", etag.as_str()),
+                ],
+            )
+                .into_response();
+            apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+            response
+        }
+        ByteRange::Ignore => {
+            // Stream from disk — never fully buffered (§2.4).
+            state.metrics.bytes_out(len);
+            let stream = tokio_util::io::ReaderStream::new(file);
+            let mut response = (
+                StatusCode::OK,
+                [
+                    ("content-type", doc.mime.as_str()),
+                    ("content-length", len.to_string().as_str()),
+                    ("accept-ranges", "bytes"),
+                    ("etag", etag.as_str()),
+                    ("content-disposition", disposition.as_str()),
+                ],
+                Body::from_stream(stream),
+            )
+                .into_response();
+            apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+            response
+        }
+    }
+}
+
+/// `HEAD /v1/o/{doc_id}?…` (§6): headers only, under a get signature — the
+/// same gate, metadata set, ETag/`If-None-Match` and hygiene as GET, no
+/// body, audited as `object.head` (§6).
+async fn head_object(
+    State(state): State<Arc<AppState>>,
+    _limit: ByteIpLimit,
+    VerifiedByteToken { token, doc_id, ctx }: VerifiedByteToken,
+    headers: HeaderMap,
+) -> Response {
+    let doc = match state.store.find_live_document(&token.app_id, &doc_id).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => {
+            byte_reject_audit(
+                &state,
+                &ctx,
+                "object.head.reject",
+                &doc_id,
+                Some(&token),
+                "not_found",
+            )
+            .await;
+            return uniform_not_found();
+        }
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    // HEAD never serves bytes; the §3.1 sanity check still guards the
+    // metadata it reports (a wrong size would lie in Content-Length).
+    let (_, len) = match state.objects.open(&doc.sha256).await {
+        Ok(found) => found,
+        Err(ObjectError::Missing) => {
+            tracing::error!(doc_id, sha256 = %doc.sha256, "object missing for live document");
+            state.metrics.object_missing();
+            byte_reject_audit(
+                &state,
+                &ctx,
+                "object.head.reject",
+                &doc_id,
+                Some(&token),
+                "object_missing",
+            )
+            .await;
+            return ApiError::Internal("object missing".into()).into_response();
+        }
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    if len != doc.size.unsigned_abs() {
+        tracing::error!(doc_id, "object size mismatch");
+        byte_reject_audit(
+            &state,
+            &ctx,
+            "object.head.reject",
+            &doc_id,
+            Some(&token),
+            "object_corrupt",
+        )
+        .await;
+        return ApiError::Internal("object corrupt".into()).into_response();
+    }
+
+    if let Err(e) = audit(
+        &state,
+        &ctx,
+        Some(&token.app_id),
+        Some(&token.subject_tag),
+        "object.head",
+        Some(&doc_id),
+        "ok",
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "byte HEAD audit write failed; failing closed (§5.5)");
+        return ApiError::Unavailable("service temporarily unavailable").into_response();
+    }
+
+    let (origin, allowlist) = cors_inputs(&state, &headers, &token.app_id).await;
+    let etag = etag_value(&doc.sha256);
+    let filename = util::sanitize_filename(&doc.filename);
+    let disposition = match token.disposition {
+        Disposition::Inline => format!("inline; filename=\"{filename}\""),
+        Disposition::Attachment => format!("attachment; filename=\"{filename}\""),
+    };
+
+    // §2.6: HEAD answers the same conditional GET semantics.
+    if let Some(inm) = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && if_none_match_matches(inm, &etag)
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, etag.parse().unwrap());
+        apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+        return response;
+    }
+
+    let mut response = (
         StatusCode::OK,
         [
             ("content-type", doc.mime.as_str()),
             ("content-length", len.to_string().as_str()),
-            ("cache-control", "private, no-store"),
+            ("accept-ranges", "bytes"),
+            ("etag", etag.as_str()),
             ("content-disposition", disposition.as_str()),
-            ("x-content-type-options", "nosniff"),
         ],
-        Body::from_stream(stream),
     )
-        .into_response()
+        .into_response();
+    apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+    response
 }
 
 /// `PUT /v1/o/{doc_id}?m=put&e=…&a=…&u=…&mac=…` (§6): receive bytes.
@@ -359,6 +807,24 @@ async fn put_object(
         return ApiError::TooManyRequests(retry_after).into_response();
     }
 
+    // §7.3/§7.5: above the disk watermark the upload is refused before any
+    // manifest/object work — a full disk is a clean 503 with its audit row,
+    // not a half-written object and a 500 storm. The lease minted at
+    // authorize is simply left to expire (GC reaps it, §3.2).
+    if state.disk.exceeded() {
+        let _ = state.store.release_reservation(&doc_id).await;
+        byte_reject_audit(
+            &state,
+            &ctx,
+            "object.put.reject",
+            &doc_id,
+            Some(&token),
+            "disk_over_watermark",
+        )
+        .await;
+        return ApiError::Unavailable("service temporarily unavailable").into_response();
+    }
+
     // Replay guard: doc_ids are fresh ULIDs minted per authorize (§4.1), so
     // a live-or-deleted row for the id means a replayed URL (the predicate
     // mirrors the PK, R2-A1). Post-gate rejection — distinguishable only to
@@ -367,6 +833,7 @@ async fn put_object(
     // pre-check cannot.
     match state.store.document_id_taken(&doc_id).await {
         Ok(true) => {
+            let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
                 &ctx,
@@ -392,6 +859,7 @@ async fn put_object(
         Ok(UploadCap::Ok(cap)) => cap,
         Ok(UploadCap::AppUnknown) => {
             tracing::error!(app_id = %token.app_id, "credential row missing at PUT completion");
+            let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
                 &ctx,
@@ -411,6 +879,7 @@ async fn put_object(
     // without one, so a signature-valid URL lacking the descriptor is
     // malformed for this surface and fails closed (uniform 404).
     let (Some(declared_size), Some(signed_mime)) = (token.size, token.mime.as_deref()) else {
+        let _ = state.store.release_reservation(&doc_id).await;
         byte_reject_audit(
             &state,
             &ctx,
@@ -427,6 +896,7 @@ async fn put_object(
     // the per-object cap first (413), then the signed descriptor (§2.6: a
     // body whose length differs from z is rejected, 415).
     if content_length_exceeds(&headers, cap) {
+        let _ = state.store.release_reservation(&doc_id).await;
         byte_reject_audit(
             &state,
             &ctx,
@@ -443,6 +913,7 @@ async fn put_object(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
     if declared_length.is_some_and(|cl| cl != declared_size) {
+        let _ = state.store.release_reservation(&doc_id).await;
         byte_reject_audit(
             &state,
             &ctx,
@@ -464,6 +935,7 @@ async fn put_object(
         Ok(resolved) => resolved,
         Err(_) => {
             tracing::error!(mime = %signed_mime, "signed mime failed classification");
+            let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
                 &ctx,
@@ -483,6 +955,7 @@ async fn put_object(
     let mut writer = match state.objects.writer(cap).await {
         Ok(writer) => writer,
         Err(e) => {
+            let _ = state.store.release_reservation(&doc_id).await;
             tracing::error!(error = %e, "object writer creation failed");
             return ApiError::from(e).into_response();
         }
@@ -501,6 +974,7 @@ async fn put_object(
                 if let Err(e) = writer.write(data).await {
                     return match e {
                         ObjectError::TooLarge => {
+                            let _ = state.store.release_reservation(&doc_id).await;
                             byte_reject_audit(
                                 &state,
                                 &ctx,
@@ -513,6 +987,7 @@ async fn put_object(
                             ApiError::PayloadTooLarge("size exceeds the upload cap").into_response()
                         }
                         other => {
+                            let _ = state.store.release_reservation(&doc_id).await;
                             tracing::error!(error = %other, "object write failed");
                             ApiError::from(other).into_response()
                         }
@@ -520,6 +995,7 @@ async fn put_object(
                 }
             }
             Some(Err(e)) => {
+                let _ = state.store.release_reservation(&doc_id).await;
                 tracing::warn!(error = %e, "request body error mid-upload");
                 return ApiError::BadRequest("upload body was unreadable".into()).into_response();
             }
@@ -531,6 +1007,7 @@ async fn put_object(
     // never override. Checked before publish so nothing is written to the
     // object store for a rejected upload.
     if content_mismatches(declared, &head) {
+        let _ = state.store.release_reservation(&doc_id).await;
         byte_reject_audit(
             &state,
             &ctx,
@@ -547,6 +1024,7 @@ async fn put_object(
     let stored = match writer.finish().await {
         Ok(stored) => stored,
         Err(ObjectError::Empty) => {
+            let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
                 &ctx,
@@ -570,6 +1048,7 @@ async fn put_object(
     // the descriptor failure (the §2.6 contract) is the answer, and nothing
     // manifested either way.
     if stored.size != declared_size {
+        let _ = state.store.release_reservation(&doc_id).await;
         byte_reject_audit(
             &state,
             &ctx,
@@ -586,6 +1065,7 @@ async fn put_object(
     // §6 upload descriptor `sha256?`: verify the computed digest against
     // the app-declared one (carried in the signed `s=` parameter).
     if digest_mismatches(token.sha256.as_deref(), &stored.sha256) {
+        let _ = state.store.release_reservation(&doc_id).await;
         byte_reject_audit(
             &state,
             &ctx,
@@ -641,6 +1121,7 @@ async fn put_object(
     if let Err(e) = state.store.record_upload(new_doc, audit_entry).await {
         return match e {
             StoreError::DuplicateDocument => {
+                let _ = state.store.release_reservation(&doc_id).await;
                 byte_reject_audit(
                     &state,
                     &ctx,
@@ -652,12 +1133,50 @@ async fn put_object(
                 .await;
                 ApiError::Conflict("document already exists").into_response()
             }
+            // §2.3 A7: the commit-time quota re-check failed — the streamed
+            // bytes stay an orphan object until GC reclaims them (§3.3); the
+            // answer is the uniform 413 with its reject row. The record_upload
+            // rollback also rolled back the lease settle; the lease itself
+            // stays released-by-GC (expired rows are reaped), and a live
+            // re-serve of the URL is a typed 409 via the advisory pre-check.
+            StoreError::QuotaExceeded => {
+                let _ = state.store.release_reservation(&doc_id).await;
+                byte_reject_audit(
+                    &state,
+                    &ctx,
+                    "object.put.reject",
+                    &doc_id,
+                    Some(&token),
+                    "quota_exceeded",
+                )
+                .await;
+                ApiError::PayloadTooLarge("quota exceeded").into_response()
+            }
+            StoreError::AppUnknown => {
+                let _ = state.store.release_reservation(&doc_id).await;
+                byte_reject_audit(
+                    &state,
+                    &ctx,
+                    "object.put.reject",
+                    &doc_id,
+                    Some(&token),
+                    "app_unknown",
+                )
+                .await;
+                ApiError::Unavailable("service temporarily unavailable").into_response()
+            }
             other => {
+                let _ = state.store.release_reservation(&doc_id).await;
                 tracing::error!(error = %other, "upload manifest write failed");
                 ApiError::from(other).into_response()
             }
         };
     }
+
+    // §7.5: the signed PUT moved its body in — counted where the exact size
+    // is known (the stored object), never from a Content-Length claim.
+    state.metrics.bytes_in(stored.size);
+    state.metrics.upload_ok();
 
     (
         StatusCode::CREATED,

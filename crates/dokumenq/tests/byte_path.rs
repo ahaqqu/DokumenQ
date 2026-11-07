@@ -76,13 +76,18 @@ async fn setup() -> TestApp {
     let objects = ObjectStore::new(&data_root);
     let limiter = Arc::new(RateLimiter::new(config.rate_limits));
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(b"synthetic-admin-token-0123456789abcdef".to_vec())
             .unwrap(),
         objects: objects.clone(),
         limiter,
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
     let app = public_router(state.clone()).layer(MockConnectInfo(
         "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
@@ -1328,4 +1333,347 @@ async fn signed_put_works_for_encoded_collections_and_declared_shas() {
         row.0, "vault #1 & notes",
         "signed collection survives the wire"
     );
+}
+
+// ---------------------------------------------------------------------------
+// §2.6 browser transfer contract: HEAD, CORS preflight, Range, ETag
+// ---------------------------------------------------------------------------
+
+/// Registers an app with a §2.6 CORS allowlist through the real endpoint.
+async fn register_app_with_origins(ta: &TestApp, origins: &[&str]) -> (String, String) {
+    let res = post_json(
+        ta,
+        "/v1/internal/admin/apps",
+        Some(ADMIN_TOKEN),
+        &json!({ "allowed_origins": origins }),
+    )
+    .await;
+    assert_eq!(res.status(), 201, "registration must succeed");
+    let body = body_json(res).await;
+    (
+        body["app_id"].as_str().unwrap().to_string(),
+        body["secret"].as_str().unwrap().to_string(),
+    )
+}
+
+/// A GET-signed URL for a seeded document.
+async fn signed_get_url(ta: &TestApp, secret: &str, doc_id: &str) -> String {
+    let res = post_json(
+        ta,
+        "/v1/authorize",
+        Some(secret),
+        &json!({"method": "get", "doc_id": doc_id, "subject": "household:9"}),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    body_json(res).await["url"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn signed_head_answers_headers_under_a_get_signature() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    let payload = b"head-only bytes".to_vec();
+    seed_document(&ta, &app_id, "doc-head", &payload, "head.pdf").await;
+    let url = signed_get_url(&ta, &secret, "doc-head").await;
+
+    let res = request_bytes(&ta, "HEAD", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(
+        res.status(),
+        200,
+        "§2.6: HEAD answers under a get signature"
+    );
+    let headers = res.headers().clone();
+    assert_eq!(body_bytes(res).await, Vec::<u8>::new(), "HEAD has no body");
+    assert_eq!(
+        headers.get("content-length").unwrap(),
+        &payload.len().to_string()
+    );
+    assert_eq!(
+        headers.get("content-disposition").unwrap(),
+        HeaderValue::from_static("attachment; filename=\"head.pdf\"")
+    );
+    assert_eq!(
+        headers.get("x-content-type-options").unwrap(),
+        HeaderValue::from_static("nosniff"),
+        "the §2.6 hygiene set rides on HEAD too"
+    );
+    assert_eq!(
+        headers.get("etag").unwrap(),
+        &HeaderValue::from_str(&format!("\"{}\"", util::sha256_hex(&payload))).unwrap()
+    );
+
+    // §6: the HEAD operation is audited as `object.head`.
+    let row: (String,) = sqlx::query_as(
+        "SELECT result FROM audit_log WHERE action = 'object.head' AND document_id = 'doc-head'",
+    )
+    .fetch_one(ta.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.0, "ok");
+
+    // A PUT signature must NOT answer HEAD (method-scoped, §5.2).
+    let (put_url, _doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(&ta, "HEAD", &byte_uri(&put_url), &[], Vec::new()).await;
+    // 404 with the body stripped (HEAD responses never carry one) — the
+    // status is the contract; the body shape is pinned by the GET tests.
+    assert_eq!(res.status(), 404);
+    assert_eq!(body_bytes(res).await, Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn preflight_answers_before_the_signature_gate() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app_with_origins(&ta, &["https://app.example"]).await;
+    seed_document(&ta, &_app_id, "doc-preflight", b"cors bytes", "c.pdf").await;
+    let url = signed_get_url(&ta, &secret, "doc-preflight").await;
+    let uri = byte_uri(&url);
+
+    // A preflight carries NO signature: it is answered before the gate (§6).
+    // The `a=` app id from the query names the allowlist.
+    let res = request_bytes(
+        &ta,
+        "OPTIONS",
+        &uri,
+        &[("origin", "https://app.example")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 204);
+    let headers = res.headers().clone();
+    assert_eq!(
+        headers.get("access-control-allow-origin").unwrap(),
+        HeaderValue::from_static("https://app.example"),
+        "the MATCHED origin is echoed, never *"
+    );
+    assert_eq!(
+        headers.get("access-control-allow-methods").unwrap(),
+        HeaderValue::from_static("GET, PUT, HEAD, OPTIONS")
+    );
+    assert_eq!(
+        headers.get("access-control-allow-headers").unwrap(),
+        HeaderValue::from_static("content-type, content-disposition")
+    );
+    assert_eq!(
+        headers.get("access-control-max-age").unwrap(),
+        HeaderValue::from_static("600")
+    );
+    assert!(
+        headers.get("access-control-allow-credentials").is_none(),
+        "no credentials: the signed URL IS the credential (§2.6)"
+    );
+
+    // A foreign origin matches nothing → no CORS headers (the browser does
+    // the blocking); the preflight itself still answers 204.
+    let res = request_bytes(
+        &ta,
+        "OPTIONS",
+        &uri,
+        &[("origin", "https://evil.example")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 204);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+
+    // No Origin header → nothing to echo.
+    let res = request_bytes(&ta, "OPTIONS", &uri, &[], Vec::new()).await;
+    assert_eq!(res.status(), 204);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+
+    // The preflight writes NO audit rows (§6) — the rows present are the
+    // setup's (register + mint + seed); the three preflights above add none.
+    let rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.0, 3,
+        "a preflight (and its unsigned probe) is not audited"
+    );
+}
+
+#[tokio::test]
+async fn matched_origins_echo_on_byte_responses() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app_with_origins(&ta, &["https://app.example"]).await;
+    seed_document(&ta, &app_id, "doc-echo", b"echo bytes", "e.bin").await;
+    let url = signed_get_url(&ta, &secret, "doc-echo").await;
+
+    // GET with a matched Origin → the echo + Vary + expose list.
+    let res = request_bytes(
+        &ta,
+        "GET",
+        &byte_uri(&url),
+        &[("origin", "https://app.example")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let headers = res.headers().clone();
+    assert_eq!(
+        headers.get("access-control-allow-origin").unwrap(),
+        HeaderValue::from_static("https://app.example")
+    );
+    assert_eq!(
+        headers.get("vary").unwrap(),
+        HeaderValue::from_static("Origin"),
+        "caches must key on Origin (§2.6)"
+    );
+    assert_eq!(
+        headers.get("access-control-expose-headers").unwrap(),
+        HeaderValue::from_static("content-disposition, content-length, etag, x-request-id")
+    );
+
+    // Foreign origin → no echo, bytes still serve (CORS is browser-side).
+    let res = request_bytes(
+        &ta,
+        "GET",
+        &byte_uri(&url),
+        &[("origin", "https://evil.example")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+
+    // No Origin → no echo (server-side Mode A consumers see nothing).
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn range_requests_serve_206_416_and_full_200_shapes() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    let payload: Vec<u8> = (0u8..=99).collect(); // 100 bytes, positions == values
+    seed_document(&ta, &app_id, "doc-range", &payload, "range.bin").await;
+    let url = signed_get_url(&ta, &secret, "doc-range").await;
+    let uri = byte_uri(&url);
+
+    // Single closed range → 206 + Content-Range + the exact slice.
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=10-19")], Vec::new()).await;
+    assert_eq!(res.status(), 206);
+    let headers = res.headers().clone();
+    assert_eq!(body_bytes(res).await, payload[10..20].to_vec());
+    assert_eq!(
+        headers.get("content-range").unwrap(),
+        HeaderValue::from_static("bytes 10-19/100")
+    );
+    assert_eq!(headers.get("content-length").unwrap(), "10");
+    assert_eq!(
+        headers.get("accept-ranges").unwrap(),
+        HeaderValue::from_static("bytes")
+    );
+
+    // Open-ended range.
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=90-")], Vec::new()).await;
+    assert_eq!(res.status(), 206);
+    let headers = res.headers().clone();
+    assert_eq!(body_bytes(res).await, payload[90..].to_vec());
+    assert_eq!(
+        headers.get("content-range").unwrap(),
+        &HeaderValue::from_static("bytes 90-99/100")
+    );
+
+    // Suffix range: the last N bytes.
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=-7")], Vec::new()).await;
+    assert_eq!(res.status(), 206);
+    assert_eq!(body_bytes(res).await, payload[93..].to_vec());
+
+    // End past the object clamps to the last byte.
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=95-500")], Vec::new()).await;
+    assert_eq!(res.status(), 206);
+    assert_eq!(body_bytes(res).await, payload[95..].to_vec());
+
+    // Unsatisfiable → 416 + `Content-Range: bytes */<size>` (§2.6).
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=100-")], Vec::new()).await;
+    assert_eq!(res.status(), 416);
+    assert_eq!(
+        res.headers().get("content-range").unwrap(),
+        &HeaderValue::from_static("bytes */100")
+    );
+
+    // Multi-range → the full 200 (§2.6 pins single-range support).
+    let res = request_bytes(
+        &ta,
+        "GET",
+        &uri,
+        &[("range", "bytes=0-1,10-11")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(body_bytes(res).await, payload);
+
+    // Malformed → ignored → the full 200 (RFC 9110 §14.2).
+    for bad in ["bytes=abc", "items=0-1", "bytes=20-10", "bytes="] {
+        let res = request_bytes(&ta, "GET", &uri, &[("range", bad)], Vec::new()).await;
+        assert_eq!(res.status(), 200, "{bad} must be ignored");
+        assert_eq!(body_bytes(res).await, payload);
+    }
+}
+
+#[tokio::test]
+async fn etag_and_if_none_match_answer_304() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    let payload = b"conditional bytes".to_vec();
+    seed_document(&ta, &app_id, "doc-etag", &payload, "c.bin").await;
+    let url = signed_get_url(&ta, &secret, "doc-etag").await;
+    let uri = byte_uri(&url);
+    let etag = format!("\"{}\"", util::sha256_hex(&payload));
+
+    // The strong ETag IS the content digest (§2.6).
+    let res = request_bytes(&ta, "GET", &uri, &[], Vec::new()).await;
+    assert_eq!(
+        res.headers().get("etag").unwrap(),
+        &HeaderValue::from_str(&etag).unwrap()
+    );
+
+    // If-None-Match with the digest → 304, no body.
+    let res = request_bytes(&ta, "GET", &uri, &[("if-none-match", &etag)], Vec::new()).await;
+    assert_eq!(res.status(), 304);
+    let headers = res.headers().clone();
+    assert_eq!(body_bytes(res).await, Vec::<u8>::new());
+    assert_eq!(
+        headers.get("etag").unwrap(),
+        &HeaderValue::from_str(&etag).unwrap()
+    );
+
+    // `*` and comma lists match too; the weak form compares by content.
+    for candidate in ["*", &format!("W/{etag}"), &format!("{etag}, \"other\"")] {
+        let res = request_bytes(
+            &ta,
+            "GET",
+            &uri,
+            &[("if-none-match", candidate)],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(res.status(), 304, "{candidate} must match");
+    }
+
+    // A different digest → the full 200.
+    let res = request_bytes(
+        &ta,
+        "GET",
+        &uri,
+        &[("if-none-match", "\"deadbeef\"")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(body_bytes(res).await, payload);
+
+    // HEAD honors the same conditional semantics.
+    let res = request_bytes(&ta, "HEAD", &uri, &[("if-none-match", &etag)], Vec::new()).await;
+    assert_eq!(res.status(), 304);
+    assert_eq!(body_bytes(res).await, Vec::<u8>::new());
 }
