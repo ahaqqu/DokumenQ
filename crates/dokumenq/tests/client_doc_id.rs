@@ -624,3 +624,103 @@ async fn a_stale_lease_on_a_reused_doc_id_is_renewed_not_duplicated() {
         "settled at commit"
     );
 }
+
+/// M1X-A1 (review of #24): the two PUT responses a browser client must be
+/// able to READ cross-origin — the reconcile 409 (this PR's deliverable)
+/// and the 201 (the §6 digest verification) — carry the §2.6 CORS echo for
+/// a MATCHED Origin, or a `mode: 'cors'` fetch rejects with TypeError and
+/// the offline engine could never observe the answer (its §5.3 table would
+/// misclassify it retryable(network)). tower oneshot is server-side and
+/// would not fail without the echo, so the header is asserted explicitly.
+#[tokio::test]
+async fn put_409_and_201_carry_the_cors_echo_for_matched_origins() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app(
+        &ta,
+        json!({ "allowed_origins": ["https://rumaq.test", "https://bayiq.test"] }),
+    )
+    .await;
+    let matched = "https://rumaq.test";
+    let unmatched = "https://evil.test";
+
+    let res = authorize_put(&ta, &secret, put_intent(Some(CLIENT_UUID), 4)).await;
+    assert_eq!(res.status(), 200);
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+    let payload = b"once";
+
+    // The 201 echoes the MATCHED origin.
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        None,
+        &[
+            ("content-type", "application/octet-stream"),
+            ("origin", matched),
+        ],
+        payload.to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 201);
+    assert_eq!(
+        res.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(matched),
+        "the 201 must be readable cross-origin (§2.6 echo)"
+    );
+
+    // The reconcile 409 echoes it too — the retrying client compares
+    // error.existing.sha256 in the browser.
+    let res = authorize_put(&ta, &secret, put_intent(Some(CLIENT_UUID), 4)).await;
+    assert_eq!(res.status(), 200);
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        None,
+        &[
+            ("content-type", "application/octet-stream"),
+            ("origin", matched),
+        ],
+        payload.to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 409);
+    assert_eq!(
+        res.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(matched),
+        "the reconcile answer must be readable cross-origin (M1X-A1)"
+    );
+    let conflict = body_json(res).await;
+    assert_eq!(
+        conflict["error"]["existing"]["sha256"],
+        util::sha256_hex(payload)
+    );
+
+    // An UNMATCHED origin gets no echo (never `*`) — the browser blocks the
+    // body, exactly as the GET/HEAD convention behaves.
+    let res = authorize_put(&ta, &secret, put_intent(Some(CLIENT_ULID), 4)).await;
+    assert_eq!(res.status(), 200);
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&url),
+        None,
+        &[
+            ("content-type", "application/octet-stream"),
+            ("origin", unmatched),
+        ],
+        b"data".to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 201);
+    assert!(
+        res.headers().get("access-control-allow-origin").is_none(),
+        "no echo for an origin outside the allowlist (§2.6: never *)"
+    );
+}

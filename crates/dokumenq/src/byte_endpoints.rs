@@ -57,12 +57,12 @@ use serde_json::json;
 
 use crate::audit::{RequestCtx, audit_best_effort};
 use crate::byte_contract::{
-    ByteDocument, ByteRange, apply_byte_headers, if_none_match_matches, parse_range, preflight,
-    resolve_byte_document,
+    ByteDocument, ByteRange, apply_byte_headers, cors_inputs, if_none_match_matches, parse_range,
+    preflight, resolve_byte_document,
 };
 use crate::error::{ApiError, DocumentExists, document_exists_response, uniform_not_found};
 use crate::http::AppState;
-use crate::manifest::{AuditEntry, NewDocument, StoreError, SubjectKind};
+use crate::manifest::{AuditEntry, DocumentRecord, NewDocument, StoreError, SubjectKind};
 use crate::rate_limit::gate_ip;
 use crate::signing::{Method, UrlToken, VerifyError};
 use crate::storage::{ObjectError, SNIFF_HEAD_BYTES};
@@ -524,6 +524,17 @@ async fn put_object(
         return ApiError::Unavailable("service temporarily unavailable").into_response();
     }
 
+    // §2.6 CORS echo inputs, resolved once for the two responses a browser
+    // client must be able to READ cross-origin (M1X-A1, review of #24): the
+    // reconcile `409` — this PR's deliverable, the answer a lost-response
+    // retry compares digests against — and the `201` (the §6 digest
+    // verification). Without the matched-origin echo a `mode: 'cors'` fetch
+    // (OFFLINE-SYNC.md §2.1) rejects with TypeError and §5.3 would
+    // misclassify the reconcile answer as retryable(network). The other
+    // PUT rejections stay bare, matching the GET/HEAD reject convention
+    // (their gated 404s carry no echo either).
+    let (origin, allowlist) = cors_inputs(&state, &headers, &token.app_id).await;
+
     // Replay guard: a live-or-deleted row for the id means a replayed URL
     // or a client-bound key that already committed (§4.1 / issue #23
     // OQ-3(i); the predicate mirrors the PK, R2-A1). Post-gate rejection —
@@ -532,9 +543,10 @@ async fn put_object(
     // interleaving this pre-check cannot. The 409 carries the existing
     // object's digest payload for the row's OWN app (§3.3 step 5) so the
     // retrying client can reconcile; a foreign app's replay answers the
-    // same bare conflict as before (§2.3).
+    // same bare conflict as before (§2.3). The row resolved here feeds the
+    // response directly (M1X-B2, review of #24) — no second PK fetch.
     match state.store.find_document_any_state(&doc_id).await {
-        Ok(Some(_)) => {
+        Ok(Some(existing)) => {
             let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
@@ -545,7 +557,7 @@ async fn put_object(
                 "conflict",
             )
             .await;
-            return document_exists_conflict(&state, &token, &doc_id).await;
+            return document_exists_conflict(&token, &doc_id, Some(existing), &origin, &allowlist);
         }
         Ok(None) => {}
         Err(e) => return ApiError::from(e).into_response(),
@@ -836,8 +848,21 @@ async fn put_object(
                 // Same conflict the advisory pre-check reports (R2-A1) —
                 // including the OQ-3(i) digest payload (issue #23): the
                 // winner's row is exactly the "existing object" a losing
-                // retry reconciles against.
-                document_exists_conflict(&state, &token, &doc_id).await
+                // retry reconciles against. This site has no row in hand
+                // (the loser never saw one), so it fetches its own — the
+                // 409 outcome is already fixed, so a lookup fault degrades
+                // to the bare envelope (never a 500 masking the conflict).
+                let existing = match state.store.find_document_any_state(&doc_id).await {
+                    Ok(row) => row,
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            "conflict payload lookup failed; answering bare 409"
+                        );
+                        None
+                    }
+                };
+                document_exists_conflict(&token, &doc_id, existing, &origin, &allowlist)
             }
             // §2.3 A7: the commit-time quota re-check failed — the streamed
             // bytes stay an orphan object until GC reclaims them (§3.3); the
@@ -884,7 +909,9 @@ async fn put_object(
     state.metrics.bytes_in(stored.size);
     state.metrics.upload_ok();
 
-    (
+    // The 201 carries the §2.6 echo like its GET/HEAD siblings (M1X-A1):
+    // the browser's §6 digest verification reads the body cross-origin.
+    let mut response = (
         StatusCode::CREATED,
         Json(json!({
             "doc_id": doc_id,
@@ -893,33 +920,38 @@ async fn put_object(
             "mime": mime,
         })),
     )
-        .into_response()
+        .into_response();
+    apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+    response
 }
 
 /// The §3.3 step-5 replay conflict with the OQ-3(i) digest payload (issue
-/// #23): the existing row's `{doc_id, size, sha256, mime}` — sourced from
-/// `documents` (DESIGN.md §3.2, the authoritative manifest row) — is
+/// #23): the existing row's `{doc_id, size, sha256, mime}` — the caller's
+/// already-resolved `documents` row (DESIGN.md §3.2, the authoritative
+/// manifest row; M1X-B2 — never a second PK fetch for a row in hand) — is
 /// disclosed only when the row belongs to the SIGNING app; a foreign
 /// replay answers the same bare envelope as before (§2.3: no cross-app
-/// existence or content oracle; the app-scoping is by construction here).
-/// The lookup is best-effort: the 409 outcome is already fixed by the
-/// guard, so a store fault degrades to the bare envelope instead of
-/// masking the conflict with a 500.
-async fn document_exists_conflict(state: &AppState, token: &UrlToken, doc_id: &str) -> Response {
-    let existing = match state.store.find_document_any_state(doc_id).await {
-        Ok(Some(row)) if row.app_id == token.app_id => Some(DocumentExists {
+/// content disclosure; the app-scoping is by construction here). The
+/// response carries the §2.6 CORS echo (M1X-A1): the reconcile answer must
+/// be readable by the cross-origin client it is built for.
+fn document_exists_conflict(
+    token: &UrlToken,
+    doc_id: &str,
+    existing: Option<DocumentRecord>,
+    origin: &Option<String>,
+    allowlist: &[String],
+) -> Response {
+    let existing = existing
+        .filter(|row| row.app_id == token.app_id)
+        .map(|row| DocumentExists {
             doc_id: doc_id.to_string(),
             size: row.size,
             sha256: row.sha256,
             mime: row.mime,
-        }),
-        Ok(_) => None,
-        Err(e) => {
-            tracing::error!(error = %e, "conflict payload lookup failed; answering bare 409");
-            None
-        }
-    };
-    document_exists_response(existing)
+        });
+    let mut response = document_exists_response(existing);
+    apply_byte_headers(&mut response, origin.as_deref(), allowlist);
+    response
 }
 
 /// Extracts `filename=` from a Content-Disposition header value (quoted or

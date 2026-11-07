@@ -266,9 +266,12 @@ manifest row, §3.2):
 Client semantics: compare `existing.sha256` with the retry's own digest —
 **match = already-synced** (treat the item as committed), **mismatch =
 permanent conflict** (same key, different bytes are never overwritten). A row
-belonging to a DIFFERENT app answers the bare envelope — no `existing` — so
-the 409 is never a cross-app existence or content oracle (§2.3); the guard
-covers soft-deleted rows too (doc_ids are taken forever).
+belonging to a DIFFERENT app answers the bare envelope — no `existing`: the
+payload never crosses apps (§2.3), and the create-only status distinction
+(bare 409 vs 201) remains the spec's accepted minimum signal for a key a
+client already knows (OFFLINE-SYNC.md §0 (c) sanctions exactly this shape;
+the keyspace is 2^122, so it is not enumerable). The guard covers
+soft-deleted rows too (doc_ids are taken forever).
 
 ---
 
@@ -291,7 +294,7 @@ Request body:
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `method` | `"get"` \| `"put"` | yes | |
-| `doc_id` | string | `get`: required · `put`: optional | `get`: a live document of this app, else 404. `put` (OQ-3(i), issue #23): when present, a 26-char Crockford-base32 ULID or 36-char RFC 4122 UUID (case-normalized; anything else is a 400 `bad_request` — never a 404, never silently replaced) and the descriptor is minted for THAT key, so a retried upload re-derives the same document and reconciles through the §3.3 409 payload. When this app already holds the key (live or soft-deleted) the authorize succeeds **lease-free** — no quota reserve is taken (§2.3 A7 own-key exclusion). Absent: a fresh ULID, unchanged |
+| `doc_id` | string | `get`: required · `put`: optional | `get`: a live document of this app, else 404. `put` (OQ-3(i), issue #23): when present, a 26-char Crockford-base32 ULID (canonicalized to **uppercase**) or 36-char RFC 4122 UUID (canonicalized to **lowercase**); anything else is a 400 `bad_request` — never a 404, never silently replaced — and the descriptor is minted for the canonical key, so a retried upload re-derives the same document and reconciles through the §3.3 409 payload. When this app already holds the key (live or soft-deleted) the authorize succeeds **lease-free** — no quota reserve is taken (§2.3 A7 own-key exclusion). Absent: a fresh ULID, unchanged |
 | `size` | integer | for `put` | Must be ≤ the app's per-object cap, else 413; also **reserved** against the app's aggregate quota (§2.3 A7 — 413 `quota exceeded` when the lease does not fit); SIGNED as `z=` |
 | `mime` | string | for `put` | Must be on the §5.3 allowlist (aliases normalize); SIGNED as `t=` |
 | `collection` | string | no | Opaque label (§2.3); non-empty, ≤ 128 bytes, no `\|`, no control chars |
@@ -306,7 +309,7 @@ Response `200`:
 | Field | Type | Meaning |
 |---|---|---|
 | `url` | string | The signed URL (§1.2), ready for the browser |
-| `doc_id` | string | Existing id (`get`); the client-supplied (case-normalized) or freshly minted key (`put`) |
+| `doc_id` | string | Existing id (`get`); the client-supplied key in its canonical case (ULID uppercase, UUID lowercase) or the freshly minted key (`put`) |
 | `expires_at` | integer | Unix seconds |
 | `node` | string | This node's id |
 

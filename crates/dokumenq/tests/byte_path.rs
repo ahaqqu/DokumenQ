@@ -360,7 +360,13 @@ async fn signed_put_enforces_the_cap_again_while_streaming() {
         "size exceeds the upload cap"
     );
     // No manifest row and no leftover temp files.
-    assert!(!ta.store.document_id_taken(&doc_id).await.unwrap());
+    assert!(
+        ta.store
+            .find_document_any_state(&doc_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let tmp_leftovers: Vec<_> = std::fs::read_dir(ta.data_root.join("data").join("tmp"))
         .unwrap()
         .filter_map(Result::ok)

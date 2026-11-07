@@ -786,31 +786,20 @@ impl Store {
         .await?)
     }
 
-    /// Whether any document — live *or* soft-deleted — already uses this
-    /// doc_id, regardless of app (doc_id is the global primary key, so the
-    /// predicate mirrors the PK exactly: soft-deleted rows keep the id
-    /// reserved; R2-A1). Guards the signed-PUT path against replayed URLs:
-    /// a second upload for the same id must be rejected, never silently
-    /// overwrite the first (§2.4 mints fresh ULIDs per authorize, so a
-    /// duplicate is a replay). The check is advisory — the authoritative
-    /// enforcement is the PK, mapped by [`Store::record_upload`] to
-    /// [`StoreError::DuplicateDocument`] for the concurrent interleaving
-    /// this pre-check cannot close.
-    pub async fn document_id_taken(&self, doc_id: &str) -> Result<bool, StoreError> {
-        Ok(sqlx::query("SELECT 1 FROM documents WHERE id = ?1")
-            .bind(doc_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .is_some())
-    }
-
     /// The row behind a replay-guard hit (issue #23, OQ-3(i)): the full
-    /// §3.2 record for a doc_id, ANY app, ANY state (live or soft-deleted —
-    /// the same predicate [`Store::document_id_taken`] mirrors from the
-    /// PK). The CALLER decides what may be disclosed: the signed-PUT 409
-    /// carries the row's digest payload only when `app_id` equals the
-    /// signing app, so a foreign replay answers the same bare conflict as
-    /// before (§2.3 — no cross-app existence or content oracle).
+    /// §3.2 record for a doc_id, ANY app, ANY state — live or soft-deleted
+    /// (doc_id is the global primary key, so the predicate mirrors the PK
+    /// exactly: soft-deleted rows keep the id reserved, R2-A1; this method
+    /// is the one replay-guard lookup since M1.x, retiring the boolean
+    /// `document_id_taken` twin, M1X-B1). The CALLER decides what may be
+    /// disclosed: the signed-PUT 409 carries the row's digest payload only
+    /// when `app_id` equals the signing app, so a foreign replay answers
+    /// the same bare conflict as before (§2.3 — the payload never crosses
+    /// apps; the create-only status distinction is the spec's accepted
+    /// minimum signal, OFFLINE-SYNC.md §0 (c)). The check is advisory —
+    /// the authoritative enforcement is the PK, mapped by
+    /// [`Store::record_upload`] to [`StoreError::DuplicateDocument`] for
+    /// the concurrent interleaving this pre-check cannot close.
     pub async fn find_document_any_state(
         &self,
         doc_id: &str,
@@ -1216,7 +1205,7 @@ impl Store {
     /// The `documents.id` primary key is the authoritative replay guard
     /// (R2-A1): two concurrent uploads of the same doc_id can both pass the
     /// advisory pre-check ([`Store::find_document_any_state`], the
-    /// issue-#23 payload-aware form of the old `document_id_taken`), so the
+    /// issue-#23 payload-aware form of the retired boolean guard), so the
     /// PK violation of the loser is mapped to [`StoreError::DuplicateDocument`]
     /// — the caller turns it into the typed conflict (409) with its own
     /// audit row, never a 500. Any other unique violation is impossible
