@@ -13,9 +13,13 @@ mod documents;
 pub mod error;
 pub mod http;
 pub mod manifest;
+pub mod metrics;
 pub mod rate_limit;
 pub mod signing;
 pub mod sniff;
 pub mod storage;
 mod upload;
 pub mod util;
+
+pub mod archive;
+pub mod backup;

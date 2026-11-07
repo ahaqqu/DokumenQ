@@ -77,12 +77,17 @@ async fn setup() -> TestApp {
     let admin_token = AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap();
     let objects = ObjectStore::new(&data_root);
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer,
         admin_token,
         objects: objects.clone(),
         limiter,
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
     TestApp {
         state,

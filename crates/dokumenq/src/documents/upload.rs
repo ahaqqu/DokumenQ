@@ -109,6 +109,21 @@ pub(crate) async fn upload_document(
         credential, ctx, ..
     } = identity;
 
+    // §7.3/§7.5: above the disk watermark the upload is refused before any
+    // body byte or manifest work — a full disk is a clean 503 with its
+    // audit row, not a half-written object and a 500 storm.
+    if state.disk.exceeded() {
+        upload_reject_row(
+            &state,
+            &credential.app_id,
+            None,
+            &ctx,
+            "disk_over_watermark",
+        )
+        .await;
+        return ApiError::Unavailable("service temporarily unavailable").into_response();
+    }
+
     // Per-object upload cap (§2.3) — resolved before any body byte is read
     // so the Content-Length pre-check can run first (§5.3), exactly as the
     // byte path orders it. A vanished credential row is corrupt state →
@@ -381,12 +396,73 @@ async fn store_uploaded_file(
         .map(util::sanitize_filename)
         .unwrap_or_else(|| util::FALLBACK_FILENAME.to_string());
 
+    // §2.3 A7 quota reservation: the multipart form declares no size, so
+    // the per-object cap is the honest upper bound — leased BEFORE any byte
+    // streams, settled (down to the real size) by the commit-time re-check
+    // in record_upload. The doc_id is minted here (not at the manifest row)
+    // so the lease names the document it guards. Every reject below
+    // releases the lease best-effort: an answered rejection must not hold
+    // its TTL.
+    let doc_id = ulid::Ulid::new().to_string();
+    match state
+        .store
+        .reserve_quota(
+            &credential.app_id,
+            &doc_id,
+            i64::try_from(cap).unwrap_or(i64::MAX),
+            util::unix_now(),
+        )
+        .await
+    {
+        Ok(
+            crate::manifest::ReserveOutcome::Reserved | crate::manifest::ReserveOutcome::Unlimited,
+        ) => {}
+        Ok(
+            crate::manifest::ReserveOutcome::BytesExceeded { .. }
+            | crate::manifest::ReserveOutcome::ObjectsExceeded { .. },
+        ) => {
+            upload_reject_row(
+                state,
+                &credential.app_id,
+                Some(&subject_tag),
+                ctx,
+                "quota_exceeded",
+            )
+            .await;
+            return ApiError::PayloadTooLarge("quota exceeded").into_response();
+        }
+        // AppUnknown: corrupt state, fail closed like the cap pre-check.
+        // Err: the reserve transaction itself failed — an upload that cannot
+        // lease quota must not stream (fail closed, §2.3).
+        other => {
+            if let Err(e) = other {
+                tracing::error!(error = %e, "quota reserve failed");
+            } else {
+                tracing::error!(app_id = %credential.app_id, "credential row missing at reserve");
+            }
+            upload_reject_row(
+                state,
+                &credential.app_id,
+                Some(&subject_tag),
+                ctx,
+                "reserve_failed",
+            )
+            .await;
+            return ApiError::Unavailable("service temporarily unavailable").into_response();
+        }
+    }
+
     // Stream the file part into the object store: cap enforced per chunk
     // (§5.3 "again while streaming"), sha256 computed on the way, no full
-    // buffering (§2.4); the head is collected for the sniff.
+    // buffering (§2.4); the head is collected for the sniff. Every reject
+    // below releases the §2.3 lease first (best-effort — the GC reaps it
+    // anyway within the TTL).
     let mut writer = match state.objects.writer(cap).await {
         Ok(writer) => writer,
-        Err(e) => return ApiError::from(e).into_response(),
+        Err(e) => {
+            let _ = state.store.release_reservation(&doc_id).await;
+            return ApiError::from(e).into_response();
+        }
     };
     let mut head: Vec<u8> = Vec::new();
     loop {
@@ -399,6 +475,7 @@ async fn store_uploaded_file(
                 if let Err(e) = writer.write(&chunk).await {
                     return match e {
                         ObjectError::TooLarge => {
+                            let _ = state.store.release_reservation(&doc_id).await;
                             upload_reject_row(
                                 state,
                                 &credential.app_id,
@@ -410,7 +487,10 @@ async fn store_uploaded_file(
                             return ApiError::PayloadTooLarge("size exceeds the upload cap")
                                 .into_response();
                         }
-                        other => ApiError::from(other).into_response(),
+                        other => {
+                            let _ = state.store.release_reservation(&doc_id).await;
+                            ApiError::from(other).into_response()
+                        }
                     };
                 }
             }
@@ -420,6 +500,7 @@ async fn store_uploaded_file(
                 // an abusive metadata region — an honest file cap fires at
                 // the writer first. A size event is 413 + its §5.5 row; a
                 // transport fault stays a bare 400 (the byte path's rule).
+                let _ = state.store.release_reservation(&doc_id).await;
                 if matches!(e, multer::Error::StreamSizeExceeded { .. }) {
                     upload_reject_row(
                         state,
@@ -442,6 +523,7 @@ async fn store_uploaded_file(
     // never override. Checked before publish so nothing lands in the object
     // store for a rejected upload.
     if content_mismatches(declared, &head) {
+        let _ = state.store.release_reservation(&doc_id).await;
         upload_reject_row(
             state,
             &credential.app_id,
@@ -457,6 +539,7 @@ async fn store_uploaded_file(
     let stored = match writer.finish().await {
         Ok(stored) => stored,
         Err(ObjectError::Empty) => {
+            let _ = state.store.release_reservation(&doc_id).await;
             upload_reject_row(
                 state,
                 &credential.app_id,
@@ -467,12 +550,16 @@ async fn store_uploaded_file(
             .await;
             return ApiError::BadRequest("upload body is empty".into()).into_response();
         }
-        Err(e) => return ApiError::from(e).into_response(),
+        Err(e) => {
+            let _ = state.store.release_reservation(&doc_id).await;
+            return ApiError::from(e).into_response();
+        }
     };
 
     // §6 upload descriptor `sha256?`: the computed digest must match the
     // app-declared one.
     if digest_mismatches(declared_sha.as_deref(), &stored.sha256) {
+        let _ = state.store.release_reservation(&doc_id).await;
         upload_reject_row(
             state,
             &credential.app_id,
@@ -489,7 +576,8 @@ async fn store_uploaded_file(
     // transaction (record_upload — the byte path's rule, not weakened). The
     // documents PK is the replay guard (R2-A1); a duplicate is impossible in
     // practice (fresh ULID, §4.1) but stays a typed conflict, never a 500.
-    let doc_id = ulid::Ulid::new().to_string();
+    // The record_upload transaction settles the §2.3 lease on success; a
+    // failure rolls it back — every arm below releases it.
     let created_at = util::unix_now();
     let new_doc = NewDocument {
         id: &doc_id,
@@ -518,6 +606,7 @@ async fn store_uploaded_file(
     if let Err(e) = state.store.record_upload(new_doc, audit_entry).await {
         return match e {
             StoreError::DuplicateDocument => {
+                let _ = state.store.release_reservation(&doc_id).await;
                 upload_reject_row(
                     state,
                     &credential.app_id,
@@ -528,12 +617,45 @@ async fn store_uploaded_file(
                 .await;
                 ApiError::Conflict("document already exists").into_response()
             }
+            // §2.3: the commit-time quota re-check failed — the bytes stay an
+            // orphan object until GC (§3.3); the answer is the uniform 413.
+            StoreError::QuotaExceeded => {
+                let _ = state.store.release_reservation(&doc_id).await;
+                upload_reject_row(
+                    state,
+                    &credential.app_id,
+                    Some(&subject_tag),
+                    ctx,
+                    "quota_exceeded",
+                )
+                .await;
+                ApiError::PayloadTooLarge("quota exceeded").into_response()
+            }
+            StoreError::AppUnknown => {
+                let _ = state.store.release_reservation(&doc_id).await;
+                upload_reject_row(
+                    state,
+                    &credential.app_id,
+                    Some(&subject_tag),
+                    ctx,
+                    "app_unknown",
+                )
+                .await;
+                ApiError::Unavailable("service temporarily unavailable").into_response()
+            }
             other => {
+                let _ = state.store.release_reservation(&doc_id).await;
                 tracing::error!(error = %other, "upload manifest write failed");
                 ApiError::from(other).into_response()
             }
         };
     }
+
+    // §7.5: the multipart upload moved its body in — counted where the
+    // exact size is known (the stored object), never from a Content-Length
+    // claim.
+    state.metrics.bytes_in(stored.size);
+    state.metrics.upload_ok();
 
     // §6: "Returns document metadata" — the same body
     // `GET /v1/documents/{id}` serves. The raw subject stays out of API

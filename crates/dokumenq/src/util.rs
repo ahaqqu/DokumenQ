@@ -14,6 +14,16 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Current unix epoch milliseconds — the snapshot filename stamp (§5.6):
+/// sub-second precision so an hourly snapshot and an operator-triggered run
+/// in the same second never overwrite each other.
+pub fn unix_now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Fresh ULID string — the §6 id vocabulary (doc ids minted at authorize
 /// time, app ids, and the per-request `request_id` correlation id).
 pub fn new_ulid() -> String {

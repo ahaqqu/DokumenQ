@@ -81,12 +81,17 @@ async fn setup_with_attestation(attestation: Option<bool>) -> TestApp {
         config.signed_url_ttl_max,
     );
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer,
         admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
         objects: ObjectStore::new(&data_root),
         limiter: Arc::new(RateLimiter::new(RateLimitConfig::default())),
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
     let peer: SocketAddr = "127.0.0.1:4242".parse().unwrap();
     let app = public_router(state.clone()).layer(MockConnectInfo(peer));

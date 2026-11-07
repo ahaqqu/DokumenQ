@@ -89,12 +89,17 @@ async fn setup_with(rate: RateLimitConfig) -> TestApp {
     );
     let limiter = Arc::new(RateLimiter::new(config.rate_limits));
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
         objects: dokumenq::storage::ObjectStore::new(&data_root),
         limiter,
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
     // No MockConnectInfo: peers ride on each request (see module doc).
     TestApp {

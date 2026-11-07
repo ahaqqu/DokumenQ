@@ -478,6 +478,12 @@ async fn reject_row(
     doc_id: Option<&str>,
     result: &str,
 ) {
+    // §7.5: upload rejects are counted with their reason (the fixed label
+    // set in [`crate::metrics::Metrics`]); the other surfaces' reject rows
+    // carry no upload metric.
+    if action == upload::DocumentUploadAction::REJECT_ACTION {
+        state.metrics.upload_rejected(result);
+    }
     audit_best_effort(
         state,
         ctx,

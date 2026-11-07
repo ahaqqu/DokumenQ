@@ -77,12 +77,17 @@ async fn setup() -> TestApp {
     let objects = ObjectStore::new(&data_root);
     let limiter = Arc::new(RateLimiter::new(config.rate_limits));
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
         objects,
         limiter,
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
     let app = public_router(state.clone()).layer(MockConnectInfo(
         "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),

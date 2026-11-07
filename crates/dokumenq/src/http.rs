@@ -30,6 +30,7 @@ use axum::routing::{MethodRouter, any, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use sqlx::Row;
 
 use crate::app_auth::{AppAction, AppIdentity, bearer};
 use crate::audit::{audit, audit_best_effort};
@@ -63,14 +64,21 @@ pub struct AppState {
     pub objects: crate::storage::ObjectStore,
     /// §5.7 in-memory rate limiter (token buckets, LRU-capped).
     pub limiter: Arc<RateLimiter>,
+    /// §7.5 operational counters (atomic; gauges are scrape-time).
+    pub metrics: Arc<crate::metrics::Metrics>,
+    /// §7.3 disk watermark monitor (uploads 503, readiness flips, /metrics
+    /// gauges).
+    pub disk: crate::metrics::DiskMonitor,
 }
 
 /// The §6 public router: app-token endpoints, the signed-URL byte path, and
 /// the health/readiness probes. Admin paths answer the uniform 404 (§2.5.2)
 /// — they exist only on the admin listener.
 pub fn public_router(state: AppState) -> Router {
+    let state = Arc::new(state);
     Router::new()
         .route("/v1/healthz", get(healthz))
+        .route("/v1/readyz", get(readyz))
         .route(
             "/v1/authorize",
             post(authorize).layer(DefaultBodyLimit::max(AUTHORIZE_BODY_LIMIT)),
@@ -82,8 +90,11 @@ pub fn public_router(state: AppState) -> Router {
         // §2.5.2: admin paths on the public listener are a uniform 404 —
         // indistinguishable from any other unknown path.
         .fallback(uniform_404)
-        .layer(middleware::from_fn(request_id_middleware))
-        .with_state(Arc::new(state))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_id_middleware,
+        ))
+        .with_state(state)
 }
 
 /// The §2.5.2 admin router: internal/admin endpoints only, served on a
@@ -91,6 +102,7 @@ pub fn public_router(state: AppState) -> Router {
 /// private interface and require the admin token — the bind is the
 /// boundary, the token is defense in depth (§5.8).
 pub fn admin_router(state: AppState) -> Router {
+    let state = Arc::new(state);
     Router::new()
         .route(
             "/v1/internal/admin/apps",
@@ -109,9 +121,16 @@ pub fn admin_router(state: AppState) -> Router {
             "/v1/internal/admin/gc",
             internal_post(documents::gc::trigger_sweep),
         )
+        // §6/§7.5: the Prometheus scrape — admin listener ONLY, never
+        // proxied (§2.5.2), admin token required. The gauges are computed at
+        // scrape time; the counters live in [`crate::metrics::Metrics`].
+        .route("/metrics", internal_get(metrics_handler))
         .fallback(uniform_404)
-        .layer(middleware::from_fn(request_id_middleware))
-        .with_state(Arc::new(state))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_id_middleware,
+        ))
+        .with_state(state)
 }
 
 /// The §6 request-id middleware (§5.5): mints a ULID per request, exposes it
@@ -119,10 +138,16 @@ pub fn admin_router(state: AppState) -> Router {
 /// and writes the structured request log line. The log carries the PATH only
 /// — never the query string, which on the byte path is a live capability
 /// (§5.11).
-pub(crate) async fn request_id_middleware(req: Request, next: Next) -> Response {
+pub(crate) async fn request_id_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let request_id = util::new_ulid();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let surface = crate::metrics::MetricSurface::classify(&path);
+    state.metrics.request(surface);
     let start = std::time::Instant::now();
 
     let (mut parts, body) = req.into_parts();
@@ -132,6 +157,11 @@ pub(crate) async fn request_id_middleware(req: Request, next: Next) -> Response 
     let response = next.run(Request::from_parts(parts, body)).await;
 
     let status = response.status().as_u16();
+    state.metrics.status(response.status());
+    state.metrics.observe(
+        surface,
+        u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+    );
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     tracing::info!(
         request_id = %request_id,
@@ -284,6 +314,159 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+/// `GET /v1/readyz` (§6): readiness — manifest writable, data root
+/// reachable, and the §7.3 disk watermark below its threshold (a full disk
+/// flips readiness; §7.5's "readiness flap" alert keys on this). Unlike
+/// [`healthz`], which must never check disk (a full disk must not
+/// restart-loop the service), readiness is exactly the place the watermark
+/// belongs.
+async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    let manifest_ok = state.store.readiness().await.is_ok();
+    let data_root_ok = state.config.data_root_reachable();
+    let disk_over_watermark = state.disk.exceeded();
+    let disk_usage = state.disk.usage();
+    let ok = manifest_ok && data_root_ok && !disk_over_watermark;
+    let body = json!({
+        "status": if ok { "ok" } else { "unready" },
+        "node": state.config.node_id,
+        "checks": {
+            "manifest": manifest_ok,
+            "data_root": data_root_ok,
+            "disk": !disk_over_watermark,
+        },
+        "disk": disk_usage.map(|u| json!({
+            "used_pct": u.used_pct,
+            "free_bytes": u.free_bytes,
+            "watermark_pct": state.disk.watermark_pct,
+        })),
+    });
+    (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(body),
+    )
+        .into_response()
+}
+
+/// `GET /metrics` (§6, §7.5): the Prometheus text exposition — counters from
+/// [`crate::metrics::Metrics`], gauges computed at scrape time (disk via the
+/// §7.3 monitor, manifest/audit sizes, snapshot age). Admin listener only,
+/// admin token required (§2.5.2); scraped over SSH/tailnet or a loopback-only
+/// scrape — never through the public vhost (§7.5).
+async fn metrics_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ctx: crate::audit::AuditCtx,
+    headers: HeaderMap,
+) -> Response {
+    if !private_interface(&addr) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !bearer(&headers).is_some_and(|t| state.admin_token.matches(&t)) {
+        audit_best_effort(
+            &state,
+            &ctx.0,
+            None,
+            None,
+            "admin.reject",
+            None,
+            "unauthorized",
+        )
+        .await;
+        return ApiError::Unauthorized("invalid admin token").into_response();
+    }
+
+    let mut body = state.metrics.render_counters();
+
+    // Disk gauges (§7.5): used/headroom bytes + the used-% the §7.3
+    // watermark judges. An unobservable disk renders nothing — the absent
+    // series is the alert's blind spot, a wrong 0 would not be.
+    if let Some(usage) = state.disk.usage() {
+        let watermark = state.disk.watermark_pct;
+        body.push_str("# HELP dokumenq_disk_bytes Data-root filesystem capacity.\n");
+        body.push_str("# TYPE dokumenq_disk_bytes gauge\n");
+        body.push_str(&format!(
+            "dokumenq_disk_bytes{{kind=\"total\"}} {}\n",
+            usage.total_bytes
+        ));
+        body.push_str(&format!(
+            "dokumenq_disk_bytes{{kind=\"free\"}} {}\n",
+            usage.free_bytes
+        ));
+        body.push_str(
+            "# HELP dokumenq_disk_used_percent Data-root used percentage (§7.3 watermark input).\n",
+        );
+        body.push_str("# TYPE dokumenq_disk_used_percent gauge\n");
+        body.push_str(&format!(
+            "dokumenq_disk_used_percent{{watermark=\"{watermark}\"}} {}\n",
+            usage.used_pct,
+        ));
+    }
+
+    // Manifest + audit sizes (§7.5 "manifest and audit DB sizes"). The WAL
+    // sidecar is counted with the db: it is state a restore needs.
+    let mut manifest_bytes = file_size(&state.config.manifest_db_path());
+    manifest_bytes += file_size(&state.config.manifest_db_path().with_extension("db-wal"));
+    body.push_str("# HELP dokumenq_manifest_bytes Manifest database size (db + WAL).\n");
+    body.push_str("# TYPE dokumenq_manifest_bytes gauge\n");
+    body.push_str(&format!("dokumenq_manifest_bytes {manifest_bytes}\n"));
+
+    // Audit rows: append-only (§5.5) and AUTOINCREMENT, so MAX(id) IS the
+    // row count — a full scan on every scrape would not be.
+    let audit_rows = sqlx::query("SELECT COALESCE(MAX(id), 0) AS n FROM audit_log")
+        .fetch_one(state.store.pool())
+        .await
+        .ok()
+        .and_then(|row| row.try_get::<i64, _>("n").ok())
+        .unwrap_or(0);
+    body.push_str(
+        "# HELP dokumenq_audit_rows Append-only audit rows (§5.5; never purged in v1).\n",
+    );
+    body.push_str("# TYPE dokumenq_audit_rows gauge\n");
+    body.push_str(&format!("dokumenq_audit_rows {audit_rows}\n"));
+
+    // Quota leases in flight (§2.3 A7) — an operator sanity signal for the
+    // reserve/settle machinery.
+    let reservations = sqlx::query("SELECT COUNT(*) AS n FROM quota_reservations")
+        .fetch_one(state.store.pool())
+        .await
+        .ok()
+        .and_then(|row| row.try_get::<i64, _>("n").ok())
+        .unwrap_or(0);
+    body.push_str("# HELP dokumenq_quota_reservations In-flight quota reservations (§2.3).\n");
+    body.push_str("# TYPE dokumenq_quota_reservations gauge\n");
+    body.push_str(&format!("dokumenq_quota_reservations {reservations}\n"));
+
+    // Backup age (§7.5): the newest local manifest snapshot's age in
+    // seconds; absent series = no snapshot yet (the §7.5 alert on age > 26 h
+    // must not fire on an empty directory).
+    if let Some(age) =
+        crate::backup::snapshot_age_secs(&state.config.snapshots_dir(), util::unix_now())
+    {
+        body.push_str("# HELP dokumenq_snapshot_age_seconds Age of the newest local manifest snapshot (§5.6).\n");
+        body.push_str("# TYPE dokumenq_snapshot_age_seconds gauge\n");
+        body.push_str(&format!("dokumenq_snapshot_age_seconds {age}\n"));
+    }
+
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Best-effort file size (gauge input; a missing file is 0).
+fn file_size(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
 /// §6/§5.8: internal endpoints are gated by an admin token *and* the
 /// private interface. The token check lives in the handler; this is the
 /// in-process half of the private-interface gate — never trust the default
@@ -343,6 +526,28 @@ where
 async fn wrong_method_fallback_get_post(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
     if private_interface(&addr) {
         return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "GET, POST")]).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// The GET-only internal route builder (the §6 `/metrics` shape): the same
+/// `any(fallback).get(h)` discipline as [`internal_post`] — the `any()`
+/// marker suppresses axum's Allow stamping, so a method probe on
+/// `/metrics` answers the headerless route-miss 404 off-loopback and the
+/// local operator's `405` + `Allow: GET` on loopback.
+pub(crate) fn internal_get<H, T>(handler: H) -> MethodRouter<Arc<AppState>>
+where
+    H: Handler<T, Arc<AppState>>,
+    T: 'static,
+{
+    any(wrong_method_fallback_get).get(handler)
+}
+
+/// GET twin of [`wrong_method_fallback`]: `Allow: GET` on loopback, the
+/// bare route-miss 404 (no `Allow`, no body) anywhere else.
+async fn wrong_method_fallback_get(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
+    if private_interface(&addr) {
+        return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "GET")]).into_response();
     }
     StatusCode::NOT_FOUND.into_response()
 }
@@ -790,6 +995,13 @@ async fn authorize_intent(
     // declaration is rejected before anything is minted.
     let (size, mime) = match req.method {
         Method::Put => {
+            // §7.3/§7.5: above the disk watermark, new uploads are refused
+            // BEFORE any lease or mint — a full disk is a clean 503 (the
+            // handler's reject row already carries it), not a half-written
+            // object and a 500 storm.
+            if state.disk.exceeded() {
+                return Err(ApiError::Unavailable("service temporarily unavailable"));
+            }
             let size = req
                 .size
                 .ok_or_else(|| ApiError::BadRequest("size is required for put".into()))?;
@@ -866,6 +1078,40 @@ async fn authorize_intent(
         // the client-supplied ones are pre-validated above, so a rejection
         // here is a bad request.
         .map_err(|_| ApiError::BadRequest("request fields are not acceptable".into()))?;
+
+    // §2.3 A7 quota reservation — reserve-at-mint: the signed descriptor
+    // size is leased BEFORE the URL is handed out, so concurrent uploads
+    // cannot overshoot the limit between check and commit; the PUT
+    // completion settles the lease (record_upload). Mint runs first (pure
+    // computation) so a mint failure never leaks a lease.
+    if req.method == Method::Put {
+        let declared_size = size.unwrap_or_default();
+        match state
+            .store
+            .reserve_quota(
+                &credential.app_id,
+                &minted.doc_id,
+                i64::try_from(declared_size).unwrap_or(i64::MAX),
+                util::unix_now(),
+            )
+            .await?
+        {
+            crate::manifest::ReserveOutcome::Reserved
+            | crate::manifest::ReserveOutcome::Unlimited => {}
+            // A9: quota rejections are the uniform 413 — same envelope the
+            // per-object cap answers.
+            crate::manifest::ReserveOutcome::BytesExceeded { .. }
+            | crate::manifest::ReserveOutcome::ObjectsExceeded { .. } => {
+                return Err(ApiError::PayloadTooLarge("quota exceeded"));
+            }
+            // No credential row — corrupt state (the authenticated lookup
+            // just returned it); fail closed like the byte path's pre-check.
+            crate::manifest::ReserveOutcome::AppUnknown => {
+                tracing::error!(app_id = %credential.app_id, "credential row missing at reserve");
+                return Err(ApiError::Unavailable("service temporarily unavailable"));
+            }
+        }
+    }
     Ok(minted)
 }
 

@@ -128,6 +128,9 @@ pub(crate) struct GcSummary {
     pub documents_collected: u64,
     pub objects_purged: u64,
     pub bytes_freed: u64,
+    /// Expired quota reservations released by this run (§3.2 GC release of
+    /// the §2.3 A7 leases — uploads that never completed).
+    pub reservations_reaped: u64,
     /// Soft-deleted documents past the grace window still queued (the
     /// document bound truncated this run).
     pub documents_remaining: bool,
@@ -159,6 +162,13 @@ pub(crate) async fn run_sweep(
         cutoff,
         "gc sweep starting (§3.2 refcounted GC, §9 Q6 grace window)"
     );
+
+    // Phase 0 — quota lease release (§3.2: GC releases the §2.3 A7
+    // reservations): expired leases from uploads that never completed are
+    // reaped so the quota headroom they held returns. Bounded by the table
+    // (in-flight uploads only); the reserve/commit paths reap opportunistically
+    // too, so a missed sweep never leaks headroom for long.
+    let reservations_reaped = state.store.reap_expired_reservations(now).await?;
 
     // Phase 1 — document collection: refs/grants/document rows drop in one
     // audited transaction per document, oldest deletion first, bounded.
@@ -261,6 +271,7 @@ pub(crate) async fn run_sweep(
         documents_collected: collected as u64,
         objects_purged: purged,
         bytes_freed,
+        reservations_reaped,
         documents_remaining,
         objects_truncated,
         skipped_fresh,
@@ -488,6 +499,8 @@ mod tests {
         );
         let limiter = Arc::new(RateLimiter::new(config.rate_limits));
         let objects = crate::storage::ObjectStore::new(&config.data_root);
+        let disk =
+            crate::metrics::DiskMonitor::new(config.data_root.clone(), config.disk_watermark_pct);
         AppState {
             config: Arc::new(config),
             store,
@@ -495,6 +508,8 @@ mod tests {
             admin_token: AdminToken::synthetic("synthetic-fixture-token-0123456789"),
             objects,
             limiter,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
+            disk,
         }
     }
 
