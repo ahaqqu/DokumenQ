@@ -56,15 +56,35 @@ LimitNOFILE=65536
 
 # Secrets arrive as systemd-managed credential copies (§5.9/§5.12):
 # root-owned 0600 source files, mounted read-only into
-# $CREDENTIALS_DIRECTORY for the unprivileged service.
+# /run/credentials/dokumenq.service for the unprivileged service.
+# Requires systemd >= 247 (LoadCredential + the %d specifier).
 LoadCredential=signing_key:/etc/dokumenq/secrets/signing.key
-LoadCredential=signing_key_previous:/etc/dokumenq/secrets/signing.key.previous
 LoadCredential=subject_tag_key:/etc/dokumenq/secrets/subject-tag.key
 LoadCredential=admin_token:/etc/dokumenq/secrets/admin.token
 
-# The env file carries PATHS and non-secret values only (§7.3) —
-# DOKUMENQ_SIGNING_SECRET_FILE=$CREDENTIALS_DIRECTORY/signing_key, etc.
-# It never contains secret values.
+# Secret PATHS must be set HERE, not in the EnvironmentFile: systemd
+# performs NO variable expansion in environment files, so a literal
+# "$CREDENTIALS_DIRECTORY/…" render would hand the service an unexpanded
+# string and fail startup (§5.9 fail-closed → restart loop). `%d` is the
+# unit specifier for the credentials directory and IS expanded in
+# Environment= directives.
+Environment=DOKUMENQ_SIGNING_SECRET_FILE=%d/signing_key
+Environment=DOKUMENQ_SUBJECT_TAG_KEY_FILE=%d/subject_tag_key
+Environment=DOKUMENQ_ADMIN_TOKEN_FILE=%d/admin_token
+
+# Rotation (§5.12): while rotating, provision the previous-epoch key and
+# uncomment both lines; retire them after one TTL window past cutover.
+# (LoadCredentialOptional=, systemd >= 254, is an alternative that tolerates
+# a missing source without failing the unit.)
+# LoadCredential=signing_key_previous:/etc/dokumenq/secrets/signing.key.previous
+# Environment=DOKUMENQ_SIGNING_KEY_PREVIOUS_FILE=%d/signing_key_previous
+
+# The env file carries the NON-SECRET configuration only (§7.3):
+# DOKUMENQ_DATA_ROOT, DOKUMENQ_NODE_ID, DOKUMENQ_BASE_URL, listener
+# addresses, caps, watermark, rate limits, and the OPTIONAL literal file
+# paths (e.g. DOKUMENQ_AT_REST_ATTESTATION_FILE=/etc/dokumenq/at-rest.attestation).
+# It never contains secret values — those exist only as LoadCredential
+# sources plus the %d-based Environment lines above.
 
 [Install]
 WantedBy=multi-user.target

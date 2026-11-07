@@ -39,8 +39,9 @@ All endpoints live under `/v1`. Every response body is JSON except signed-GET by
 
 What the service never accepts: sessions, cookies, API keys outside the two
 families above, or unauthenticated byte access of any kind (§5.1). The only
-unauthenticated endpoint is `GET /v1/healthz`, which exposes readiness bits —
-no document data.
+unauthenticated endpoints are the two probes — `GET /v1/healthz` and
+`GET /v1/readyz`, which expose readiness bits, never document data — plus
+the unsigned `OPTIONS` preflight, which authorizes nothing ([§3.2](#32-options-v1odoc_id--cors-preflight)).
 
 ### 1.2 Signed-URL format
 
@@ -76,7 +77,8 @@ be non-empty, ≤ 128 bytes, `|`-free, and control-char-free (§5.2).
 ### 1.3 The fail-closed 404 discipline
 
 Every no-existence-leak rejection on this API produces **one identical
-response** — status `404`, body `{"error":"document not found"}`:
+response** — status `404`, body
+`{"error":{"code":"not_found","message":"document not found"}}`:
 
 - byte-path gate rejections: malformed, tampered, expired, wrong-method
   signatures; unknown, **foreign-app**, and **soft-deleted** documents (§2.3,
@@ -158,7 +160,7 @@ Response `200` headers — the §2.6 hygiene set rides on EVERY byte response:
 | `accept-ranges` | `bytes` |
 | `etag` | `"<sha256>"` — strong; the content digest IS the identity |
 | `cache-control` | `private, no-store` |
-| `content-disposition` | `inline` or `attachment` per the signed `d=`; always with a sanitized basename (fallback `upload.bin`) |
+| `content-disposition` | `inline` or `attachment` per the signed `d=`; sanitized basename (fallback `upload.bin`); non-ASCII names add the RFC 5987 `filename*=UTF-8''…` form with an ASCII fallback |
 | `x-content-type-options` | `nosniff` |
 | `referrer-policy` | `no-referrer` |
 | `cross-origin-resource-policy` | `cross-origin` |
@@ -380,6 +382,10 @@ UTF-8 after percent-decoding), 429.
 
 ### 4.5 `DELETE /v1/documents/{doc_id}` — soft delete
 
+The grace window is the app's §3.2/§9.1.9 override (`gc_grace_days`, `0`
+allowed) falling back to the global `DOKUMENQ_GC_GRACE_DAYS` — the vault's
+hard-delete promise configures as `gc_grace_days: 0` at registration.
+
 Sets `deleted_at`; the audit row commits **in the same transaction** (§6 — a
 failed audit write rolls the delete back). Consequences:
 
@@ -447,6 +453,7 @@ Request body (all fields optional — `{}` is the all-defaults server-side app):
 | `quota_bytes` | integer | Aggregate live-bytes quota (§2.3, logical bytes) — `> 0` |
 | `quota_objects` | integer | Aggregate live-object-count quota — `> 0` |
 | `max_upload_bytes` | integer | Per-object cap override, clamped to `DOKUMENQ_MAX_UPLOAD_BYTES_CEILING` |
+| `gc_grace_days` | integer | §3.2/§9.1.9 per-app soft-delete → hard-delete window override. `0` = hard delete (the vault contract); omitted = the global `DOKUMENQ_GC_GRACE_DAYS`. Negative is a 400 |
 
 Response `201`:
 
@@ -491,7 +498,9 @@ stability guard that defers objects an in-flight publish may be writing. A
 backlog unwinds across repeated runs; the summary reports what remains
 (§3.2 refcounted GC, §9 Q6).
 
-What a sweep does: hard-deletes soft-deleted documents past the grace window
+What a sweep does: releases expired quota leases (§2.3) and sweeps abandoned
+`.part` uploads (§3.3), then hard-deletes soft-deleted documents past their
+app's effective grace window
 anchored on `deleted_at` (rows, `object_refs`, and grants leave in one
 transaction per document, audited), then unlinks objects referenced by
 neither `object_refs` nor `documents` — live documents are never touched, and
@@ -505,6 +514,7 @@ Response `200`:
 | `objects_purged` | integer | Objects unlinked this run |
 | `bytes_freed` | integer | Bytes reclaimed |
 | `reservations_reaped` | integer | Expired §2.3 quota leases released (A7 GC) |
+| `temp_parts_removed` | integer | Abandoned `.part` uploads swept from `data/tmp` (§3.3) |
 | `documents_remaining` | boolean | Soft-deleted docs past grace still queued — re-trigger |
 | `objects_truncated` | boolean | Listing/purge bounds truncated this run — re-trigger |
 | `skipped_fresh` | integer | Orphans deferred by the mtime stability guard (collect on a later run, never lost) |
@@ -559,26 +569,26 @@ the heap; an evicted bucket restarts full.
 
 ## 7. Error envelope
 
-Every typed error is a JSON body with a single `error` field:
+Every typed error follows the DESIGN §6 envelope — `code` is the stable
+contract, `message` is human-only:
 
 ```json
-{ "error": "<message>" }
+{ "error": { "code": "document_exists", "message": "document already exists" } }
 ```
 
-| Status | When | Body `error` |
+| Status | `error.code` | When |
 |---|---|---|
-| 400 | Malformed body/query/path | Specific message (e.g. `invalid cursor`, `upload body is empty`) |
-| 401 | Missing/invalid app or admin token | `missing app token` / `invalid app token` / `invalid admin token` |
-| 404 | Uniform not-found (§1.3) | `document not found` — body is byte-identical for every gated rejection and every route miss under `/v1/documents` and `/v1/o` |
-| 404 | Bare route-miss / non-loopback internal probe | empty body, no `Allow` header (never references document state) |
-| 405 | Wrong method | `Allow` header on loopback internal-admin probes; axum defaults elsewhere |
-| 409 | Signed-PUT replay / duplicate doc_id | `document already exists` |
-| 413 | Over-cap upload | `size exceeds the upload cap` |
-| 413 | Aggregate quota exceeded (§2.3 A7, at authorize or PUT completion) | `quota exceeded` |
-| 415 | Unlisted Content-Type, or sniff mismatch | `unsupported media type` / `content does not match the declared type` |
-| 429 | Rate limit exceeded | `rate limit exceeded` + `Retry-After` |
-| 500 | Internal fault (details only in the log, §2.2) | `internal error` |
-| 503 | Fail-closed audit write, unreadable manifest, missing credential row, **disk above the §7.3 watermark** | `service temporarily unavailable` |
+| 400 | `bad_request` | Malformed body/query/path (message names the field, e.g. `invalid cursor`) |
+| 401 | `unauthorized` | Missing/invalid app or admin token |
+| 404 | `not_found` | Uniform not-found (§1.3): byte-identical body for every gated rejection and every route miss under `/v1/documents` and `/v1/o` |
+| 404 | — | Bare route-miss / non-loopback internal probe: empty body, no `Allow` header (never references document state) |
+| 405 | — | Wrong method: `Allow` header on loopback internal-admin probes; axum defaults elsewhere; the byte/documents families answer the headerless uniform 404 instead (§1.3) |
+| 409 | `document_exists` | Signed-PUT replay / duplicate doc_id |
+| 413 | `payload_too_large` | Over-cap upload (`size exceeds the upload cap`) or aggregate quota (§2.3 A7, `quota exceeded`) |
+| 415 | `unsupported_media_type` | Unlisted declaration, sniff mismatch, or signed-`z` length mismatch |
+| 429 | `rate_limited` | Rate limit exceeded — always with `Retry-After` |
+| 500 | `internal_error` | Internal fault (details only in the log, §2.2) |
+| 503 | `service_unavailable` | Fail-closed audit write, unreadable manifest, missing credential row, absent §5.4 attestation for an identity app, **disk above the §7.3 watermark** |
 
 Corrupt-state signals on the byte path (`object missing`, `object corrupt`)
 answer 500, not 404 — a manifest row whose bytes vanished is corruption, and
@@ -636,23 +646,28 @@ deltas:
    so `PUT /v1/documents` reserves the app's per-object CAP (the honest upper
    bound) and the commit settles the lease down to the real size. The
    signed-PUT path leases the exact signed `z`.
-3. **Commit-time credential lookup** (§2.3): a vanished credential row at PUT
+3. **§5.4 runtime gate**: the at-rest attestation is re-checked on the BYTE
+   path (GET/HEAD/PUT `/v1/o/*`) — documents CRUD metadata still serves
+   without it, and a credential-less `app_id` inherits the global posture
+   rather than 503ing (the §2.3 uniform-404 discipline outranks the gate;
+   upload paths keep their fail-closed credential pre-checks).
+4. **Commit-time credential lookup** (§2.3): a vanished credential row at PUT
    completion is treated as "no quota is knowable" in the store layer; the
    fail-closed 503 for missing rows lives at the upload pre-checks
    (`resolve_upload_cap`) on both surfaces. The service never deletes
    credential rows, so the case is corrupt-state only.
-4. **Rate-limit surface** (§5.7): documents CRUD also carries a pre-auth
+5. **Rate-limit surface** (§5.7): documents CRUD also carries a pre-auth
    per-IP bucket, and the per-subject upload bucket also applies to the
    app-token multipart upload (one budget across both upload paths) — the
    design named only authorize + byte endpoints and the signed PUT.
-5. **GC trigger** (§6): the sweep takes no per-call parameters; per-run bounds
+6. **GC trigger** (§6): the sweep takes no per-call parameters; per-run bounds
    are fixed constants with the summary reporting truncation for re-trigger.
-6. **Media-type allowlist** (§5.3 "declared mime"): only `image/jpeg`
+7. **Media-type allowlist** (§5.3 "declared mime"): only `image/jpeg`
    (`image/jpg` normalizes), `image/png`, `image/gif`, `image/webp`,
    `application/pdf`, `application/zip`, `text/plain`, and
    `application/octet-stream` (passthrough, no sniff) are accepted; other
    declarations are a 415 before the body is read.
-7. **No node targeting** (§2.4/§4.1): M1 is single-node; `POST /v1/authorize`
+8. **No node targeting** (§2.4/§4.1): M1 is single-node; `POST /v1/authorize`
    always mints for the serving node (no owner-redirect hop).
 
 ---
