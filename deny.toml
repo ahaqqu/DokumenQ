@@ -1,0 +1,14 @@
+# cargo-deny configuration — the §8/§10-A10 M1 dependency-scanning gate.
+# CI runs `cargo deny check advisories` only (license/source policies are
+# the owner's later hardening call, not part of the A10 mandate).
+#
+# Defaults (advisories v2): vulnerability = deny; yanked/unmaintained =
+# warn (the ledger, not the gate). Pin any accepted-risk advisory here
+# with a dated note and a tracking issue.
+
+[advisories]
+version = 2
+ignore = [
+    # Example shape (keep sorted by removal date):
+    # { id = "RUSTSEC-0000-0000", reason = "accepted until <date> — tracked in #<n>" },
+]
