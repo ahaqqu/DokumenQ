@@ -27,7 +27,7 @@ use dokumenq::util;
 
 /// The one response every no-existence-leak rejection must produce — byte
 /// path and documents CRUD alike (R-A2, §2.3, §6).
-const UNIFORM_404_BODY: &[u8] = br#"{"error":"document not found"}"#;
+const UNIFORM_404_BODY: &[u8] = br#"{"error":{"code":"not_found","message":"document not found"}}"#;
 
 const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
 
@@ -1012,7 +1012,10 @@ async fn signed_put_replay_after_delete_stays_a_typed_conflict() {
     // (R2-A1); it is NOT the uniform 404.
     let res = put_bytes(&ta, &byte_uri, "text/plain", b"bytes".to_vec()).await;
     assert_eq!(res.status(), 409);
-    assert_eq!(body_json(res).await["error"], "document already exists");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "document already exists"
+    );
 
     // A GET URL minted before the delete answers the uniform 404 (§6)...
     let get_uri = get_url
@@ -1045,14 +1048,20 @@ async fn undecodable_path_segments_answer_a_typed_400() {
 
     let res = request(&ta, "GET", "/v1/documents/%FF", None).await;
     assert_eq!(res.status(), 400);
-    assert_eq!(body_json(res).await["error"], "invalid path parameter");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "invalid path parameter"
+    );
 
     // Same shape with a valid bearer: still the client error (the segment
     // fails before authentication), still no rows on either action label.
     let (_app_id, secret) = register_app(&ta).await;
     let res = request(&ta, "GET", "/v1/documents/%FF", Some(&secret)).await;
     assert_eq!(res.status(), 400);
-    assert_eq!(body_json(res).await["error"], "invalid path parameter");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "invalid path parameter"
+    );
 
     assert_eq!(
         ta.store

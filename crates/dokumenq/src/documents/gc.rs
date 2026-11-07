@@ -131,6 +131,8 @@ pub(crate) struct GcSummary {
     /// Expired quota reservations released by this run (§3.2 GC release of
     /// the §2.3 A7 leases — uploads that never completed).
     pub reservations_reaped: u64,
+    /// Abandoned `.part` uploads removed by the §3.3 temp sweep.
+    pub temp_parts_removed: usize,
     /// Soft-deleted documents past the grace window still queued (the
     /// document bound truncated this run).
     pub documents_remaining: bool,
@@ -170,6 +172,21 @@ pub(crate) async fn run_sweep(
     // too, so a missed sweep never leaks headroom for long.
     let reservations_reaped = state.store.reap_expired_reservations(now).await?;
 
+    // §3.3 temp sweep: the same rule the startup sweep enforces, folded into
+    // the sweep so a long-lived process converges without a restart. Failures
+    // are logged, never fatal (the next sweep retries).
+    let temp_parts_removed = match state
+        .objects
+        .sweep_temp_files(crate::storage::TEMP_PART_MAX_AGE_SECS)
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, "gc temp sweep failed; retrying next run (§3.3)");
+            0
+        }
+    };
+
     // Phase 1 — document collection: refs/grants/document rows drop in one
     // audited transaction per document, oldest deletion first, bounded.
     let mut collected: usize = 0;
@@ -180,7 +197,7 @@ pub(crate) async fn run_sweep(
         }
         let batch = state
             .store
-            .list_expired_soft_deleted(cutoff, budget as i64)
+            .list_expired_soft_deleted(cutoff, now, budget as i64)
             .await?;
         if batch.is_empty() {
             break;
@@ -194,11 +211,19 @@ pub(crate) async fn run_sweep(
                 &candidate.subject_kind,
                 &candidate.owner_subject,
             );
+            // §3.2/§9.1.9: each candidate's cutoff is ITS app's effective
+            // grace anchor — the per-app override wins, the global window
+            // otherwise. The collect predicate re-checks the same anchor
+            // (per-candidate, the dual-immunity invariant holds per row).
+            let candidate_cutoff = match candidate.gc_grace_days {
+                Some(days) => now - days.saturating_mul(86_400),
+                None => cutoff,
+            };
             let ok = state
                 .store
                 .collect_document(
                     &candidate.id,
-                    cutoff,
+                    candidate_cutoff,
                     AuditEntry {
                         node: &state.config.node_id,
                         app_id: Some(&candidate.app_id),
@@ -266,12 +291,13 @@ pub(crate) async fn run_sweep(
         }
     }
 
-    let documents_remaining = state.store.count_expired_soft_deleted(cutoff).await? > 0;
+    let documents_remaining = state.store.count_expired_soft_deleted(cutoff, now).await? > 0;
     let summary = GcSummary {
         documents_collected: collected as u64,
         objects_purged: purged,
         bytes_freed,
         reservations_reaped,
+        temp_parts_removed,
         documents_remaining,
         objects_truncated,
         skipped_fresh,

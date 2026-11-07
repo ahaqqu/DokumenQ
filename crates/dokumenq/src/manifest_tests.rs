@@ -83,6 +83,7 @@ async fn app_credential_round_trip_and_revocation() {
             quota_bytes: None,
             quota_objects: None,
             max_upload_bytes: None,
+            gc_grace_days: None,
             created_at: 1_000,
         })
         .await
@@ -96,6 +97,7 @@ async fn app_credential_round_trip_and_revocation() {
             quota_bytes: None,
             quota_objects: None,
             max_upload_bytes: None,
+            gc_grace_days: None,
             created_at: 1_000,
         })
         .await
@@ -1034,7 +1036,10 @@ async fn list_expired_soft_deleted_orders_filters_and_bounds() {
     }
 
     let cutoff = now - 30 * 86_400;
-    let expired = store.list_expired_soft_deleted(cutoff, 100).await.unwrap();
+    let expired = store
+        .list_expired_soft_deleted(cutoff, now, 100)
+        .await
+        .unwrap();
     let ids: Vec<&str> = expired.iter().map(|c| c.id.as_str()).collect();
     // Oldest deletion first, deterministic within a timestamp; live and
     // within-grace rows never appear.
@@ -1044,9 +1049,15 @@ async fn list_expired_soft_deleted_orders_filters_and_bounds() {
     assert_eq!(expired[0].subject_kind, "subject_tag");
 
     // The bound truncates deterministically; count reports the remainder.
-    let page = store.list_expired_soft_deleted(cutoff, 2).await.unwrap();
+    let page = store
+        .list_expired_soft_deleted(cutoff, now, 2)
+        .await
+        .unwrap();
     assert_eq!(page.len(), 2);
-    assert_eq!(store.count_expired_soft_deleted(cutoff).await.unwrap(), 3);
+    assert_eq!(
+        store.count_expired_soft_deleted(cutoff, now).await.unwrap(),
+        3
+    );
 }
 
 #[tokio::test]

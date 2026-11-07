@@ -598,7 +598,7 @@ async fn app_upload_rejects_bad_metadata_with_typed_400s_and_rows() {
     .await;
     assert_eq!(res.status(), 400);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "multipart metadata is malformed or oversized",
         "the bounded read fires, not the subject bound"
     );
@@ -619,7 +619,10 @@ async fn app_upload_rejects_bad_metadata_with_typed_400s_and_rows() {
     )
     .await;
     assert_eq!(res.status(), 400, "the field walk is part-count bounded");
-    assert_eq!(body_json(res).await["error"], "too many multipart parts");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "too many multipart parts"
+    );
 
     // A collection that violates the canonical-field policy (§5.2).
     let res = put_multipart(
@@ -702,7 +705,10 @@ async fn app_upload_rejects_content_violations_with_the_byte_path_errors() {
     )
     .await;
     assert_eq!(res.status(), 415);
-    assert_eq!(body_json(res).await["error"], "unsupported media type");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "unsupported media type"
+    );
 
     // Declared PNG, text bytes → sniff mismatch, 415, never override (§5.3).
     let res = put_multipart(
@@ -715,7 +721,7 @@ async fn app_upload_rejects_content_violations_with_the_byte_path_errors() {
     .await;
     assert_eq!(res.status(), 415);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "content does not match the declared type"
     );
 
@@ -730,7 +736,7 @@ async fn app_upload_rejects_content_violations_with_the_byte_path_errors() {
     .await;
     assert_eq!(res.status(), 400);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "content does not match the declared digest"
     );
 
@@ -744,7 +750,10 @@ async fn app_upload_rejects_content_violations_with_the_byte_path_errors() {
     )
     .await;
     assert_eq!(res.status(), 400);
-    assert_eq!(body_json(res).await["error"], "upload body is empty");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "upload body is empty"
+    );
 
     // File part without a content type → 400 (nothing to verify against).
     let mut body = Vec::new();
@@ -1225,7 +1234,10 @@ async fn headerless_stream_is_capped_by_the_whole_request_limit() {
         .await
         .unwrap();
     assert_eq!(res.status(), 413, "the whole-request ceiling fires");
-    assert_eq!(body_json(res).await["error"], "size exceeds the upload cap");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "size exceeds the upload cap"
+    );
     let row = sqlx::query("SELECT result FROM audit_log WHERE action = 'document.upload.reject'")
         .fetch_one(ta.store.pool())
         .await

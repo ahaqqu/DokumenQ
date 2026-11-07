@@ -45,17 +45,21 @@ use axum::extract::{
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method as HttpMethod, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::any;
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::json;
 
-use crate::audit::{RequestCtx, audit, audit_best_effort};
+use crate::audit::{RequestCtx, audit_best_effort};
+use crate::byte_contract::{
+    ByteDocument, ByteRange, apply_byte_headers, if_none_match_matches, parse_range, preflight,
+    resolve_byte_document,
+};
 use crate::error::{ApiError, uniform_not_found};
 use crate::http::AppState;
 use crate::manifest::{AuditEntry, NewDocument, StoreError, SubjectKind};
 use crate::rate_limit::gate_ip;
-use crate::signing::{Disposition, Method, UrlToken, VerifyError};
+use crate::signing::{Method, UrlToken, VerifyError};
 use crate::storage::{ObjectError, SNIFF_HEAD_BYTES};
 use crate::upload::{
     UploadCap, content_length_exceeds, content_mismatches, digest_mismatches, resolve_declared,
@@ -73,11 +77,18 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/{doc_id}",
-            get(get_object)
+            // The `any()` marker (R6-A4/D1-A1): MethodRouter::fallback
+            // responses would otherwise be stamped with the routed methods'
+            // `Allow` header — a wrong-method probe would answer the uniform
+            // 404 WITH `allow: GET,HEAD,PUT,OPTIONS` and prove the route
+            // exists in header form (the D1-A1 trap the internal routes
+            // were pinned against; §1.3 byte-identity holds only without
+            // the stamp).
+            any(gated_fallback)
+                .get(get_object)
                 .head(head_object)
                 .put(put_object)
                 .options(preflight)
-                .fallback(gated_fallback)
                 .layer(DefaultBodyLimit::disable()),
         )
         .route("/", any(gated_fallback))
@@ -165,7 +176,7 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
             // Routing only admits GET/HEAD/PUT; anything else fails closed.
             _ => return Err(uniform_not_found()),
         };
-        byte_gate(
+        let token = byte_gate(
             state,
             &ctx,
             reject_action(expected),
@@ -174,8 +185,40 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
             query.as_deref(),
         )
         .await
-        .map(|token| Self { token, doc_id, ctx })
-        .map_err(|()| uniform_not_found())
+        .map_err(|()| uniform_not_found())?;
+
+        // §5.4 (amendment 1 #4): the at-rest gate is a runtime posture, not
+        // a one-shot registration check — identity-class byte operations
+        // answer 503 whenever the vps-written attestation is absent, so an
+        // app cannot keep serving identity bytes after the file disappears
+        // (or was never provisioned on this node). The distinguishing
+        // result goes to the audit row; the body names the §5.4 cause.
+        let data_class = match state.store.find_app_data_class(&token.app_id).await {
+            Ok(dc) => dc,
+            Err(e) => return Err(ApiError::from(e).into_response()),
+        };
+        // A credential-less app_id is treated as NOT identity: the §5.4 gate
+        // must not become a credential-state oracle (a 503 here would
+        // distinguish "unknown app" from "missing document" — the uniform
+        // 404 below already answers that case, §2.3). Upload paths keep
+        // their own fail-closed pre-checks (resolve_upload_cap).
+        if data_class.as_deref() == Some("identity") && !state.config.at_rest_attested() {
+            byte_reject_audit(
+                state,
+                &ctx,
+                reject_action(expected),
+                &doc_id,
+                Some(&token),
+                "at_rest_unattested",
+            )
+            .await;
+            return Err(ApiError::Unavailable(
+                "data_class=identity requires the §5.4 at-rest attestation on this host",
+            )
+            .into_response());
+        }
+
+        Ok(Self { token, doc_id, ctx })
     }
 }
 
@@ -224,7 +267,7 @@ fn reject_action(method: Method) -> &'static str {
 /// the action/node/IP/result always remain. Signed-PUT rejections double as
 /// the §7.5 upload-reject counters (reason labels in the fixed
 /// [`crate::metrics::Metrics`] set; unknown labels fold into `other`).
-async fn byte_reject_audit(
+pub(crate) async fn byte_reject_audit(
     state: &AppState,
     ctx: &RequestCtx,
     action: &'static str,
@@ -251,331 +294,39 @@ async fn byte_reject_audit(
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// §2.6 browser transfer contract: CORS echo, hygiene headers, Range, ETag
-// ---------------------------------------------------------------------------
-
-/// The §2.6 hygiene set on every byte response (nosniff, no-referrer, CORP,
-/// sandbox CSP, private no-store). `Range`-shaping headers are added by the
-/// handlers.
-const BYTE_HYGIENE: [(&str, &str); 5] = [
-    ("x-content-type-options", "nosniff"),
-    ("referrer-policy", "no-referrer"),
-    ("cross-origin-resource-policy", "cross-origin"),
-    ("content-security-policy", "default-src 'none'; sandbox"),
-    ("cache-control", "private, no-store"),
-];
-
-/// Applies the hygiene set (and the §2.6 CORS echo when the request carried
-/// a matched Origin) onto a byte response. `allow_origins` is the verified
-/// app's allowlist — the echo names the MATCHED entry, never `*` (§2.6).
-fn apply_byte_headers(response: &mut Response, origin: Option<&str>, allowlist: &[String]) {
-    let headers = response.headers_mut();
-    for (name, value) in BYTE_HYGIENE {
-        if let Ok(value) = value.parse::<axum::http::HeaderValue>() {
-            headers.insert(axum::http::HeaderName::from_static(name), value);
-        }
-    }
-    let Some(origin) = origin else {
-        return;
-    };
-    let Some(matched) = crate::cors::match_origin(origin, allowlist) else {
-        return;
-    };
-    if let Ok(value) = matched.parse::<axum::http::HeaderValue>() {
-        headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-    }
-    headers.append(
-        axum::http::header::VARY,
-        axum::http::HeaderValue::from_static("Origin"),
-    );
-    headers.insert(
-        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        axum::http::HeaderValue::from_static(
-            "content-disposition, content-length, etag, x-request-id",
-        ),
-    );
-}
-
-/// Resolves the CORS echo inputs for a verified byte request: the request's
-/// Origin header and the signing app's allowlist (`None` = unknown app —
-/// corrupt state, treated as an empty allowlist).
-async fn cors_inputs(
-    state: &AppState,
-    headers: &HeaderMap,
-    app_id: &str,
-) -> (Option<String>, Vec<String>) {
-    let origin = headers
-        .get(axum::http::header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let allowlist = state
-        .store
-        .find_app_allowed_origins(app_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    (origin, allowlist)
-}
-
-/// The §2.6 CORS preflight: `OPTIONS /v1/o/{doc_id}` is answered BEFORE
-/// signature verification (a preflight carries no signed method), bounded
-/// by the per-IP bucket, and writes NO audit row. The allowlist is looked
-/// up from the URL's `a=` app id — the request is unsigned, so nothing here
-/// authorizes anything: a preflight that echoes a matched origin still
-/// faces the signature gate on the actual request. No `Access-Control-
-/// Allow-Credentials`: the signed URL IS the credential (§2.6).
-async fn preflight(
-    State(state): State<Arc<AppState>>,
-    _limit: ByteIpLimit,
-    Path(doc_id): Path<String>,
-    RawQuery(query): RawQuery,
-    headers: HeaderMap,
-) -> Response {
-    let _ = doc_id; // the preflight authorizes nothing; the id is never read
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    let headers_mut = response.headers_mut();
-    headers_mut.append(
-        axum::http::header::VARY,
-        axum::http::HeaderValue::from_static("Origin"),
-    );
-    let Some(origin) = headers
-        .get(axum::http::header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return response;
-    };
-    // The app id from the (unsigned) query — bounded through the same
-    // canonical-field policy before it reaches a manifest lookup.
-    let app_id = query
-        .as_deref()
-        .and_then(|q| {
-            q.split('&').find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                (k == "a").then_some(v)
-            })
-        })
-        .and_then(percent_decode_query)
-        .and_then(|a| util::audit_bounded(&a).map(str::to_owned));
-    let Some(app_id) = app_id else {
-        return response;
-    };
-    let allowlist = state
-        .store
-        .find_app_allowed_origins(&app_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let Some(matched) = crate::cors::match_origin(origin, &allowlist) else {
-        // No entry matched: no CORS headers → the browser blocks the actual
-        // request. The preflight itself still answers 204 (§2.6 contract).
-        return response;
-    };
-    let headers_mut = response.headers_mut();
-    for (name, value) in [
-        (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, matched),
-        (
-            axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
-            "GET, PUT, HEAD, OPTIONS",
-        ),
-        (
-            axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "content-type, content-disposition",
-        ),
-        (
-            axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            "content-disposition, content-length, etag, x-request-id",
-        ),
-        (axum::http::header::ACCESS_CONTROL_MAX_AGE, "600"),
-    ] {
-        if let Ok(value) = value.parse::<axum::http::HeaderValue>() {
-            headers_mut.insert(name, value);
-        }
-    }
-    response
-}
-
-/// Percent-decodes a query value leniently (the preflight's `a=` is
-/// unsigned; an undecodable value simply matches nothing).
-fn percent_decode_query(value: &str) -> Option<String> {
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8()
-        .ok()
-        .map(|c| c.into_owned())
-}
-
-/// One parsed single-byte-range (§2.6: "a single `Range` → 206"; multi-range
-/// is answered with the full 200).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ByteRange {
-    /// Inclusive (start, end) clamped to the object size.
-    Single(u64, u64),
-    /// Syntactically valid but outside the object → 416.
-    Unsatisfiable,
-    /// Malformed or multi-range → ignore the header, serve the full 200
-    /// (RFC 9110 §14.2: an invalid Range is ignored, not an error).
-    Ignore,
-}
-
-/// Parses a `Range` header against an object of `size` bytes (§2.6).
-/// Supported: `bytes=start-end`, `bytes=start-`, `bytes=-suffix`. A comma
-/// (multi-range) or any malformed shape is [`ByteRange::Ignore`].
-fn parse_range(header: &str, size: u64) -> ByteRange {
-    let header = header.trim();
-    let Some(spec) = header.strip_prefix("bytes=") else {
-        return ByteRange::Ignore;
-    };
-    // Multi-range: one range only, per §2.6 (the full 200 otherwise).
-    if spec.contains(',') {
-        return ByteRange::Ignore;
-    }
-    let spec = spec.trim();
-    if let Some((start_raw, end_raw)) = spec.split_once('-') {
-        let start_raw = start_raw.trim();
-        let end_raw = end_raw.trim();
-        if start_raw.is_empty() {
-            // Suffix form: last N bytes.
-            let Ok(n) = end_raw.parse::<u64>() else {
-                return ByteRange::Ignore;
-            };
-            if n == 0 || size == 0 {
-                return ByteRange::Unsatisfiable;
-            }
-            let start = size.saturating_sub(n);
-            return ByteRange::Single(start, size - 1);
-        }
-        let Ok(start) = start_raw.parse::<u64>() else {
-            return ByteRange::Ignore;
-        };
-        if start >= size {
-            return ByteRange::Unsatisfiable;
-        }
-        let end = match end_raw.parse::<u64>() {
-            Ok(end) if end >= start => end.min(size - 1),
-            Ok(_) => return ByteRange::Ignore, // end < start: malformed
-            Err(_) => size - 1,                // open form: bytes=start-
-        };
-        ByteRange::Single(start, end)
-    } else {
-        ByteRange::Ignore
-    }
-}
-
-/// Strong ETag (§2.6): the sha256 IS the identity — content addressing makes
-/// the digest the version tag for free.
-fn etag_value(sha256: &str) -> String {
-    format!("\"{sha256}\"")
-}
-
-/// Evaluates `If-None-Match` against the object's ETag (§2.6: 304 on
-/// match). Handles `*`, comma lists, and `W/` weak prefixes (compared
-/// weakly — our tags are always strong, so a weak marker never matches a
-/// different digest).
-fn if_none_match_matches(header: &str, etag: &str) -> bool {
-    header.split(',').any(|candidate| {
-        let candidate = candidate.trim();
-        if candidate == "*" {
-            return true;
-        }
-        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
-        candidate == etag
-    })
-}
-
-/// `GET /v1/o/{doc_id}?…` (§6, §2.6): stream bytes. Range (single → 206,
-/// multi/invalid → 200 full, unsatisfiable → 416), strong ETag +
-/// `If-None-Match` → 304, the §2.6 hygiene set, and the CORS echo for a
-/// matched Origin. Disposition honored (inline vs attachment); audited
-/// fail-closed before any byte leaves the node.
+/// `GET /v1/o/{doc_id}?…` (§6, §2.6): stream bytes. The lookup, sanity,
+/// audit, and CORS/ETag/disposition inputs are the shared
+/// [`resolve_byte_document`] core; only the response shape lives here —
+/// `If-None-Match` → 304, single Range → 206, unsatisfiable → 416,
+/// multi/malformed → the full 200 (RFC 9110 §14.2).
 async fn get_object(
     State(state): State<Arc<AppState>>,
     _limit: ByteIpLimit,
     VerifiedByteToken { token, doc_id, ctx }: VerifiedByteToken,
     headers: HeaderMap,
 ) -> Response {
-    // App-scoped, live-only lookup (§5.2, §2.3): missing, foreign, or
-    // soft-deleted documents all map to the uniform response.
-    let doc = match state.store.find_live_document(&token.app_id, &doc_id).await {
-        Ok(Some(doc)) => doc,
-        Ok(None) => {
-            byte_reject_audit(
-                &state,
-                &ctx,
-                "object.get.reject",
-                &doc_id,
-                Some(&token),
-                "not_found",
-            )
-            .await;
-            return uniform_not_found();
-        }
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-
-    // Object presence and size sanity before any bytes or audit rows: a
-    // manifest row whose bytes vanished is a corruption signal (§3.1 free
-    // integrity checks), not a 404.
-    let (mut file, len) = match state.objects.open(&doc.sha256).await {
-        Ok(found) => found,
-        Err(ObjectError::Missing) => {
-            tracing::error!(doc_id, sha256 = %doc.sha256, "object missing for live document");
-            state.metrics.object_missing();
-            byte_reject_audit(
-                &state,
-                &ctx,
-                "object.get.reject",
-                &doc_id,
-                Some(&token),
-                "object_missing",
-            )
-            .await;
-            return ApiError::Internal("object missing".into()).into_response();
-        }
-        Err(e) => {
-            tracing::error!(doc_id, error = %e, "object open failed");
-            return ApiError::from(e).into_response();
-        }
-    };
-    if len != doc.size.unsigned_abs() {
-        tracing::error!(
-            doc_id,
-            manifest_size = doc.size,
-            disk_size = len,
-            "object size mismatch"
-        );
-        byte_reject_audit(
-            &state,
-            &ctx,
-            "object.get.reject",
-            &doc_id,
-            Some(&token),
-            "object_corrupt",
-        )
-        .await;
-        return ApiError::Internal("object corrupt".into()).into_response();
-    }
-
-    // §5.5 fail-closed: the audit row must exist before bytes leave the node
-    // (the same rule PR #6 A2 pinned for mints).
-    if let Err(e) = audit(
+    let ByteDocument {
+        doc,
+        mut file,
+        len,
+        origin,
+        allowlist,
+        etag,
+        disposition,
+    } = match resolve_byte_document(
         &state,
+        &token,
+        &doc_id,
         &ctx,
-        Some(&token.app_id),
-        Some(&token.subject_tag),
+        "object.get.reject",
         "object.get",
-        Some(&doc_id),
-        "ok",
+        &headers,
     )
     .await
     {
-        tracing::warn!(error = %e, "byte GET audit write failed; failing closed (§5.5)");
-        return ApiError::Unavailable("service temporarily unavailable").into_response();
-    }
-
-    let (origin, allowlist) = cors_inputs(&state, &headers, &token.app_id).await;
-    let etag = etag_value(&doc.sha256);
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
+    };
 
     // §2.6: If-None-Match is evaluated before Range — a match is a 304 with
     // the metadata set and no body.
@@ -600,14 +351,6 @@ async fn get_object(
         .and_then(|v| v.to_str().ok())
         .map(|header| parse_range(header, len))
         .unwrap_or(ByteRange::Ignore);
-
-    // Disposition per the signed `d` parameter (§6), always with a
-    // sanitized basename (§5.3).
-    let filename = util::sanitize_filename(&doc.filename);
-    let disposition = match token.disposition {
-        Disposition::Inline => format!("inline; filename=\"{filename}\""),
-        Disposition::Attachment => format!("attachment; filename=\"{filename}\""),
-    };
 
     match range {
         ByteRange::Single(start, end) => {
@@ -674,85 +417,36 @@ async fn get_object(
 }
 
 /// `HEAD /v1/o/{doc_id}?…` (§6): headers only, under a get signature — the
-/// same gate, metadata set, ETag/`If-None-Match` and hygiene as GET, no
-/// body, audited as `object.head` (§6).
+/// same [`resolve_byte_document`] core as GET (identical gate, sanity,
+/// fail-closed audit as `object.head`, ETag/`If-None-Match`, CORS echo),
+/// with only the response shape differing: no body, never streamed.
 async fn head_object(
     State(state): State<Arc<AppState>>,
     _limit: ByteIpLimit,
     VerifiedByteToken { token, doc_id, ctx }: VerifiedByteToken,
     headers: HeaderMap,
 ) -> Response {
-    let doc = match state.store.find_live_document(&token.app_id, &doc_id).await {
-        Ok(Some(doc)) => doc,
-        Ok(None) => {
-            byte_reject_audit(
-                &state,
-                &ctx,
-                "object.head.reject",
-                &doc_id,
-                Some(&token),
-                "not_found",
-            )
-            .await;
-            return uniform_not_found();
-        }
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    // HEAD never serves bytes; the §3.1 sanity check still guards the
-    // metadata it reports (a wrong size would lie in Content-Length).
-    let (_, len) = match state.objects.open(&doc.sha256).await {
-        Ok(found) => found,
-        Err(ObjectError::Missing) => {
-            tracing::error!(doc_id, sha256 = %doc.sha256, "object missing for live document");
-            state.metrics.object_missing();
-            byte_reject_audit(
-                &state,
-                &ctx,
-                "object.head.reject",
-                &doc_id,
-                Some(&token),
-                "object_missing",
-            )
-            .await;
-            return ApiError::Internal("object missing".into()).into_response();
-        }
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    if len != doc.size.unsigned_abs() {
-        tracing::error!(doc_id, "object size mismatch");
-        byte_reject_audit(
-            &state,
-            &ctx,
-            "object.head.reject",
-            &doc_id,
-            Some(&token),
-            "object_corrupt",
-        )
-        .await;
-        return ApiError::Internal("object corrupt".into()).into_response();
-    }
-
-    if let Err(e) = audit(
+    let ByteDocument {
+        doc,
+        file: _,
+        len,
+        origin,
+        allowlist,
+        etag,
+        disposition,
+    } = match resolve_byte_document(
         &state,
+        &token,
+        &doc_id,
         &ctx,
-        Some(&token.app_id),
-        Some(&token.subject_tag),
+        "object.head.reject",
         "object.head",
-        Some(&doc_id),
-        "ok",
+        &headers,
     )
     .await
     {
-        tracing::warn!(error = %e, "byte HEAD audit write failed; failing closed (§5.5)");
-        return ApiError::Unavailable("service temporarily unavailable").into_response();
-    }
-
-    let (origin, allowlist) = cors_inputs(&state, &headers, &token.app_id).await;
-    let etag = etag_value(&doc.sha256);
-    let filename = util::sanitize_filename(&doc.filename);
-    let disposition = match token.disposition {
-        Disposition::Inline => format!("inline; filename=\"{filename}\""),
-        Disposition::Attachment => format!("attachment; filename=\"{filename}\""),
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
     };
 
     // §2.6: HEAD answers the same conditional GET semantics.

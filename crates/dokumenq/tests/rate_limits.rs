@@ -29,7 +29,7 @@ use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Signer, SigningKey};
 
 const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
-const UNIFORM_404_BODY: &[u8] = br#"{"error":"document not found"}"#;
+const UNIFORM_404_BODY: &[u8] = br#"{"error":{"code":"not_found","message":"document not found"}}"#;
 
 struct TestApp {
     app: Router,
@@ -265,7 +265,10 @@ async fn authorize_per_app_limit_429s_with_retry_after_and_no_audit_rows() {
         retry_after(&res) >= 1,
         "Retry-After must be a positive hint"
     );
-    assert_eq!(body_json(res).await["error"], "rate limit exceeded");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "rate limit exceeded"
+    );
 
     // R2-A4: the throttled requests consumed the limiter, not the audit log.
     assert_eq!(audit_count(&ta, "authorize.mint").await, 2);

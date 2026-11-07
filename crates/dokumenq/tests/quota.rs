@@ -214,7 +214,7 @@ async fn authorize_put_over_the_bytes_quota_answers_the_uniform_413() {
     .await;
     assert_eq!(res.status(), 413, "§2.3/A9: quota is the uniform 413");
     let body = body_json(res).await;
-    assert_eq!(body["error"], "quota exceeded");
+    assert_eq!(body["error"]["message"], "quota exceeded");
     // The 413 carried a reject row (§5.5) — the quota gate is an operation.
     let row: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM audit_log WHERE action = 'authorize.reject' AND result = 'too_large'",
@@ -342,7 +342,7 @@ async fn the_objects_quota_counts_live_documents() {
     .await;
     assert_eq!(res.status(), 413);
     let body = body_json(res).await;
-    assert_eq!(body["error"], "quota exceeded");
+    assert_eq!(body["error"]["message"], "quota exceeded");
 }
 
 #[tokio::test]

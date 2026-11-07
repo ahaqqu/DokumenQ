@@ -525,6 +525,46 @@ pub enum SecretsError {
     SigningKeyPreviousRead(String, String),
     #[error("subject-tag key file unreadable ({0}): {1}")]
     SubjectTagKeyRead(String, String),
+    /// §5.9 fail-closed: a secret path must BE a regular file — a symlink,
+    /// FIFO or directory on a secret path is a provisioning fault (a symlink
+    /// would silently retarget a secret onto attacker-controllable state).
+    #[error("secret file {0} is not a regular file (§5.9)")]
+    SecretFileNotRegular(String),
+    /// §5.9 fail-closed: group/world-accessible secrets are rejected — the
+    /// file must be owner-only (0600), matching the provisioning contract.
+    #[error("secret file {0} is group/world-accessible (§5.9 requires owner-only 0600)")]
+    SecretFilePermissions(String),
+}
+
+/// §5.9: "On startup the service asserts each secret path is a regular
+/// file, not group/world-accessible, and fails closed otherwise." Runs
+/// BEFORE the bytes are read, at every secret read site
+/// (`SigningKey::from_file_with`, `AdminToken::from_file`) — LoadCredential
+/// copies are regular 0600 files and pass; dev-mode paths get the same
+/// assertion, so a sloppy fixture cannot train the wrong habit.
+///
+/// `symlink_metadata` deliberately does NOT follow symlinks: a symlink on a
+/// secret path is rejected even when its target would satisfy the checks.
+/// Stat failures fold into the existing per-file read variants via the
+/// callers' mapping (an unreadable path is a read failure either way).
+pub(crate) fn assert_secret_file(
+    path: &Path,
+    stat_error: impl Fn(String, String) -> SecretsError,
+) -> Result<(), SecretsError> {
+    let display = path.display().to_string();
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| stat_error(display.clone(), e.to_string()))?;
+    if !meta.is_file() {
+        return Err(SecretsError::SecretFileNotRegular(display));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(SecretsError::SecretFilePermissions(display));
+        }
+    }
+    Ok(())
 }
 
 fn read_trimmed(path: &Path) -> Result<Vec<u8>, (String, String)> {
@@ -552,6 +592,9 @@ impl std::fmt::Debug for AdminToken {
 
 impl AdminToken {
     pub fn from_file(path: &Path) -> Result<Self, SecretsError> {
+        // §5.9 fail-closed: regular-file + owner-only assertions precede the
+        // read (the same contract the signing keys enforce).
+        assert_secret_file(path, SecretsError::AdminTokenRead)?;
         let bytes = read_trimmed(path).map_err(|(p, e)| SecretsError::AdminTokenRead(p, e))?;
         Self::from_bytes(bytes)
     }
@@ -580,6 +623,117 @@ impl AdminToken {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// §5.9 fixture: a Config whose secret paths live in a temp dir the
+    /// test controls, so the assertion shapes (0600 regular file, 0644,
+    /// symlink) can be exercised end-to-end through [`Secrets::load`].
+    struct SecretFixture {
+        dir: tempfile::TempDir,
+        config: Config,
+    }
+
+    impl SecretFixture {
+        /// Writes a secret file with the given mode (0600 = valid §5.9).
+        /// Files land in the data root the config's secret paths point at.
+        fn write(&self, name: &str, bytes: &[u8], mode: u32) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.dir.path().join("root").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+    }
+
+    impl SecretFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            let vars = HashMap::from([
+                (ENV_NODE_ID, "n1".to_string()),
+                (
+                    ENV_SIGNING_SECRET_FILE,
+                    root.join("signing.key").display().to_string(),
+                ),
+                (
+                    ENV_ADMIN_TOKEN_FILE,
+                    root.join("admin.token").display().to_string(),
+                ),
+                (ENV_BASE_URL, "https://dokumenq.ahaqqu.com".to_string()),
+                (ENV_DATA_ROOT, root.display().to_string()),
+            ]);
+            let config = Config::load(lookup_from(&vars)).unwrap();
+            Self { dir, config }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secrets_load_from_regular_owner_only_files() {
+        let fx = SecretFixture::new();
+        fx.write("signing.key", &[0x5E; 32], 0o600);
+        fx.write("admin.token", b"synthetic-admin-token-0123456789", 0o600);
+        let secrets = Secrets::load(&fx.config).expect("0600 regular files pass §5.9");
+        assert_eq!(secrets.signing_key.kid().len(), 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_or_world_readable_secret_files_are_rejected() {
+        let fx = SecretFixture::new();
+        fx.write("signing.key", &[0x5E; 32], 0o600);
+        // The admin token is the violated file (each shape pinned once; the
+        // assertion is shared, so one surface proves the check runs).
+        fx.write("admin.token", b"synthetic-admin-token-0123456789", 0o644);
+        assert!(
+            matches!(
+                Secrets::load(&fx.config),
+                Err(SecretsError::SecretFilePermissions(ref p)) if p.ends_with("admin.token")
+            ),
+            "§5.9: a 0644 secret must fail closed"
+        );
+        // 0644 on the signing key too (group-readable).
+        fx.write("admin.token", b"synthetic-admin-token-0123456789", 0o600);
+        fx.write("signing.key", &[0x5E; 32], 0o640);
+        assert!(matches!(
+            Secrets::load(&fx.config),
+            Err(SecretsError::SecretFilePermissions(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_secret_files_are_rejected() {
+        let mut fx = SecretFixture::new();
+        fx.write("admin.token", b"synthetic-admin-token-0123456789", 0o600);
+        // The target is a perfectly provisioned 0600 regular file — but the
+        // CONFIGURED path is a symlink to it: §5.9 rejects the path without
+        // following it, so a secret cannot be silently retargeted.
+        let target = fx.write("real-signing.key", &[0x5E; 32], 0o600);
+        let link = fx.dir.path().join("root").join("signing.key");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        fx.config.signing_secret_file = link.clone();
+        assert!(
+            matches!(
+                Secrets::load(&fx.config),
+                Err(SecretsError::SecretFileNotRegular(ref p)) if *p == link.display().to_string()
+            ),
+            "a symlinked secret path must fail closed even with a valid target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_secret_files_fail_as_reads_not_assertions() {
+        let fx = SecretFixture::new();
+        fx.write("admin.token", b"synthetic-admin-token-0123456789", 0o600);
+        // No signing key file at all: a stat failure folds into the read
+        // variant (fail-closed either way, §5.9).
+        assert!(matches!(
+            Secrets::load(&fx.config),
+            Err(SecretsError::SigningSecretRead(_, _))
+        ));
+    }
 
     fn lookup_from<'a>(
         map: &'a HashMap<&'static str, String>,

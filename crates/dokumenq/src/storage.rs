@@ -16,12 +16,19 @@
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+
+use crate::util;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
 /// Head size the HTTP layer needs for magic-byte sniffing (WebP's signature
 /// reaches 12 bytes; the extra headroom covers container variants).
 pub const SNIFF_HEAD_BYTES: usize = 64;
+
+/// The §3.3 max age for abandoned in-flight uploads (1 hour — a wide margin
+/// over the slowest honest capped upload). Both the startup sweep and the
+/// GC sweep's lease phase use it.
+pub const TEMP_PART_MAX_AGE_SECS: i64 = 3_600;
 
 #[derive(Debug, Error)]
 pub enum ObjectError {
@@ -127,6 +134,48 @@ impl ObjectStore {
             },
             data_dir: self.data_dir.clone(),
         })
+    }
+
+    /// §3.3 temp sweep: removes `{data_dir}/tmp/*.part` files older than
+    /// `max_age_secs` (mtime), returning the count. Abandoned uploads —
+    /// crashes, client disconnects, SIGKILL — would otherwise accumulate
+    /// forever: the GC's listing deliberately skips `tmp/` (in-flight
+    /// staging is never an object), so this sweep is the only reclamation
+    /// path. Called at startup (§3.3: "temp sweep at startup") and by the
+    /// GC sweep's lease phase so a long-lived process converges too.
+    ///
+    /// Only `*.part` names are touched — never anything else the tmp dir
+    /// might hold; an absent tmp dir is a clean no-op (nothing staged yet).
+    pub async fn sweep_temp_files(&self, max_age_secs: i64) -> Result<usize, ObjectError> {
+        let tmp_dir = self.data_dir.join("tmp");
+        let mut entries = match tokio::fs::read_dir(&tmp_dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let cutoff = util::unix_now().saturating_sub(max_age_secs);
+        let mut removed = 0usize;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("part") {
+                continue;
+            }
+            let meta = match tokio::fs::metadata(&path).await {
+                Ok(meta) => meta,
+                Err(_) => continue, // raced away mid-walk — nothing to sweep
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(i64::MAX); // an unreadable clock is never "old"
+            if mtime <= cutoff {
+                tokio::fs::remove_file(&path).await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Lists up to `max` objects from the content-addressed store (§3.1),
@@ -354,6 +403,44 @@ mod tests {
             w.write(chunk).await?;
         }
         w.finish().await
+    }
+
+    /// Ages a file's mtime into the past (§3.3 sweep fixture; std-only).
+    fn age_file(path: &Path, secs_ago: i64) {
+        let mtime = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs((util::unix_now() - secs_ago).max(0) as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn temp_sweep_removes_only_old_part_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let tmp = dir.path().join("data/tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let old = tmp.join("old.part");
+        std::fs::write(&old, b"abandoned").unwrap();
+        age_file(&old, 3_600); // exactly the boundary: old enough
+        let fresh = tmp.join("fresh.part");
+        std::fs::write(&fresh, b"in-flight").unwrap(); // now = not old
+        let stray = tmp.join("keep-me.bin");
+        std::fs::write(&stray, b"not a part file").unwrap();
+        age_file(&stray, 9_999);
+
+        let removed = s.sweep_temp_files(TEMP_PART_MAX_AGE_SECS).await.unwrap();
+        assert_eq!(removed, 1, "the aged .part goes, everything else stays");
+        assert!(!old.exists());
+        assert!(fresh.exists(), "a fresh in-flight upload is never touched");
+        assert!(stray.exists(), "only *.part names are swept");
+        // An absent tmp dir is a clean no-op (nothing staged yet).
+        std::fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(s.sweep_temp_files(TEMP_PART_MAX_AGE_SECS).await.unwrap(), 0);
     }
 
     #[tokio::test]

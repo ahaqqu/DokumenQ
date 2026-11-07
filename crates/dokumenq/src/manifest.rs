@@ -106,6 +106,11 @@ pub struct NewAppCredential<'a> {
     pub quota_bytes: Option<i64>,
     pub quota_objects: Option<i64>,
     pub max_upload_bytes: Option<i64>,
+    /// §3.2/§9.1.9 per-app soft-delete → hard-delete window override, in
+    /// days. `None` = the global `DOKUMENQ_GC_GRACE_DAYS`; `Some(0)` is the
+    /// vault's hard-delete contract (the global knob forbids 0, the per-app
+    /// override exists exactly to allow it).
+    pub gc_grace_days: Option<i64>,
     pub created_at: i64,
 }
 
@@ -119,6 +124,8 @@ pub struct AppAdminView {
     pub quota_bytes: Option<i64>,
     pub quota_objects: Option<i64>,
     pub max_upload_bytes: Option<i64>,
+    /// §3.2 per-app GC grace override (`None` = global default, §9.1.9).
+    pub gc_grace_days: Option<i64>,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
 }
@@ -253,6 +260,10 @@ pub struct GcCandidate {
     pub owner_subject: String,
     pub subject_kind: String,
     pub deleted_at: i64,
+    /// §3.2/§9.1.9: the app's grace override as stored (`None` = inherit
+    /// the global window). The sweep derives each candidate's effective
+    /// cutoff from it — the collect predicate re-checks per candidate.
+    pub gc_grace_days: Option<i64>,
 }
 
 /// A completed upload to record (§3.2 `documents` + `object_refs`).
@@ -603,8 +614,9 @@ impl Store {
     pub async fn insert_app_credential(&self, app: NewAppCredential<'_>) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO app_credentials (app_id, secret_hash, allowed_origins, data_class,
-                                        quota_bytes, quota_objects, max_upload_bytes, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                        quota_bytes, quota_objects, max_upload_bytes,
+                                        gc_grace_days, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(app.app_id)
         .bind(app.secret_hash)
@@ -613,10 +625,22 @@ impl Store {
         .bind(app.quota_bytes)
         .bind(app.quota_objects)
         .bind(app.max_upload_bytes)
+        .bind(app.gc_grace_days)
         .bind(app.created_at)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// §5.4 runtime gate input: the app's stored `data_class` (§2.3).
+    /// `None` = unknown app (corrupt state on the byte path — the signed
+    /// URL names an app that just verified, so the row must exist).
+    pub async fn find_app_data_class(&self, app_id: &str) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query("SELECT data_class FROM app_credentials WHERE app_id = ?1")
+            .bind(app_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get("data_class")))
     }
 
     /// The §2.6 CORS allowlist for one app (by id). `None` = unknown app;
@@ -646,7 +670,7 @@ impl Store {
     pub async fn list_apps(&self) -> Result<Vec<AppAdminView>, StoreError> {
         Ok(sqlx::query_as::<_, AppAdminView>(
             "SELECT app_id, allowed_origins, data_class, quota_bytes, quota_objects,
-                    max_upload_bytes, created_at, revoked_at
+                    max_upload_bytes, gc_grace_days, created_at, revoked_at
              FROM app_credentials
              ORDER BY created_at ASC, app_id ASC",
         )
@@ -875,19 +899,36 @@ impl Store {
     /// by `(deleted_at, id)` so a bounded sweep makes monotonic progress and
     /// re-runs are resumable; at most `limit` rows are returned (the sweep's
     /// per-run bound).
+    /// Lists soft-deleted documents whose app's effective grace window has
+    /// closed (§9 Q6, §3.2/§9.1.9 per-app override): a row is collectible
+    /// exactly when `deleted_at <= now - effective_grace_days * 86_400`,
+    /// where the effective grace is the app's `gc_grace_days` override and
+    /// the global default otherwise (a credential-less app inherits the
+    /// global window). `global_cutoff` is `now - global_days * 86_400` —
+    /// precomputed by the caller (which owns the config). Ordered
+    /// deterministically by `(deleted_at, id)` so a bounded sweep makes
+    /// monotonic progress and re-runs are resumable; at most `limit` rows.
     pub async fn list_expired_soft_deleted(
         &self,
-        cutoff: i64,
+        global_cutoff: i64,
+        now: i64,
         limit: i64,
     ) -> Result<Vec<GcCandidate>, StoreError> {
         Ok(sqlx::query_as::<_, GcCandidate>(
-            "SELECT id, app_id, owner_subject, subject_kind, deleted_at
-             FROM documents
-             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1
-             ORDER BY deleted_at ASC, id ASC
-             LIMIT ?2",
+            "SELECT d.id, d.app_id, d.owner_subject, d.subject_kind, d.deleted_at,
+                    a.gc_grace_days
+             FROM documents d
+             LEFT JOIN app_credentials a ON a.app_id = d.app_id
+             WHERE d.deleted_at IS NOT NULL
+               AND d.deleted_at <= CASE
+                     WHEN a.gc_grace_days IS NULL THEN ?1
+                     ELSE ?2 - a.gc_grace_days * 86400
+                   END
+             ORDER BY d.deleted_at ASC, d.id ASC
+             LIMIT ?3",
         )
-        .bind(cutoff)
+        .bind(global_cutoff)
+        .bind(now)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?)
@@ -896,12 +937,22 @@ impl Store {
     /// How many soft-deleted documents are still past the grace window (§9
     /// Q6). Read-only; the sweep reports it so a bounded run can tell the
     /// operator to re-trigger.
-    pub async fn count_expired_soft_deleted(&self, cutoff: i64) -> Result<i64, StoreError> {
+    pub async fn count_expired_soft_deleted(
+        &self,
+        global_cutoff: i64,
+        now: i64,
+    ) -> Result<i64, StoreError> {
         let row = sqlx::query(
-            "SELECT COUNT(*) AS n FROM documents
-             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+            "SELECT COUNT(*) AS n FROM documents d
+             LEFT JOIN app_credentials a ON a.app_id = d.app_id
+             WHERE d.deleted_at IS NOT NULL
+               AND d.deleted_at <= CASE
+                     WHEN a.gc_grace_days IS NULL THEN ?1
+                     ELSE ?2 - a.gc_grace_days * 86400
+                   END",
         )
-        .bind(cutoff)
+        .bind(global_cutoff)
+        .bind(now)
         .fetch_one(&self.pool)
         .await?;
         Ok(row.get::<i64, _>("n"))

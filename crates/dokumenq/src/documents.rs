@@ -53,10 +53,11 @@
 use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::any;
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -66,7 +67,7 @@ use serde_json::json;
 use crate::app_auth::{AppAction, AppIdentity, DocIdentity};
 use crate::audit::{RequestCtx, audit, audit_best_effort};
 use crate::canonical::{normalize_subject_field, valid_canonical_field};
-use crate::error::{ApiError, uniform_404, uniform_not_found};
+use crate::error::{ApiError, uniform_not_found};
 use crate::http::AppState;
 use crate::manifest::{DocumentRecord, ListFilter, SoftDeleteOutcome, SubjectKind};
 use crate::rate_limit::Surface;
@@ -147,18 +148,50 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/",
-            get(list_documents)
+            // The `any()` marker (R6-A4/D1-A1): without it axum stamps the
+            // routed methods' `Allow` onto wrong-method responses — the
+            // same header leak the byte path and the internal routes are
+            // pinned against (§1.3 route-miss identity).
+            any(gated_fallback)
+                .get(list_documents)
                 .put(upload::upload_document)
-                .fallback(uniform_404)
                 .layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/{doc_id}",
-            get(get_document)
-                .delete(delete_document)
-                .fallback(uniform_404),
+            any(gated_fallback)
+                .get(get_document)
+                .delete(delete_document),
         )
-        .fallback(uniform_404)
+        .fallback(gated_fallback)
+}
+
+/// §5.7 per-IP documents gate as an extractor (the [`crate::byte_endpoints`]
+/// `ByteIpLimit` shape, mirrored so the two surfaces cannot drift): the
+/// non-routed shapes under `/v1/documents` run through the same per-IP
+/// bucket as the routed handlers before the uniform 404 (R4-A4: no
+/// unauthenticated shape on the surface is unlimited).
+pub(crate) struct DocumentsIpLimit;
+
+impl FromRequestParts<Arc<AppState>> for DocumentsIpLimit {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Response> {
+        crate::rate_limit::gate_ip(parts, state, Surface::Documents)
+            .await
+            .map_err(|rejection| *rejection)?;
+        Ok(Self)
+    }
+}
+
+/// The documents surface's gated route-miss 404: per-IP bounded (§5.7),
+/// then the uniform body (§2.3 no-existence-leak), no audit rows either
+/// way (R2-A4).
+pub(crate) async fn gated_fallback(_limit: DocumentsIpLimit) -> Response {
+    uniform_not_found()
 }
 
 /// `GET /v1/documents/{id}` (§6): metadata — sha256, size, mime,

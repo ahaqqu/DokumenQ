@@ -26,7 +26,7 @@ use dokumenq::util;
 
 /// The one response every byte-endpoint gate rejection must produce
 /// (R-A2 of issue #5).
-const UNIFORM_404_BODY: &[u8] = br#"{"error":"document not found"}"#;
+const UNIFORM_404_BODY: &[u8] = br#"{"error":{"code":"not_found","message":"document not found"}}"#;
 
 struct TestApp {
     app: Router,
@@ -39,8 +39,19 @@ struct TestApp {
 }
 
 async fn setup() -> TestApp {
+    setup_with_attestation(false).await
+}
+
+/// `attestation` provisions the §5.4 vps-written LUKS attestation file the
+/// config points at (the runtime identity-gate fixture).
+async fn setup_with_attestation(attestation: bool) -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     let data_root: PathBuf = dir.path().join("root");
+    let attestation_file = data_root.join("config").join("at-rest.attestation");
+    if attestation {
+        std::fs::create_dir_all(attestation_file.parent().unwrap()).unwrap();
+        std::fs::write(&attestation_file, "synthetic attestation fixture").unwrap();
+    }
     let config = Config {
         data_root: data_root.clone(),
         node_id: "node-test".into(),
@@ -53,7 +64,7 @@ async fn setup() -> TestApp {
         role: dokumenq::config::Role::ControlData,
         max_upload_bytes_ceiling: 100 * 1024 * 1024,
         disk_watermark_pct: 90,
-        at_rest_attestation_file: None,
+        at_rest_attestation_file: attestation.then(|| attestation_file.clone()),
         signing_key_previous_file: None,
         subject_tag_key_file: None,
         max_upload_bytes_default: 1_000,
@@ -344,7 +355,10 @@ async fn signed_put_enforces_the_cap_again_while_streaming() {
         413,
         "streaming cap must abort the upload (§5.3)"
     );
-    assert_eq!(body_json(res).await["error"], "size exceeds the upload cap");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "size exceeds the upload cap"
+    );
     // No manifest row and no leftover temp files.
     assert!(!ta.store.document_id_taken(&doc_id).await.unwrap());
     let tmp_leftovers: Vec<_> = std::fs::read_dir(ta.data_root.join("data").join("tmp"))
@@ -430,7 +444,7 @@ async fn signed_put_rejects_wrong_content_type_with_typed_errors() {
     .await;
     assert_eq!(res.status(), 415);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "content does not match the declared type"
     );
     // Nothing may leak into the object store for a rejected upload (§5.3).
@@ -473,7 +487,10 @@ async fn signed_put_rejects_wrong_content_type_with_typed_errors() {
     )
     .await;
     assert_eq!(res.status(), 415);
-    assert_eq!(body_json(res).await["error"], "unsupported media type");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "unsupported media type"
+    );
 
     // No document survived any of the three rejects.
     assert_eq!(ta.store.audit_action_count("object.put").await.unwrap(), 0);
@@ -557,7 +574,7 @@ async fn signed_put_accepts_the_allowlist_and_verifies_declared_sha256() {
     .await;
     assert_eq!(res.status(), 400);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "content does not match the declared digest"
     );
     assert_eq!(
@@ -702,7 +719,10 @@ async fn signed_put_rejects_replayed_urls_and_missing_content_type_and_empty_bod
     )
     .await;
     assert_eq!(replay.status(), 409);
-    assert_eq!(body_json(replay).await["error"], "document already exists");
+    assert_eq!(
+        body_json(replay).await["error"]["message"],
+        "document already exists"
+    );
     let row: (String,) = sqlx::query_as("SELECT sha256 FROM documents WHERE id = ?1")
         .bind(&doc_id)
         .fetch_one(ta.store.pool())
@@ -754,7 +774,10 @@ async fn signed_put_rejects_replayed_urls_and_missing_content_type_and_empty_bod
     )
     .await;
     assert_eq!(res.status(), 400);
-    assert_eq!(body_json(res).await["error"], "upload body is empty");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "upload body is empty"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,7 +1240,7 @@ async fn byte_get_fails_closed_when_audit_write_fails() {
     let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
     assert_eq!(res.status(), 503);
     let body = body_json(res).await;
-    assert_eq!(body["error"], "service temporarily unavailable");
+    assert_eq!(body["error"]["message"], "service temporarily unavailable");
 }
 
 #[tokio::test]
@@ -1246,7 +1269,7 @@ async fn byte_get_reports_missing_object_as_internal_corruption_not_404() {
         500,
         "corruption is a server fault, not a 404 oracle"
     );
-    assert_eq!(body_json(res).await["error"], "internal error");
+    assert_eq!(body_json(res).await["error"]["message"], "internal error");
     let audit = sqlx::query("SELECT result FROM audit_log WHERE action = 'object.get.reject'")
         .fetch_one(ta.store.pool())
         .await
@@ -1367,6 +1390,42 @@ async fn signed_get_url(ta: &TestApp, secret: &str, doc_id: &str) -> String {
     .await;
     assert_eq!(res.status(), 200);
     body_json(res).await["url"].as_str().unwrap().to_string()
+}
+
+/// The §1.3 byte-identity, verified at the HEADER level (R6-A4/D1-A1): a
+/// wrong-method probe on a routed `/v1/o/{doc_id}` path must be
+/// indistinguishable from a gated 404 — status, body, and the ABSENCE of
+/// the `Allow` header axum would otherwise stamp with the routed methods.
+#[tokio::test]
+async fn wrong_method_probes_stay_headerless_404s_on_the_byte_path() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    seed_document(&ta, &app_id, "doc-allow", b"allow bytes", "a.bin").await;
+    let url = signed_get_url(&ta, &secret, "doc-allow").await;
+    let uri = byte_uri(&url);
+
+    for (method, path, label) in [
+        ("POST", uri.as_str(), "wrong method on a routed path"),
+        ("DELETE", uri.as_str(), "another wrong method"),
+        (
+            "POST",
+            "/v1/o/doc/extra/segments",
+            "extra-segments route miss",
+        ),
+        ("PUT", "/v1/o/", "trailing-slash fallback"),
+    ] {
+        let res = request_bytes(&ta, method, path, &[], Vec::new()).await;
+        assert_eq!(res.status(), 404, "{label}");
+        assert!(
+            res.headers().get("allow").is_none(),
+            "{path} ({method}) stamped Allow — route existence leaked in header form"
+        );
+        assert_eq!(
+            body_bytes(res).await,
+            UNIFORM_404_BODY.to_vec(),
+            "{label} must be byte-identical to the gated rejection"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1676,4 +1735,176 @@ async fn etag_and_if_none_match_answer_304() {
     let res = request_bytes(&ta, "HEAD", &uri, &[("if-none-match", &etag)], Vec::new()).await;
     assert_eq!(res.status(), 304);
     assert_eq!(body_bytes(res).await, Vec::<u8>::new());
+}
+
+/// §2.6: non-ASCII download names ride RFC 5987 `filename*=UTF-8''…` with an
+/// ASCII fallback; pure-ASCII names keep the plain quoted-string form.
+#[tokio::test]
+async fn non_ascii_filenames_get_rfc5987_filename_star() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    seed_document(
+        &ta,
+        &app_id,
+        "doc-rfc5987",
+        b"unicode name bytes",
+        "ktp-アリ.docx",
+    )
+    .await;
+    let url = signed_get_url(&ta, &secret, "doc-rfc5987").await;
+
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200);
+    let disposition = res
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        disposition.starts_with("attachment;"),
+        "default disposition is attachment: {disposition}"
+    );
+    assert!(
+        disposition.contains("; filename*=UTF-8''ktp-%E3%82%A2%E3%83%AA.docx"),
+        "the RFC 5987 form percent-encodes the UTF-8 name: {disposition}"
+    );
+    assert!(
+        disposition.contains("filename=\"ktp-.docx\""),
+        "the ASCII fallback drops the non-ASCII characters: {disposition}"
+    );
+
+    // HEAD carries the same disposition.
+    let res = request_bytes(&ta, "HEAD", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        disposition
+    );
+
+    // An ASCII name keeps the simple form (no filename* noise).
+    seed_document(&ta, &app_id, "doc-ascii-name", b"ascii bytes", "plain.pdf").await;
+    let url = signed_get_url(&ta, &secret, "doc-ascii-name").await;
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(
+        res.headers().get("content-disposition").unwrap(),
+        HeaderValue::from_static("attachment; filename=\"plain.pdf\"")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// §5.4 runtime at-rest gate (amendment 1 #4): identity-class byte
+// operations refuse while the attestation is absent
+// ---------------------------------------------------------------------------
+
+use dokumenq::manifest::{DataClass, NewAppCredential};
+
+/// Inserts an identity-class credential directly (registration through the
+/// API would refuse without an attestation — the very gate under test).
+async fn register_identity_app(ta: &TestApp) -> (String, String) {
+    let app_id = format!("app_{}", util::new_ulid());
+    let secret = "synthetic-identity-secret-0123456789";
+    let secret_hash = util::sha256_hex(secret.as_bytes());
+    ta.store
+        .insert_app_credential(NewAppCredential {
+            app_id: &app_id,
+            secret_hash: &secret_hash,
+            allowed_origins_json: "[]",
+            data_class: DataClass::Identity,
+            quota_bytes: None,
+            quota_objects: None,
+            max_upload_bytes: None,
+            gc_grace_days: None,
+            created_at: util::unix_now(),
+        })
+        .await
+        .unwrap();
+    (app_id, secret.to_string())
+}
+
+#[tokio::test]
+async fn identity_class_byte_ops_refuse_without_the_at_rest_attestation() {
+    let ta = setup().await; // no attestation provisioned
+    let (app_id, secret) = register_identity_app(&ta).await;
+    seed_document(&ta, &app_id, "doc-identity", b"identity bytes", "ktp.pdf").await;
+
+    let res = post_json(
+        &ta,
+        "/v1/authorize",
+        Some(&secret),
+        &json!({"method": "get", "doc_id": "doc-identity", "subject": "household:9"}),
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        200,
+        "authorize still mints (the gate is the byte surface)"
+    );
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(
+        res.status(),
+        503,
+        "§5.4: identity byte ops answer 503 without the attestation"
+    );
+    let body = body_json(res).await;
+    assert_eq!(body["error"]["code"], "service_unavailable");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("at-rest attestation"),
+        "the §5.4 precise error: {body}"
+    );
+    // The reject row distinguishes the cause (§5.5).
+    let row: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'object.get.reject'
+         AND result = 'at_rest_unattested'",
+    )
+    .fetch_one(ta.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.0, 1);
+
+    // PUT is equally gated.
+    let (put_url, _doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&put_url),
+        &[("content-type", "application/octet-stream")],
+        b"body".to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 503);
+}
+
+#[tokio::test]
+async fn identity_class_byte_ops_serve_once_the_attestation_is_provisioned() {
+    let ta = setup_with_attestation(true).await;
+    let (app_id, secret) = register_identity_app(&ta).await;
+    seed_document(
+        &ta,
+        &app_id,
+        "doc-identity-ok",
+        b"identity bytes",
+        "ktp.pdf",
+    )
+    .await;
+    let url = signed_get_url(&ta, &secret, "doc-identity-ok").await;
+
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200, "a provisioned attestation serves");
+    assert_eq!(body_bytes(res).await, b"identity bytes".to_vec());
 }

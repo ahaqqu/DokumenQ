@@ -22,6 +22,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = manifest::Store::open(&config.manifest_db_path(), 8).await?;
     let objects = storage::ObjectStore::new(&config.data_root);
 
+    // §3.3 temp sweep at startup: abandoned `.part` uploads (crash, client
+    // disconnect, SIGKILL) older than 1 h are removed — the GC listing
+    // skips tmp/ by design, so this is the only reclamation path. Failures
+    // are logged, never fatal: a wedged tmp file must not keep the service
+    // down (the next sweep — GC or restart — retries).
+    match objects
+        .sweep_temp_files(storage::TEMP_PART_MAX_AGE_SECS)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            removed = n,
+            "startup temp sweep removed abandoned .part uploads (§3.3)"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "startup temp sweep failed; the GC sweep will retry (§3.3)")
+        }
+    }
+
     if config.subject_tag_key_file.is_none() {
         // §5.12/§7.3: the single-node fallback derives audit subject tags
         // from the signing key. Signing-key rotation then rewrites audit

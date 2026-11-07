@@ -130,6 +130,10 @@ impl SigningKey {
         path: &std::path::Path,
         map_read: impl Fn(String, String) -> crate::config::SecretsError,
     ) -> Result<Self, crate::config::SecretsError> {
+        // §5.9 fail-closed: regular-file + owner-only assertions precede the
+        // read (the same contract the admin token enforces).
+        let map_read = &map_read;
+        crate::config::assert_secret_file(path, map_read)?;
         let bytes =
             std::fs::read(path).map_err(|e| map_read(path.display().to_string(), e.to_string()))?;
         let mut bytes = bytes;
@@ -533,7 +537,10 @@ impl UrlToken {
     /// [`crate::canonical::validate_canonical_field`]).
     /// `m`/`e`/`s`/`z`/`t`/`d`/`mac` are covered by their own decode/parse
     /// checks; `k` (the epoch id) must be a canonical field and must name a
-    /// configured key at verify time (§5.12).
+    /// configured key at verify time (§5.12). The parameter set is CLOSED:
+    /// unknown and duplicate keys are rejected as malformed (§2.4 — only
+    /// value tampering used to be covered by the MAC; shape tampering is
+    /// now rejected too).
     pub fn parse(path_doc_id: &str, query: &str) -> Result<Self, VerifyError> {
         canonical_field(path_doc_id)?;
         let mut kid = None;
@@ -549,22 +556,29 @@ impl UrlToken {
         let mut mime = None;
         let mut disposition = None;
 
+        // §2.4: the parameter set is closed and unique — a URL carrying an
+        // UNKNOWN or DUPLICATE key is rejected as malformed, so adding,
+        // removing or repeating a parameter invalidates the signature (not
+        // just value tampering; the MAC already covers every value).
         for pair in query.split('&') {
             let (k, v) = pair.split_once('=').ok_or(VerifyError::Malformed)?;
-            match k {
-                "k" if kid.is_none() => kid = Some(v),
-                "m" if method.is_none() => method = Some(v),
-                "e" if expires_at.is_none() => expires_at = Some(v),
-                "a" if app_id.is_none() => app_id = Some(v),
-                "u" if subject_tag.is_none() => subject_tag = Some(v),
-                "mac" if mac.is_none() => mac = Some(v),
-                "jti" if jti.is_none() => jti = Some(v),
-                "c" if collection.is_none() => collection = Some(v),
-                "s" if sha256.is_none() => sha256 = Some(v),
-                "z" if size.is_none() => size = Some(v),
-                "t" if mime.is_none() => mime = Some(v),
-                "d" if disposition.is_none() => disposition = Some(v),
-                _ => {}
+            let slot = match k {
+                "k" => &mut kid,
+                "m" => &mut method,
+                "e" => &mut expires_at,
+                "a" => &mut app_id,
+                "u" => &mut subject_tag,
+                "mac" => &mut mac,
+                "jti" => &mut jti,
+                "c" => &mut collection,
+                "s" => &mut sha256,
+                "z" => &mut size,
+                "t" => &mut mime,
+                "d" => &mut disposition,
+                _ => return Err(VerifyError::Malformed),
+            };
+            if slot.replace(v).is_some() {
+                return Err(VerifyError::Malformed);
             }
         }
 
@@ -1071,6 +1085,12 @@ mod tests {
             &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=&k={kid}"), // empty disposition
             &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=inline&k={kid}&s=xyz"), // bad declared sha256
             &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=inline&k={kid}&z=12x"), // non-numeric size
+            // §2.4 closed parameter set: shape tampering is malformed too.
+            &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=inline&k={kid}&junk=1"), // unknown key
+            &format!("m=get&m=put&e=1&a=app&u=tag&mac=AAAA&d=inline&k={kid}"),  // duplicate key
+            &format!("m=get&e=1&e=2&a=app&u=tag&mac=AAAA&d=inline&k={kid}"),    // duplicate expiry
+            &format!("k={kid}&k={kid}&m=get&e=1&a=app&u=tag&mac=AAAA&d=inline"), // duplicated kid
+            &format!("m=get&e=1&a=app&u=tag&mac=AAAA&d=inline&k={kid}&mac=BBBB"), // duplicate mac
         ] {
             assert_eq!(
                 UrlToken::parse("doc", bad).unwrap_err(),

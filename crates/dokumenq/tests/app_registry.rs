@@ -187,6 +187,7 @@ async fn registration_echoes_and_stores_the_policy() {
             "quota_bytes": 1_000_000,
             "quota_objects": 100,
             "max_upload_bytes": 500_000,
+            "gc_grace_days": 0,
         })
         .to_string(),
     )
@@ -204,6 +205,9 @@ async fn registration_echoes_and_stores_the_policy() {
     assert_eq!(body["quota_bytes"], 1_000_000);
     assert_eq!(body["quota_objects"], 100);
     assert_eq!(body["max_upload_bytes"], 500_000);
+    // §3.2/§9.1.9: the per-app grace override may be 0 (the vault's
+    // hard-delete contract) — echoed and listed.
+    assert_eq!(body["gc_grace_days"], 0);
 
     // The §6 list view shows the same policy + state.
     let res = get_admin(&ta, "/v1/internal/admin/apps", Some(ADMIN_TOKEN)).await;
@@ -217,7 +221,40 @@ async fn registration_echoes_and_stores_the_policy() {
         json!(["https://app.ahaqqu.com", "http://localhost:5173"])
     );
     assert_eq!(apps[0]["quota_bytes"], 1_000_000);
+    assert_eq!(apps[0]["gc_grace_days"], 0);
     assert_eq!(apps[0]["revoked_at"], Value::Null);
+}
+
+/// §3.2/§9.1.9: the per-app grace override accepts 0 (vault hard-delete)
+/// and rejects negative days; an omitted field registers the global
+/// default (no row override).
+#[tokio::test]
+async fn gc_grace_days_accepts_zero_and_rejects_negatives() {
+    let ta = setup().await;
+    let res = post_admin(
+        &ta,
+        "/v1/internal/admin/apps",
+        Some(ADMIN_TOKEN),
+        &json!({ "gc_grace_days": -1 }).to_string(),
+    )
+    .await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(ta.store.list_apps().await.unwrap().len(), 0);
+
+    let res = post_admin(
+        &ta,
+        "/v1/internal/admin/apps",
+        Some(ADMIN_TOKEN),
+        &json!({}).to_string(),
+    )
+    .await;
+    assert_eq!(res.status(), 201);
+    let body = body_json(res).await;
+    assert_eq!(
+        body["gc_grace_days"],
+        Value::Null,
+        "omitted = global default"
+    );
 }
 
 fn body_ids(body: &Value) -> (String, String) {
@@ -252,7 +289,10 @@ async fn unusable_origins_are_a_registration_error() {
         assert_eq!(res.status(), 400, "{bad:?} must be rejected");
         let err = body_json(res).await;
         assert!(
-            err["error"].as_str().unwrap().contains("allowed_origins"),
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("allowed_origins"),
             "{bad:?}: {err}"
         );
     }
@@ -275,7 +315,10 @@ async fn identity_data_class_is_gated_on_the_at_rest_attestation() {
     assert_eq!(res.status(), 503);
     let err = body_json(res).await;
     assert!(
-        err["error"].as_str().unwrap().contains("attestation"),
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("attestation"),
         "{err}"
     );
     assert_eq!(ta.store.list_apps().await.unwrap().len(), 0);
@@ -441,6 +484,6 @@ async fn admin_paths_on_the_public_listener_are_a_uniform_404() {
             .unwrap();
         assert_eq!(res.status(), 404, "{uri}");
         let body = body_json(res).await;
-        assert_eq!(body["error"], "document not found", "{uri}");
+        assert_eq!(body["error"]["message"], "document not found", "{uri}");
     }
 }

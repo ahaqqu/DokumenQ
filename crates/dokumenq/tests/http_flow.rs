@@ -125,6 +125,25 @@ async fn get(app: &Router, uri: &str) -> Response {
     get_with_bearer(app, uri, None).await
 }
 
+/// Arbitrary-method request (the wrong-method probes need methods the
+/// helper set above does not carry).
+async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Vec<u8>,
+) -> Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    app.clone()
+        .oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap()
+}
+
 async fn get_with_bearer(app: &Router, uri: &str, bearer: Option<&str>) -> Response {
     let mut builder = Request::builder().method("GET").uri(uri);
     if let Some(token) = bearer {
@@ -170,7 +189,10 @@ async fn admin_registration_requires_the_admin_token() {
     for bearer in [None, Some("wrong-token")] {
         let res = post(&ta.admin, "/v1/internal/admin/apps", bearer, "").await;
         assert_eq!(res.status(), 401);
-        assert_eq!(body_json(res).await["error"], "invalid admin token");
+        assert_eq!(
+            body_json(res).await["error"]["message"],
+            "invalid admin token"
+        );
     }
     assert_eq!(
         ta.store.audit_action_count("admin.reject").await.unwrap(),
@@ -303,6 +325,48 @@ async fn every_internal_route_hides_the_allow_header_from_wrong_method_probes() 
     }
 }
 
+/// The §1.3 route-miss identity, family-wide (R6-A4/D1-A1): wrong-method
+/// probes on the PUBLIC documents surface answer the same body as every
+/// gated rejection and a route miss — with NO `Allow` header (the
+/// MethodRouter fallback would otherwise stamp the routed methods; the
+/// `any()` marker suppresses it, matching the internal routes and the
+/// byte path).
+#[tokio::test]
+async fn wrong_method_probes_on_the_documents_surface_stay_headerless_404s() {
+    let ta = setup().await;
+    for (method, uri, label) in [
+        (
+            "POST",
+            "/v1/documents/doc1",
+            "wrong method on the metadata route",
+        ),
+        (
+            "PATCH",
+            "/v1/documents",
+            "wrong method on the list/upload route",
+        ),
+        ("GET", "/v1/documents/", "trailing-slash fallback"),
+        (
+            "POST",
+            "/v1/documents/doc1/extra",
+            "extra-segments route miss",
+        ),
+    ] {
+        let res = send(&ta.app, method, uri, None, Vec::new()).await;
+        assert_eq!(res.status(), 404, "{label}");
+        assert!(
+            res.headers().get("allow").is_none(),
+            "{uri} ({method}) leaked its accepted methods in header form"
+        );
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            bytes.as_ref(),
+            br#"{"error":{"code":"not_found","message":"document not found"}}"#,
+            "{label} must match the uniform body shape"
+        );
+    }
+}
+
 #[tokio::test]
 async fn registration_issues_app_id_and_secret_once() {
     let ta = setup().await;
@@ -429,7 +493,7 @@ async fn mint_fails_closed_when_the_audit_write_fails() {
     assert_eq!(res.status(), 503);
     let body = body_json(res).await;
     assert!(body["url"].is_null(), "no URL may escape an unaudited mint");
-    assert_eq!(body["error"], "service temporarily unavailable");
+    assert_eq!(body["error"]["message"], "service temporarily unavailable");
 }
 
 #[tokio::test]

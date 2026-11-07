@@ -225,7 +225,7 @@ export class DokumenQClient {
       throw new DokumenQError({ kind: "network" });
     }
     if (!res.ok) {
-      throw new DokumenQError(mapStatus(res.status), res.status);
+      throw new DokumenQError(mapStatus(res.status, res), res.status);
     }
     if (res.status === 204) return {};
     return (await res.json()) as Record<string, unknown>;
@@ -245,7 +245,10 @@ function toDocument(json: Record<string, unknown>): DokumenQDocument {
   };
 }
 
-function mapStatus(status: number): Exclude<DokumenQError, { kind: "network" }> {
+function mapStatus(
+  status: number,
+  res: Response,
+): Exclude<DokumenQError, { kind: "network" }> {
   switch (status) {
     case 400:
       return { kind: "bad_request" };
@@ -260,7 +263,12 @@ function mapStatus(status: number): Exclude<DokumenQError, { kind: "network" }> 
     case 415:
       return { kind: "unsupported_media_type" };
     case 429:
-      return { kind: "rate_limited", retryAfterSeconds: 0 };
+      // The service sends `Retry-After` in seconds (docs/API.md §6); a
+      // missing/unparsable header degrades to 0 (retry immediately).
+      return {
+        kind: "rate_limited",
+        retryAfterSeconds: Number(res.headers.get("retry-after") ?? "") || 0,
+      };
     default:
       return { kind: "unavailable" };
   }
