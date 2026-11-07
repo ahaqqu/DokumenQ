@@ -77,7 +77,7 @@ use serde::Serialize;
 
 use super::audit_subject_tag_for;
 use crate::app_auth::bearer;
-use crate::audit::audit_best_effort;
+use crate::audit::{RequestCtx, audit_best_effort};
 use crate::error::ApiError;
 use crate::http::{AppState, private_interface};
 use crate::manifest::{AuditEntry, StoreError};
@@ -128,6 +128,11 @@ pub(crate) struct GcSummary {
     pub documents_collected: u64,
     pub objects_purged: u64,
     pub bytes_freed: u64,
+    /// Expired quota reservations released by this run (§3.2 GC release of
+    /// the §2.3 A7 leases — uploads that never completed).
+    pub reservations_reaped: u64,
+    /// Abandoned `.part` uploads removed by the §3.3 temp sweep.
+    pub temp_parts_removed: usize,
     /// Soft-deleted documents past the grace window still queued (the
     /// document bound truncated this run).
     pub documents_remaining: bool,
@@ -145,12 +150,12 @@ fn grace_cutoff(now: i64, grace_days: u32) -> i64 {
 }
 
 /// Runs one bounded, idempotent GC sweep. `now` is injected so the grace
-/// window is deterministic in tests; `ip` is the trigger's loopback address
-/// for the §5.5 rows.
+/// window is deterministic in tests; `ctx` carries the trigger's loopback
+/// address for the §5.5 rows (request_id: background sweeps have none).
 pub(crate) async fn run_sweep(
     state: &AppState,
     now: i64,
-    ip: Option<&str>,
+    ctx: &RequestCtx,
     bounds: GcBounds,
 ) -> Result<GcSummary, ApiError> {
     let cutoff = grace_cutoff(now, state.config.gc_grace_days);
@@ -159,6 +164,28 @@ pub(crate) async fn run_sweep(
         cutoff,
         "gc sweep starting (§3.2 refcounted GC, §9 Q6 grace window)"
     );
+
+    // Phase 0 — quota lease release (§3.2: GC releases the §2.3 A7
+    // reservations): expired leases from uploads that never completed are
+    // reaped so the quota headroom they held returns. Bounded by the table
+    // (in-flight uploads only); the reserve/commit paths reap opportunistically
+    // too, so a missed sweep never leaks headroom for long.
+    let reservations_reaped = state.store.reap_expired_reservations(now).await?;
+
+    // §3.3 temp sweep: the same rule the startup sweep enforces, folded into
+    // the sweep so a long-lived process converges without a restart. Failures
+    // are logged, never fatal (the next sweep retries).
+    let temp_parts_removed = match state
+        .objects
+        .sweep_temp_files(crate::storage::TEMP_PART_MAX_AGE_SECS)
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, "gc temp sweep failed; retrying next run (§3.3)");
+            0
+        }
+    };
 
     // Phase 1 — document collection: refs/grants/document rows drop in one
     // audited transaction per document, oldest deletion first, bounded.
@@ -170,7 +197,7 @@ pub(crate) async fn run_sweep(
         }
         let batch = state
             .store
-            .list_expired_soft_deleted(cutoff, budget as i64)
+            .list_expired_soft_deleted(cutoff, now, budget as i64)
             .await?;
         if batch.is_empty() {
             break;
@@ -184,18 +211,27 @@ pub(crate) async fn run_sweep(
                 &candidate.subject_kind,
                 &candidate.owner_subject,
             );
+            // §3.2/§9.1.9: each candidate's cutoff is ITS app's effective
+            // grace anchor — the per-app override wins, the global window
+            // otherwise. The collect predicate re-checks the same anchor
+            // (per-candidate, the dual-immunity invariant holds per row).
+            let candidate_cutoff = match candidate.gc_grace_days {
+                Some(days) => now - days.saturating_mul(86_400),
+                None => cutoff,
+            };
             let ok = state
                 .store
                 .collect_document(
                     &candidate.id,
-                    cutoff,
+                    candidate_cutoff,
                     AuditEntry {
                         node: &state.config.node_id,
                         app_id: Some(&candidate.app_id),
                         subject_tag: Some(&subject_tag),
                         action: "gc.document.collect",
                         document_id: Some(&candidate.id),
-                        ip,
+                        ip: ctx.ip.as_deref(),
+                        request_id: None,
                         result: "ok",
                         detail: None,
                     },
@@ -240,7 +276,7 @@ pub(crate) async fn run_sweep(
             objects_truncated = true;
             break;
         }
-        match purge_candidate(state, &sha, purge_cutoff_time, ip).await? {
+        match purge_candidate(state, &sha, purge_cutoff_time, ctx.ip.as_deref()).await? {
             PurgeOutcome::Purged(size) => {
                 purged += 1;
                 bytes_freed += size;
@@ -255,11 +291,13 @@ pub(crate) async fn run_sweep(
         }
     }
 
-    let documents_remaining = state.store.count_expired_soft_deleted(cutoff).await? > 0;
+    let documents_remaining = state.store.count_expired_soft_deleted(cutoff, now).await? > 0;
     let summary = GcSummary {
         documents_collected: collected as u64,
         objects_purged: purged,
         bytes_freed,
+        reservations_reaped,
+        temp_parts_removed,
         documents_remaining,
         objects_truncated,
         skipped_fresh,
@@ -273,7 +311,7 @@ pub(crate) async fn run_sweep(
     // Best-effort run summary (§5.5): every mutating step above carried its
     // own fail-closed row — a lost summary loses metadata, never an unaudited
     // mutation.
-    audit_best_effort(state, None, None, "gc.sweep", None, ip, "ok").await;
+    audit_best_effort(state, ctx, None, None, "gc.sweep", None, "ok").await;
     Ok(summary)
 }
 
@@ -311,6 +349,7 @@ async fn audit_purge_row(
             action: "gc.object.purge",
             document_id: None,
             ip,
+            request_id: None,
             result,
             detail: Some(sha),
         })
@@ -409,26 +448,32 @@ async fn purge_candidate(
 pub(crate) async fn trigger_sweep(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ctx: crate::audit::AuditCtx,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     if !private_interface(&addr) {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
-    let ip = addr.ip().to_string();
     if !bearer(&headers).is_some_and(|t| state.admin_token.matches(&t)) {
         audit_best_effort(
             &state,
+            &ctx.0,
             None,
             None,
             "admin.reject",
             None,
-            Some(ip.as_str()),
             "unauthorized",
         )
         .await;
         return Err(ApiError::Unauthorized("invalid admin token"));
     }
-    let summary = run_sweep(&state, util::unix_now(), Some(&ip), GcBounds::default()).await?;
+    // The sweep's own rows are background rows (request_id: None); the
+    // trigger context rides on the sweep-summary row only.
+    let sweep_ctx = RequestCtx {
+        ip: ctx.0.ip.clone(),
+        request_id: None,
+    };
+    let summary = run_sweep(&state, util::unix_now(), &sweep_ctx, GcBounds::default()).await?;
     Ok((StatusCode::OK, Json(summary)).into_response())
 }
 
@@ -472,12 +517,16 @@ mod tests {
         let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
         let signer = Signer::new(
             SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+            None,
+            SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
             config.node_id.clone(),
             config.base_url.clone(),
             TTL_MAX_HARD_CAP_SECS,
         );
         let limiter = Arc::new(RateLimiter::new(config.rate_limits));
         let objects = crate::storage::ObjectStore::new(&config.data_root);
+        let disk =
+            crate::metrics::DiskMonitor::new(config.data_root.clone(), config.disk_watermark_pct);
         AppState {
             config: Arc::new(config),
             store,
@@ -485,6 +534,8 @@ mod tests {
             admin_token: AdminToken::synthetic("synthetic-fixture-token-0123456789"),
             objects,
             limiter,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
+            disk,
         }
     }
 
@@ -526,6 +577,7 @@ mod tests {
                     action: "document.upload",
                     document_id: Some(&doc_id),
                     ip: None,
+                    request_id: None,
                     result: "ok",
                     detail: None,
                 },
@@ -557,6 +609,7 @@ mod tests {
                     action: "document.delete",
                     document_id: Some(doc_id),
                     ip: None,
+                    request_id: None,
                     result: "ok",
                     detail: None,
                 },
@@ -641,7 +694,7 @@ mod tests {
             ids.push(id);
         }
 
-        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(summary.documents_collected, 2, "day 30 and 31 collected");
@@ -721,7 +774,7 @@ mod tests {
         soft_delete_at(&state, "app_a", &doc_b, NOW - 31 * DAY).await;
         soft_delete_at(&state, "app_b", &doc_c, NOW - 31 * DAY).await;
 
-        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(summary.documents_collected, 2);
@@ -740,7 +793,7 @@ mod tests {
 
         // Last ref drops → bytes go.
         soft_delete_at(&state, "app_a", &doc_a, NOW - 31 * DAY).await;
-        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(summary.documents_collected, 1);
@@ -767,7 +820,7 @@ mod tests {
         .await;
         age_object(&state, &sha);
 
-        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(summary.documents_collected, 0);
@@ -796,7 +849,7 @@ mod tests {
         std::fs::create_dir_all(tmp_part.parent().unwrap()).unwrap();
         std::fs::write(&tmp_part, b"partial").unwrap();
 
-        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(summary.objects_purged, 1, "only the aged orphan");
@@ -813,7 +866,7 @@ mod tests {
 
         // The deferred fresh orphan collects on a later run once stable.
         age_object(&state, &fresh);
-        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(summary.objects_purged, 1);
@@ -840,7 +893,7 @@ mod tests {
         soft_delete_at(&state, "app_a", &doc_id, NOW - 31 * DAY).await;
         std::fs::remove_file(state.objects.object_path(&sha).unwrap()).unwrap();
 
-        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(summary.documents_collected, 1);
@@ -867,13 +920,13 @@ mod tests {
         age_object(&state, &sha);
         soft_delete_at(&state, "app_a", &doc_id, NOW - 31 * DAY).await;
 
-        let first = run_sweep(&state, NOW, None, GcBounds::default())
+        let first = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(first.documents_collected, 1);
         assert_eq!(first.objects_purged, 1);
 
-        let second = run_sweep(&state, NOW, None, GcBounds::default())
+        let second = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(second.documents_collected, 0);
@@ -917,11 +970,15 @@ mod tests {
             max_documents: 2,
             ..Default::default()
         };
-        let summary = run_sweep(&state, NOW, None, bounds).await.unwrap();
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), bounds)
+            .await
+            .unwrap();
         assert_eq!(summary.documents_collected, 2);
         assert!(summary.documents_remaining, "operator must re-trigger");
 
-        let summary = run_sweep(&state, NOW, None, bounds).await.unwrap();
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), bounds)
+            .await
+            .unwrap();
         assert_eq!(summary.documents_collected, 2);
         assert!(!summary.documents_remaining);
         for id in &ids {
@@ -947,7 +1004,9 @@ mod tests {
             max_purge_objects: 2,
             ..Default::default()
         };
-        let summary = run_sweep(&state, NOW, None, bounds).await.unwrap();
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), bounds)
+            .await
+            .unwrap();
         assert_eq!(summary.objects_purged, 2);
         assert!(summary.objects_truncated, "candidates remained");
         let purged_so_far = shas.iter().filter(|s| !object_exists(&state, s)).count();
@@ -959,13 +1018,15 @@ mod tests {
             max_purge_bytes: 13,
             ..Default::default()
         };
-        let summary = run_sweep(&state, NOW, None, bounds).await.unwrap();
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), bounds)
+            .await
+            .unwrap();
         assert_eq!(summary.objects_purged, 1);
         assert!(summary.objects_truncated, "two candidates remained");
         assert_eq!(shas.iter().filter(|s| !object_exists(&state, s)).count(), 3);
 
         // Unbounded run collects the remainder.
-        let summary = run_sweep(&state, NOW, None, GcBounds::default())
+        let summary = run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
         assert_eq!(summary.objects_purged, 1);
@@ -992,7 +1053,7 @@ mod tests {
         age_object(&state, &sha);
         soft_delete_at(&state, "app_a", &doc_id, NOW - 31 * DAY).await;
 
-        run_sweep(&state, NOW, None, GcBounds::default())
+        run_sweep(&state, NOW, &RequestCtx::default(), GcBounds::default())
             .await
             .unwrap();
 
@@ -1129,6 +1190,7 @@ mod tests {
         let response = trigger_sweep(
             ExtractState(state.clone()),
             ConnectInfo(non_loopback),
+            crate::audit::AuditCtx(crate::audit::RequestCtx::default()),
             HeaderMap::new(),
         )
         .await
@@ -1139,9 +1201,14 @@ mod tests {
         let loopback: SocketAddr = "127.0.0.1:51000".parse().unwrap();
         let mut bad = HeaderMap::new();
         bad.insert("authorization", "Bearer wrong-token".parse().unwrap());
-        let response = trigger_sweep(ExtractState(state.clone()), ConnectInfo(loopback), bad)
-            .await
-            .unwrap_err();
+        let response = trigger_sweep(
+            ExtractState(state.clone()),
+            ConnectInfo(loopback),
+            crate::audit::AuditCtx(crate::audit::RequestCtx::default()),
+            bad,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(response, ApiError::Unauthorized(_)));
         assert_eq!(gc_action_count(&state, "admin.reject").await, 1);
 
@@ -1150,9 +1217,14 @@ mod tests {
             "authorization",
             "Bearer synthetic-fixture-token-0123456789".parse().unwrap(),
         );
-        let response = trigger_sweep(ExtractState(state.clone()), ConnectInfo(loopback), good)
-            .await
-            .unwrap();
+        let response = trigger_sweep(
+            ExtractState(state.clone()),
+            ConnectInfo(loopback),
+            crate::audit::AuditCtx(crate::audit::RequestCtx::default()),
+            good,
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
             .await

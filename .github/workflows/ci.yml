@@ -10,7 +10,7 @@ env:
 
 jobs:
   rust:
-    name: Rust gates (fmt, clippy, test)
+    name: Rust gates (fmt, clippy, test, deny)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,3 +21,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # §8/§10-A10 (amendment 1): dependency advisory scanning is an M1 CI
+      # gate. `deny check advisories` fetches the RustSec DB and fails on
+      # known vulnerabilities (yanked/unmaintained warn — the ledger, not
+      # the gate; pin via deny.toml [advisories] ignore with a dated note).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check advisories

@@ -75,11 +75,31 @@ async fn readiness_probe_acquires_write_lock_without_mutating() {
 async fn app_credential_round_trip_and_revocation() {
     let (_dir, store) = temp_store().await;
     store
-        .insert_app_credential("app_a", "hash-a", 1_000)
+        .insert_app_credential(crate::manifest::NewAppCredential {
+            app_id: "app_a",
+            secret_hash: "hash-a",
+            allowed_origins_json: "[]",
+            data_class: crate::manifest::DataClass::General,
+            quota_bytes: None,
+            quota_objects: None,
+            max_upload_bytes: None,
+            gc_grace_days: None,
+            created_at: 1_000,
+        })
         .await
         .unwrap();
     store
-        .insert_app_credential("app_b", "hash-b", 1_000)
+        .insert_app_credential(crate::manifest::NewAppCredential {
+            app_id: "app_b",
+            secret_hash: "hash-b",
+            allowed_origins_json: "[]",
+            data_class: crate::manifest::DataClass::General,
+            quota_bytes: None,
+            quota_objects: None,
+            max_upload_bytes: None,
+            gc_grace_days: None,
+            created_at: 1_000,
+        })
         .await
         .unwrap();
 
@@ -124,6 +144,7 @@ async fn audit_is_append_only_and_counts() {
             ip: Some("127.0.0.1"),
             result: "ok",
             detail: None,
+            request_id: None,
         })
         .await
         .unwrap();
@@ -185,6 +206,7 @@ async fn live_document_lookup_is_app_scoped_and_hides_deletions() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -251,6 +273,7 @@ async fn record_upload_commits_documents_refs_and_audit_atomically() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -314,6 +337,7 @@ async fn record_upload_maps_a_pk_collision_to_a_typed_duplicate() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -333,6 +357,7 @@ async fn record_upload_maps_a_pk_collision_to_a_typed_duplicate() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -493,6 +518,7 @@ async fn seed_kind(
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -721,6 +747,7 @@ async fn soft_delete_hides_document_keeps_refs_and_audits() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -783,6 +810,7 @@ async fn soft_delete_hides_document_keeps_refs_and_audits() {
                     ip: Some("127.0.0.1"),
                     result: "ok",
                     detail: None,
+                    request_id: None,
                 },
             )
             .await
@@ -827,6 +855,7 @@ async fn soft_delete_rolls_back_when_audit_fails() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -872,6 +901,7 @@ async fn soft_delete_keeps_shared_object_referenced() {
                     ip: Some("127.0.0.1"),
                     result: "ok",
                     detail: None,
+                    request_id: None,
                 },
             )
             .await
@@ -891,6 +921,7 @@ async fn soft_delete_keeps_shared_object_referenced() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -939,6 +970,7 @@ async fn seed_gc_document(store: &Store, id: &str, sha: &str) {
                 ip: None,
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -1004,7 +1036,10 @@ async fn list_expired_soft_deleted_orders_filters_and_bounds() {
     }
 
     let cutoff = now - 30 * 86_400;
-    let expired = store.list_expired_soft_deleted(cutoff, 100).await.unwrap();
+    let expired = store
+        .list_expired_soft_deleted(cutoff, now, 100)
+        .await
+        .unwrap();
     let ids: Vec<&str> = expired.iter().map(|c| c.id.as_str()).collect();
     // Oldest deletion first, deterministic within a timestamp; live and
     // within-grace rows never appear.
@@ -1014,9 +1049,15 @@ async fn list_expired_soft_deleted_orders_filters_and_bounds() {
     assert_eq!(expired[0].subject_kind, "subject_tag");
 
     // The bound truncates deterministically; count reports the remainder.
-    let page = store.list_expired_soft_deleted(cutoff, 2).await.unwrap();
+    let page = store
+        .list_expired_soft_deleted(cutoff, now, 2)
+        .await
+        .unwrap();
     assert_eq!(page.len(), 2);
-    assert_eq!(store.count_expired_soft_deleted(cutoff).await.unwrap(), 3);
+    assert_eq!(
+        store.count_expired_soft_deleted(cutoff, now).await.unwrap(),
+        3
+    );
 }
 
 #[tokio::test]
@@ -1058,6 +1099,7 @@ async fn collect_document_hard_deletes_children_and_row_with_its_audit_row() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await

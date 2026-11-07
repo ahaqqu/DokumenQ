@@ -47,6 +47,24 @@ impl ApiError {
         }
     }
 
+    /// The stable machine-readable `code` (DESIGN.md §6: "code is stable
+    /// contract, message is human-only"). Mapped by clients from status
+    /// AND code; never parsed as prose.
+    fn code(&self) -> &'static str {
+        match self {
+            Self::BadRequest(_) => "bad_request",
+            Self::Unauthorized(_) => "unauthorized",
+            Self::NotFound(_) => "not_found",
+            Self::UnsupportedMediaType(_) => "unsupported_media_type",
+            Self::Conflict(_) => "document_exists",
+            Self::PayloadTooLarge(_) => "payload_too_large",
+            Self::TooManyRequests(_) => "rate_limited",
+            Self::Unavailable(_) => "service_unavailable",
+            // Never reflect internal details to the client (§2.2).
+            Self::Internal(_) => "internal_error",
+        }
+    }
+
     fn message(&self) -> &str {
         match self {
             Self::BadRequest(m) => m,
@@ -97,8 +115,13 @@ impl IntoResponse for ApiError {
         if let Self::Internal(detail) = &self {
             tracing::error!(detail, "internal error");
         }
-        let mut response =
-            (self.status(), Json(json!({ "error": self.message() }))).into_response();
+        // §6 typed envelope: `{ "error": { "code": …, "message": … } }` —
+        // the code is the stable contract, the message is human-only.
+        let mut response = (
+            self.status(),
+            Json(json!({ "error": { "code": self.code(), "message": self.message() } })),
+        )
+            .into_response();
         if let Self::TooManyRequests(retry_after) = &self
             && let Ok(value) = HeaderValue::from_str(&retry_after.to_string())
         {
@@ -119,7 +142,10 @@ impl IntoResponse for ApiError {
 pub fn uniform_not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(json!({ "error": "document not found" })),
+        Json(json!({ "error": {
+            "code": "not_found",
+            "message": "document not found"
+        } })),
     )
         .into_response()
 }

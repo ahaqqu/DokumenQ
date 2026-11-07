@@ -1,8 +1,22 @@
 //! Signed-URL byte endpoints (DESIGN.md §6): `GET /v1/o/{doc_id}` streams
-//! bytes, `PUT /v1/o/{doc_id}` receives bytes. Extracted from `http.rs`
-//! (R2-B2) as its own HTTP subdomain: it shares nothing with the app-token
-//! handlers beyond [`crate::http::AppState`] and carries its own response
-//! vocabulary — the uniform R-A2 404 and typed 413/415/409.
+//! bytes, `HEAD` answers headers under a get signature, `PUT` receives
+//! bytes, and `OPTIONS` answers the §2.6 CORS preflight. Extracted from
+//! `http.rs` (R2-B2) as its own HTTP subdomain: it shares nothing with the
+//! app-token handlers beyond [`crate::http::AppState`] and carries its own
+//! response vocabulary — the uniform R-A2 404 and typed 413/415/409.
+//!
+//! Browser contract (§2.6, amendment 1): `Accept-Ranges: bytes` with a
+//! single `Range` → `206` + `Content-Range` (multi-range → the full 200),
+//! unsatisfiable → `416` + `Content-Range: bytes */<size>`; a strong
+//! `ETag: "<sha256>"` with `If-None-Match` → `304` (content addressing
+//! makes the digest the identity); preflight is answered BEFORE signature
+//! verification (a preflight carries no signed method), bounded by the
+//! per-IP bucket, and writes no audit row. Every byte response carries the
+//! §2.6 hygiene set: `X-Content-Type-Options: nosniff`,
+//! `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy:
+//! cross-origin`, `Content-Security-Policy: default-src 'none'; sandbox`,
+//! `Cache-Control: private, no-store`. CORS echo applies only when the
+//! verified app's allowlist matches the request Origin (never `*`).
 //!
 //! R-A2 by construction (R2-B3): the parse-and-verify gate is the
 //! [`VerifiedByteToken`] extractor. Its rejection IS the uniform response —
@@ -31,21 +45,25 @@ use axum::extract::{
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method as HttpMethod, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::any;
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::json;
 
-use crate::audit::{audit, audit_best_effort};
+use crate::audit::{RequestCtx, audit_best_effort};
+use crate::byte_contract::{
+    ByteDocument, ByteRange, apply_byte_headers, if_none_match_matches, parse_range, preflight,
+    resolve_byte_document,
+};
 use crate::error::{ApiError, uniform_not_found};
 use crate::http::AppState;
 use crate::manifest::{AuditEntry, NewDocument, StoreError, SubjectKind};
 use crate::rate_limit::gate_ip;
-use crate::signing::{Disposition, Method, UrlToken, VerifyError};
+use crate::signing::{Method, UrlToken, VerifyError};
 use crate::storage::{ObjectError, SNIFF_HEAD_BYTES};
 use crate::upload::{
-    DeclaredRejection, UploadCap, content_length_exceeds, content_mismatches, digest_mismatches,
-    resolve_declared, resolve_upload_cap,
+    UploadCap, content_length_exceeds, content_mismatches, digest_mismatches, resolve_declared,
+    resolve_upload_cap,
 };
 use crate::util;
 
@@ -59,9 +77,18 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/{doc_id}",
-            get(get_object)
+            // The `any()` marker (R6-A4/D1-A1): MethodRouter::fallback
+            // responses would otherwise be stamped with the routed methods'
+            // `Allow` header — a wrong-method probe would answer the uniform
+            // 404 WITH `allow: GET,HEAD,PUT,OPTIONS` and prove the route
+            // exists in header form (the D1-A1 trap the internal routes
+            // were pinned against; §1.3 byte-identity holds only without
+            // the stamp).
+            any(gated_fallback)
+                .get(get_object)
+                .head(head_object)
                 .put(put_object)
-                .fallback(gated_fallback)
+                .options(preflight)
                 .layer(DefaultBodyLimit::disable()),
         )
         .route("/", any(gated_fallback))
@@ -113,7 +140,7 @@ pub(crate) async fn gated_fallback(_limit: ByteIpLimit) -> Response {
 pub(crate) struct VerifiedByteToken {
     pub(crate) token: UrlToken,
     pub(crate) doc_id: String,
-    pub(crate) ip: String,
+    pub(crate) ctx: RequestCtx,
 }
 
 impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
@@ -138,25 +165,60 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
         let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
             .await
             .map_err(|_| uniform_not_found())?;
-        let ip = addr.ip().to_string();
+        let mut ctx = RequestCtx::from_parts(parts);
+        ctx.ip = Some(addr.ip().to_string());
 
         let expected = match parts.method {
-            HttpMethod::GET => Method::Get,
+            // §2.6: HEAD answers under a GET signature — the same method
+            // scope, headers only.
+            HttpMethod::GET | HttpMethod::HEAD => Method::Get,
             HttpMethod::PUT => Method::Put,
-            // Routing only admits GET/PUT; anything else fails closed.
+            // Routing only admits GET/HEAD/PUT; anything else fails closed.
             _ => return Err(uniform_not_found()),
         };
-        byte_gate(
+        let token = byte_gate(
             state,
-            &ip,
+            &ctx,
             reject_action(expected),
             expected,
             &doc_id,
             query.as_deref(),
         )
         .await
-        .map(|token| Self { token, doc_id, ip })
-        .map_err(|()| uniform_not_found())
+        .map_err(|()| uniform_not_found())?;
+
+        // §5.4 (amendment 1 #4): the at-rest gate is a runtime posture, not
+        // a one-shot registration check — identity-class byte operations
+        // answer 503 whenever the vps-written attestation is absent, so an
+        // app cannot keep serving identity bytes after the file disappears
+        // (or was never provisioned on this node). The distinguishing
+        // result goes to the audit row; the body names the §5.4 cause.
+        let data_class = match state.store.find_app_data_class(&token.app_id).await {
+            Ok(dc) => dc,
+            Err(e) => return Err(ApiError::from(e).into_response()),
+        };
+        // A credential-less app_id is treated as NOT identity: the §5.4 gate
+        // must not become a credential-state oracle (a 503 here would
+        // distinguish "unknown app" from "missing document" — the uniform
+        // 404 below already answers that case, §2.3). Upload paths keep
+        // their own fail-closed pre-checks (resolve_upload_cap).
+        if data_class.as_deref() == Some("identity") && !state.config.at_rest_attested() {
+            byte_reject_audit(
+                state,
+                &ctx,
+                reject_action(expected),
+                &doc_id,
+                Some(&token),
+                "at_rest_unattested",
+            )
+            .await;
+            return Err(ApiError::Unavailable(
+                "data_class=identity requires the §5.4 at-rest attestation on this host",
+            )
+            .into_response());
+        }
+
+        Ok(Self { token, doc_id, ctx })
     }
 }
 
@@ -166,7 +228,7 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
 /// the [`VerifiedByteToken`] rejection.
 async fn byte_gate(
     state: &AppState,
-    ip: &str,
+    ctx: &RequestCtx,
     reject_action: &'static str,
     expected: Method,
     doc_id: &str,
@@ -175,7 +237,7 @@ async fn byte_gate(
     let token = match UrlToken::parse(doc_id, query.unwrap_or("")) {
         Ok(token) => token,
         Err(_) => {
-            byte_reject_audit(state, ip, reject_action, doc_id, None, "malformed").await;
+            byte_reject_audit(state, ctx, reject_action, doc_id, None, "malformed").await;
             return Err(());
         }
     };
@@ -186,7 +248,7 @@ async fn byte_gate(
             VerifyError::MethodMismatch => "method_mismatch",
             VerifyError::Malformed => "malformed",
         };
-        byte_reject_audit(state, ip, reject_action, doc_id, Some(&token), result).await;
+        byte_reject_audit(state, ctx, reject_action, doc_id, Some(&token), result).await;
         return Err(());
     }
     Ok(token)
@@ -202,17 +264,23 @@ fn reject_action(method: Method) -> &'static str {
 /// Audit row for a byte-endpoint rejection (§5.5). Presented app_id /
 /// subject_tag / doc_id are attacker-controlled there, so they pass through
 /// [`util::audit_bounded`] — unfit values are simply omitted from the row,
-/// the action/node/IP/result always remain.
-async fn byte_reject_audit(
+/// the action/node/IP/result always remain. Signed-PUT rejections double as
+/// the §7.5 upload-reject counters (reason labels in the fixed
+/// [`crate::metrics::Metrics`] set; unknown labels fold into `other`).
+pub(crate) async fn byte_reject_audit(
     state: &AppState,
-    ip: &str,
+    ctx: &RequestCtx,
     action: &'static str,
     doc_id: &str,
     token: Option<&UrlToken>,
     result: &'static str,
 ) {
+    if action == "object.put.reject" {
+        state.metrics.upload_rejected(result);
+    }
     audit_best_effort(
         state,
+        ctx,
         token
             .map(|t| t.app_id.as_str())
             .and_then(util::audit_bounded),
@@ -221,118 +289,193 @@ async fn byte_reject_audit(
             .and_then(util::audit_bounded),
         action,
         util::audit_bounded(doc_id),
-        Some(ip),
         result,
     )
     .await;
 }
 
-/// `GET /v1/o/{doc_id}?m=get&e=…&a=…&u=…&d=…&mac=…` (§6): stream bytes.
-/// Disposition honored (inline vs attachment); `Cache-Control: private,
-/// no-store`; audited.
+/// `GET /v1/o/{doc_id}?…` (§6, §2.6): stream bytes. The lookup, sanity,
+/// audit, and CORS/ETag/disposition inputs are the shared
+/// [`resolve_byte_document`] core; only the response shape lives here —
+/// `If-None-Match` → 304, single Range → 206, unsatisfiable → 416,
+/// multi/malformed → the full 200 (RFC 9110 §14.2).
 async fn get_object(
     State(state): State<Arc<AppState>>,
     _limit: ByteIpLimit,
-    VerifiedByteToken { token, doc_id, ip }: VerifiedByteToken,
+    VerifiedByteToken { token, doc_id, ctx }: VerifiedByteToken,
+    headers: HeaderMap,
 ) -> Response {
-    // App-scoped, live-only lookup (§5.2, §2.3): missing, foreign, or
-    // soft-deleted documents all map to the uniform response.
-    let doc = match state.store.find_live_document(&token.app_id, &doc_id).await {
-        Ok(Some(doc)) => doc,
-        Ok(None) => {
-            byte_reject_audit(
-                &state,
-                &ip,
-                "object.get.reject",
-                &doc_id,
-                Some(&token),
-                "not_found",
-            )
-            .await;
-            return uniform_not_found();
-        }
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-
-    // Object presence and size sanity before any bytes or audit rows: a
-    // manifest row whose bytes vanished is a corruption signal (§3.1 free
-    // integrity checks), not a 404.
-    let (file, len) = match state.objects.open(&doc.sha256).await {
-        Ok(found) => found,
-        Err(ObjectError::Missing) => {
-            tracing::error!(doc_id, sha256 = %doc.sha256, "object missing for live document");
-            byte_reject_audit(
-                &state,
-                &ip,
-                "object.get.reject",
-                &doc_id,
-                Some(&token),
-                "object_missing",
-            )
-            .await;
-            return ApiError::Internal("object missing".into()).into_response();
-        }
-        Err(e) => {
-            tracing::error!(doc_id, error = %e, "object open failed");
-            return ApiError::from(e).into_response();
-        }
-    };
-    if len != doc.size.unsigned_abs() {
-        tracing::error!(
-            doc_id,
-            manifest_size = doc.size,
-            disk_size = len,
-            "object size mismatch"
-        );
-        byte_reject_audit(
-            &state,
-            &ip,
-            "object.get.reject",
-            &doc_id,
-            Some(&token),
-            "object_corrupt",
-        )
-        .await;
-        return ApiError::Internal("object corrupt".into()).into_response();
-    }
-
-    // §5.5 fail-closed: the audit row must exist before bytes leave the node
-    // (the same rule PR #6 A2 pinned for mints).
-    if let Err(e) = audit(
+    let ByteDocument {
+        doc,
+        mut file,
+        len,
+        origin,
+        allowlist,
+        etag,
+        disposition,
+    } = match resolve_byte_document(
         &state,
-        Some(&token.app_id),
-        Some(&token.subject_tag),
+        &token,
+        &doc_id,
+        &ctx,
+        "object.get.reject",
         "object.get",
-        Some(&doc_id),
-        Some(&ip),
-        "ok",
+        &headers,
     )
     .await
     {
-        tracing::warn!(error = %e, "byte GET audit write failed; failing closed (§5.5)");
-        return ApiError::Unavailable("service temporarily unavailable").into_response();
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
+    };
+
+    // §2.6: If-None-Match is evaluated before Range — a match is a 304 with
+    // the metadata set and no body.
+    if let Some(inm) = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && if_none_match_matches(inm, &etag)
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, etag.parse().unwrap());
+        apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+        return response;
     }
 
-    // Stream from disk — never fully buffered (§2.4). Disposition per the
-    // signed `d` parameter (§6), always with a sanitized basename (§5.3).
-    let filename = util::sanitize_filename(&doc.filename);
-    let disposition = match token.disposition {
-        Disposition::Inline => format!("inline; filename=\"{filename}\""),
-        Disposition::Attachment => format!("attachment; filename=\"{filename}\""),
+    // §2.6: single Range → 206 + Content-Range; unsatisfiable → 416 +
+    // `Content-Range: bytes */<size>`; malformed or multi-range → the full
+    // 200 (RFC 9110 §14.2).
+    let range = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|header| parse_range(header, len))
+        .unwrap_or(ByteRange::Ignore);
+
+    match range {
+        ByteRange::Single(start, end) => {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            let slice_len = end - start + 1;
+            if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
+                tracing::error!(doc_id, error = %e, "range seek failed");
+                return ApiError::Internal("internal error".into()).into_response();
+            }
+            state.metrics.bytes_out(slice_len);
+            let stream = tokio_util::io::ReaderStream::new(file.take(slice_len));
+            let mut response = (
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    ("content-type", doc.mime.as_str()),
+                    ("content-length", slice_len.to_string().as_str()),
+                    (
+                        "content-range",
+                        format!("bytes {start}-{end}/{len}").as_str(),
+                    ),
+                    ("accept-ranges", "bytes"),
+                    ("etag", etag.as_str()),
+                    ("content-disposition", disposition.as_str()),
+                ],
+                Body::from_stream(stream),
+            )
+                .into_response();
+            apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+            response
+        }
+        ByteRange::Unsatisfiable => {
+            let mut response = (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [
+                    ("content-range", format!("bytes */{len}").as_str()),
+                    ("accept-ranges", "bytes"),
+                    ("etag", etag.as_str()),
+                ],
+            )
+                .into_response();
+            apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+            response
+        }
+        ByteRange::Ignore => {
+            // Stream from disk — never fully buffered (§2.4).
+            state.metrics.bytes_out(len);
+            let stream = tokio_util::io::ReaderStream::new(file);
+            let mut response = (
+                StatusCode::OK,
+                [
+                    ("content-type", doc.mime.as_str()),
+                    ("content-length", len.to_string().as_str()),
+                    ("accept-ranges", "bytes"),
+                    ("etag", etag.as_str()),
+                    ("content-disposition", disposition.as_str()),
+                ],
+                Body::from_stream(stream),
+            )
+                .into_response();
+            apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+            response
+        }
+    }
+}
+
+/// `HEAD /v1/o/{doc_id}?…` (§6): headers only, under a get signature — the
+/// same [`resolve_byte_document`] core as GET (identical gate, sanity,
+/// fail-closed audit as `object.head`, ETag/`If-None-Match`, CORS echo),
+/// with only the response shape differing: no body, never streamed.
+async fn head_object(
+    State(state): State<Arc<AppState>>,
+    _limit: ByteIpLimit,
+    VerifiedByteToken { token, doc_id, ctx }: VerifiedByteToken,
+    headers: HeaderMap,
+) -> Response {
+    let ByteDocument {
+        doc,
+        file: _,
+        len,
+        origin,
+        allowlist,
+        etag,
+        disposition,
+    } = match resolve_byte_document(
+        &state,
+        &token,
+        &doc_id,
+        &ctx,
+        "object.head.reject",
+        "object.head",
+        &headers,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
     };
-    let stream = tokio_util::io::ReaderStream::new(file);
-    (
+
+    // §2.6: HEAD answers the same conditional GET semantics.
+    if let Some(inm) = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && if_none_match_matches(inm, &etag)
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, etag.parse().unwrap());
+        apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+        return response;
+    }
+
+    let mut response = (
         StatusCode::OK,
         [
             ("content-type", doc.mime.as_str()),
             ("content-length", len.to_string().as_str()),
-            ("cache-control", "private, no-store"),
+            ("accept-ranges", "bytes"),
+            ("etag", etag.as_str()),
             ("content-disposition", disposition.as_str()),
-            ("x-content-type-options", "nosniff"),
         ],
-        Body::from_stream(stream),
     )
-        .into_response()
+        .into_response();
+    apply_byte_headers(&mut response, origin.as_deref(), &allowlist);
+    response
 }
 
 /// `PUT /v1/o/{doc_id}?m=put&e=…&a=…&u=…&mac=…` (§6): receive bytes.
@@ -341,7 +484,7 @@ async fn get_object(
 async fn put_object(
     State(state): State<Arc<AppState>>,
     _limit: ByteIpLimit,
-    VerifiedByteToken { token, doc_id, ip }: VerifiedByteToken,
+    VerifiedByteToken { token, doc_id, ctx }: VerifiedByteToken,
     headers: HeaderMap,
     request: Request,
 ) -> Response {
@@ -358,6 +501,24 @@ async fn put_object(
         return ApiError::TooManyRequests(retry_after).into_response();
     }
 
+    // §7.3/§7.5: above the disk watermark the upload is refused before any
+    // manifest/object work — a full disk is a clean 503 with its audit row,
+    // not a half-written object and a 500 storm. The lease minted at
+    // authorize is simply left to expire (GC reaps it, §3.2).
+    if state.disk.exceeded() {
+        let _ = state.store.release_reservation(&doc_id).await;
+        byte_reject_audit(
+            &state,
+            &ctx,
+            "object.put.reject",
+            &doc_id,
+            Some(&token),
+            "disk_over_watermark",
+        )
+        .await;
+        return ApiError::Unavailable("service temporarily unavailable").into_response();
+    }
+
     // Replay guard: doc_ids are fresh ULIDs minted per authorize (§4.1), so
     // a live-or-deleted row for the id means a replayed URL (the predicate
     // mirrors the PK, R2-A1). Post-gate rejection — distinguishable only to
@@ -366,9 +527,10 @@ async fn put_object(
     // pre-check cannot.
     match state.store.document_id_taken(&doc_id).await {
         Ok(true) => {
+            let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.put.reject",
                 &doc_id,
                 Some(&token),
@@ -391,9 +553,10 @@ async fn put_object(
         Ok(UploadCap::Ok(cap)) => cap,
         Ok(UploadCap::AppUnknown) => {
             tracing::error!(app_id = %token.app_id, "credential row missing at PUT completion");
+            let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.put.reject",
                 &doc_id,
                 Some(&token),
@@ -405,11 +568,32 @@ async fn put_object(
         Err(e) => return ApiError::from(e).into_response(),
     };
 
-    // §5.3: size cap enforced on Content-Length *before* reading the body.
-    if content_length_exceeds(&headers, cap) {
+    // §2.4 amendment-1: the signed descriptor (z = size, t = mime) is
+    // mandatory on the signed-PUT path — mint refuses to emit a PUT URL
+    // without one, so a signature-valid URL lacking the descriptor is
+    // malformed for this surface and fails closed (uniform 404).
+    let (Some(declared_size), Some(signed_mime)) = (token.size, token.mime.as_deref()) else {
+        let _ = state.store.release_reservation(&doc_id).await;
         byte_reject_audit(
             &state,
-            &ip,
+            &ctx,
+            "object.put.reject",
+            &doc_id,
+            Some(&token),
+            "malformed",
+        )
+        .await;
+        return uniform_not_found();
+    };
+
+    // §5.3: size cap enforced on Content-Length *before* reading the body —
+    // the per-object cap first (413), then the signed descriptor (§2.6: a
+    // body whose length differs from z is rejected, 415).
+    if content_length_exceeds(&headers, cap) {
+        let _ = state.store.release_reservation(&doc_id).await;
+        byte_reject_audit(
+            &state,
+            &ctx,
             "object.put.reject",
             &doc_id,
             Some(&token),
@@ -418,31 +602,37 @@ async fn put_object(
         .await;
         return ApiError::PayloadTooLarge("size exceeds the upload cap").into_response();
     }
+    let declared_length = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared_length.is_some_and(|cl| cl != declared_size) {
+        let _ = state.store.release_reservation(&doc_id).await;
+        byte_reject_audit(
+            &state,
+            &ctx,
+            "object.put.reject",
+            &doc_id,
+            Some(&token),
+            "size_mismatch",
+        )
+        .await;
+        return ApiError::UnsupportedMediaType("content length does not match the signed size")
+            .into_response();
+    }
 
-    // §5.3 allowlist: the declared type must be acceptable before the body
-    // is read. Unknown declarations are unsupported (R2-B4: exact error type
-    // — this stage cannot speak about the bytes).
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok());
-    let (declared, mime) = match resolve_declared(content_type) {
+    // §5.3 allowlist, anchored on the SIGNED mime (authorize validated it;
+    // re-classify here so the sniff references exactly what was minted).
+    // A signed mime that no longer classifies is corrupt state — mint only
+    // signs allowlisted values — and fails closed.
+    let (declared, mime) = match resolve_declared(Some(signed_mime)) {
         Ok(resolved) => resolved,
-        Err(DeclaredRejection::Missing) => {
+        Err(_) => {
+            tracing::error!(mime = %signed_mime, "signed mime failed classification");
+            let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
-                &ip,
-                "object.put.reject",
-                &doc_id,
-                Some(&token),
-                "missing_content_type",
-            )
-            .await;
-            return ApiError::BadRequest("content-type is required".into()).into_response();
-        }
-        Err(DeclaredRejection::Unsupported) => {
-            byte_reject_audit(
-                &state,
-                &ip,
+                &ctx,
                 "object.put.reject",
                 &doc_id,
                 Some(&token),
@@ -459,6 +649,7 @@ async fn put_object(
     let mut writer = match state.objects.writer(cap).await {
         Ok(writer) => writer,
         Err(e) => {
+            let _ = state.store.release_reservation(&doc_id).await;
             tracing::error!(error = %e, "object writer creation failed");
             return ApiError::from(e).into_response();
         }
@@ -477,9 +668,10 @@ async fn put_object(
                 if let Err(e) = writer.write(data).await {
                     return match e {
                         ObjectError::TooLarge => {
+                            let _ = state.store.release_reservation(&doc_id).await;
                             byte_reject_audit(
                                 &state,
-                                &ip,
+                                &ctx,
                                 "object.put.reject",
                                 &doc_id,
                                 Some(&token),
@@ -489,6 +681,7 @@ async fn put_object(
                             ApiError::PayloadTooLarge("size exceeds the upload cap").into_response()
                         }
                         other => {
+                            let _ = state.store.release_reservation(&doc_id).await;
                             tracing::error!(error = %other, "object write failed");
                             ApiError::from(other).into_response()
                         }
@@ -496,6 +689,7 @@ async fn put_object(
                 }
             }
             Some(Err(e)) => {
+                let _ = state.store.release_reservation(&doc_id).await;
                 tracing::warn!(error = %e, "request body error mid-upload");
                 return ApiError::BadRequest("upload body was unreadable".into()).into_response();
             }
@@ -503,13 +697,14 @@ async fn put_object(
         }
     }
 
-    // §5.3: magic-byte sniff vs declared mime — mismatch → reject (415),
+    // §5.3: magic-byte sniff vs the SIGNED mime — mismatch → reject (415),
     // never override. Checked before publish so nothing is written to the
     // object store for a rejected upload.
     if content_mismatches(declared, &head) {
+        let _ = state.store.release_reservation(&doc_id).await;
         byte_reject_audit(
             &state,
-            &ip,
+            &ctx,
             "object.put.reject",
             &doc_id,
             Some(&token),
@@ -523,9 +718,10 @@ async fn put_object(
     let stored = match writer.finish().await {
         Ok(stored) => stored,
         Err(ObjectError::Empty) => {
+            let _ = state.store.release_reservation(&doc_id).await;
             byte_reject_audit(
                 &state,
-                &ip,
+                &ctx,
                 "object.put.reject",
                 &doc_id,
                 Some(&token),
@@ -540,12 +736,33 @@ async fn put_object(
         }
     };
 
+    // §2.6: the delivered body must match the signed length exactly — the
+    // descriptor can no longer be widened by the browser (amendment 1).
+    // The size check runs before publish-adjacent digest verification so
+    // the descriptor failure (the §2.6 contract) is the answer, and nothing
+    // manifested either way.
+    if stored.size != declared_size {
+        let _ = state.store.release_reservation(&doc_id).await;
+        byte_reject_audit(
+            &state,
+            &ctx,
+            "object.put.reject",
+            &doc_id,
+            Some(&token),
+            "size_mismatch",
+        )
+        .await;
+        return ApiError::UnsupportedMediaType("content does not match the signed size")
+            .into_response();
+    }
+
     // §6 upload descriptor `sha256?`: verify the computed digest against
     // the app-declared one (carried in the signed `s=` parameter).
     if digest_mismatches(token.sha256.as_deref(), &stored.sha256) {
+        let _ = state.store.release_reservation(&doc_id).await;
         byte_reject_audit(
             &state,
-            &ip,
+            &ctx,
             "object.put.reject",
             &doc_id,
             Some(&token),
@@ -590,16 +807,18 @@ async fn put_object(
         subject_tag: Some(&token.subject_tag),
         action: "object.put",
         document_id: Some(&doc_id),
-        ip: Some(&ip),
+        ip: ctx.ip.as_deref(),
+        request_id: ctx.request_id.as_deref(),
         result: "ok",
         detail: None,
     };
     if let Err(e) = state.store.record_upload(new_doc, audit_entry).await {
         return match e {
             StoreError::DuplicateDocument => {
+                let _ = state.store.release_reservation(&doc_id).await;
                 byte_reject_audit(
                     &state,
-                    &ip,
+                    &ctx,
                     "object.put.reject",
                     &doc_id,
                     Some(&token),
@@ -608,12 +827,50 @@ async fn put_object(
                 .await;
                 ApiError::Conflict("document already exists").into_response()
             }
+            // §2.3 A7: the commit-time quota re-check failed — the streamed
+            // bytes stay an orphan object until GC reclaims them (§3.3); the
+            // answer is the uniform 413 with its reject row. The record_upload
+            // rollback also rolled back the lease settle; the lease itself
+            // stays released-by-GC (expired rows are reaped), and a live
+            // re-serve of the URL is a typed 409 via the advisory pre-check.
+            StoreError::QuotaExceeded => {
+                let _ = state.store.release_reservation(&doc_id).await;
+                byte_reject_audit(
+                    &state,
+                    &ctx,
+                    "object.put.reject",
+                    &doc_id,
+                    Some(&token),
+                    "quota_exceeded",
+                )
+                .await;
+                ApiError::PayloadTooLarge("quota exceeded").into_response()
+            }
+            StoreError::AppUnknown => {
+                let _ = state.store.release_reservation(&doc_id).await;
+                byte_reject_audit(
+                    &state,
+                    &ctx,
+                    "object.put.reject",
+                    &doc_id,
+                    Some(&token),
+                    "app_unknown",
+                )
+                .await;
+                ApiError::Unavailable("service temporarily unavailable").into_response()
+            }
             other => {
+                let _ = state.store.release_reservation(&doc_id).await;
                 tracing::error!(error = %other, "upload manifest write failed");
                 ApiError::from(other).into_response()
             }
         };
     }
+
+    // §7.5: the signed PUT moved its body in — counted where the exact size
+    // is known (the stored object), never from a Content-Length claim.
+    state.metrics.bytes_in(stored.size);
+    state.metrics.upload_ok();
 
     (
         StatusCode::CREATED,

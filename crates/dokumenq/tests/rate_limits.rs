@@ -23,16 +23,17 @@ use sqlx::Row;
 use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
-use dokumenq::http::{AppState, router};
+use dokumenq::http::{AppState, admin_router, public_router};
 use dokumenq::manifest::Store;
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Signer, SigningKey};
 
 const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
-const UNIFORM_404_BODY: &[u8] = br#"{"error":"document not found"}"#;
+const UNIFORM_404_BODY: &[u8] = br#"{"error":{"code":"not_found","message":"document not found"}}"#;
 
 struct TestApp {
     app: Router,
+    admin: Router,
     store: Store,
     _dir: tempfile::TempDir,
 }
@@ -62,6 +63,13 @@ async fn setup_with(rate: RateLimitConfig) -> TestApp {
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admin_listen_addr: "127.0.0.1:8081".parse().unwrap(),
+        role: dokumenq::config::Role::ControlData,
+        max_upload_bytes_ceiling: 100 * 1024 * 1024,
+        disk_watermark_pct: 90,
+        at_rest_attestation_file: None,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -73,22 +81,30 @@ async fn setup_with(rate: RateLimitConfig) -> TestApp {
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),
         config.signed_url_ttl_max,
     );
     let limiter = Arc::new(RateLimiter::new(config.rate_limits));
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
         objects: dokumenq::storage::ObjectStore::new(&data_root),
         limiter,
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
     // No MockConnectInfo: peers ride on each request (see module doc).
     TestApp {
-        app: router(state),
+        app: public_router(state.clone()),
+        admin: admin_router(state),
         store,
         _dir: dir,
     }
@@ -166,7 +182,7 @@ async fn body_json(response: Response) -> Value {
 
 async fn register_app(ta: &TestApp) -> (String, String) {
     let res = post_json_from(
-        &ta.app,
+        &ta.admin,
         "/v1/internal/admin/apps",
         Some(ADMIN_TOKEN),
         &json!({}),
@@ -249,7 +265,10 @@ async fn authorize_per_app_limit_429s_with_retry_after_and_no_audit_rows() {
         retry_after(&res) >= 1,
         "Retry-After must be a positive hint"
     );
-    assert_eq!(body_json(res).await["error"], "rate limit exceeded");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "rate limit exceeded"
+    );
 
     // R2-A4: the throttled requests consumed the limiter, not the audit log.
     assert_eq!(audit_count(&ta, "authorize.mint").await, 2);

@@ -18,7 +18,7 @@ use sqlx::Row;
 use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
-use dokumenq::http::{AppState, router};
+use dokumenq::http::{AppState, admin_router, public_router};
 use dokumenq::manifest::{AuditEntry, NewDocument, Store, SubjectKind};
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Method, Signer, SigningKey, UrlToken};
@@ -27,12 +27,13 @@ use dokumenq::util;
 
 /// The one response every no-existence-leak rejection must produce — byte
 /// path and documents CRUD alike (R-A2, §2.3, §6).
-const UNIFORM_404_BODY: &[u8] = br#"{"error":"document not found"}"#;
+const UNIFORM_404_BODY: &[u8] = br#"{"error":{"code":"not_found","message":"document not found"}}"#;
 
 const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
 
 struct TestApp {
     app: Router,
+    admin: Router,
     store: Store,
     signer: Signer,
     _dir: tempfile::TempDir,
@@ -49,6 +50,13 @@ async fn setup() -> TestApp {
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admin_listen_addr: "127.0.0.1:8081".parse().unwrap(),
+        role: dokumenq::config::Role::ControlData,
+        max_upload_bytes_ceiling: 100 * 1024 * 1024,
+        disk_watermark_pct: 90,
+        at_rest_attestation_file: None,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -60,6 +68,8 @@ async fn setup() -> TestApp {
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),
         config.signed_url_ttl_max,
@@ -67,21 +77,40 @@ async fn setup() -> TestApp {
     let objects = ObjectStore::new(&data_root);
     let limiter = Arc::new(RateLimiter::new(config.rate_limits));
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
         objects,
         limiter,
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
-    let app = router(state).layer(MockConnectInfo(
+    let app = public_router(state.clone()).layer(MockConnectInfo(
+        "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let admin = admin_router(state).layer(MockConnectInfo(
         "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
     ));
     TestApp {
         app,
+        admin,
         store,
         signer,
         _dir: dir,
+    }
+}
+
+/// The §2.5.2 listener split: internal/admin paths live on the admin
+/// listener router, everything else on the public one.
+fn router_for(ta: &TestApp, uri: &str) -> Router {
+    if uri.starts_with("/v1/internal") {
+        ta.admin.clone()
+    } else {
+        ta.app.clone()
     }
 }
 
@@ -90,8 +119,7 @@ async fn request(ta: &TestApp, method: &str, uri: &str, bearer: Option<&str>) ->
     if let Some(token) = bearer {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
-    ta.app
-        .clone()
+    router_for(ta, uri)
         .oneshot(builder.body(Body::empty()).unwrap())
         .await
         .unwrap()
@@ -102,8 +130,7 @@ async fn post_json(ta: &TestApp, uri: &str, bearer: Option<&str>, body: &Value) 
     if let Some(token) = bearer {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
-    ta.app
-        .clone()
+    router_for(ta, uri)
         .oneshot(
             builder
                 .header("content-type", "application/json")
@@ -195,6 +222,7 @@ async fn seed_document(ta: &TestApp, app_id: &str, s: SeedDoc<'_>) {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -698,6 +726,7 @@ async fn list_is_app_scoped_paginates_and_filters() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -983,7 +1012,10 @@ async fn signed_put_replay_after_delete_stays_a_typed_conflict() {
     // (R2-A1); it is NOT the uniform 404.
     let res = put_bytes(&ta, &byte_uri, "text/plain", b"bytes".to_vec()).await;
     assert_eq!(res.status(), 409);
-    assert_eq!(body_json(res).await["error"], "document already exists");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "document already exists"
+    );
 
     // A GET URL minted before the delete answers the uniform 404 (§6)...
     let get_uri = get_url
@@ -1016,14 +1048,20 @@ async fn undecodable_path_segments_answer_a_typed_400() {
 
     let res = request(&ta, "GET", "/v1/documents/%FF", None).await;
     assert_eq!(res.status(), 400);
-    assert_eq!(body_json(res).await["error"], "invalid path parameter");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "invalid path parameter"
+    );
 
     // Same shape with a valid bearer: still the client error (the segment
     // fails before authentication), still no rows on either action label.
     let (_app_id, secret) = register_app(&ta).await;
     let res = request(&ta, "GET", "/v1/documents/%FF", Some(&secret)).await;
     assert_eq!(res.status(), 400);
-    assert_eq!(body_json(res).await["error"], "invalid path parameter");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "invalid path parameter"
+    );
 
     assert_eq!(
         ta.store
@@ -1065,6 +1103,8 @@ async fn crud_route_shapes_answer_the_uniform_404() {
 fn minted_urls_parse_for_interlock_assertions() {
     let signer = Signer::new(
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         "node-test".into(),
         "https://dokumenq.ahaqqu.com".into(),
         300,
@@ -1080,6 +1120,8 @@ fn minted_urls_parse_for_interlock_assertions() {
                 jti: None,
                 collection: None,
                 sha256: None,
+                size: None,
+                mime: None,
                 disposition: dokumenq::signing::Disposition::Attachment,
             },
             1_800_000_000,

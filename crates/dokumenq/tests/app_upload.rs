@@ -20,7 +20,7 @@ use sqlx::Row;
 use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
-use dokumenq::http::{AppState, router};
+use dokumenq::http::{AppState, admin_router, public_router};
 use dokumenq::manifest::{AuditEntry, NewDocument, Store, SubjectKind};
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Signer, SigningKey};
@@ -31,6 +31,7 @@ const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
 
 struct TestApp {
     app: Router,
+    admin: Router,
     store: Store,
     signer: Signer,
     objects: ObjectStore,
@@ -74,6 +75,13 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admin_listen_addr: "127.0.0.1:8081".parse().unwrap(),
+        role: dokumenq::config::Role::ControlData,
+        max_upload_bytes_ceiling: 100 * 1024 * 1024,
+        disk_watermark_pct: 90,
+        at_rest_attestation_file: None,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -85,6 +93,8 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),
         config.signed_url_ttl_max,
@@ -92,18 +102,27 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
     let objects = ObjectStore::new(&data_root);
     let limiter = Arc::new(RateLimiter::new(config.rate_limits));
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap(),
         objects: objects.clone(),
         limiter,
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
-    let app = router(state).layer(MockConnectInfo(
+    let app = public_router(state.clone()).layer(MockConnectInfo(
+        "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let admin = admin_router(state).layer(MockConnectInfo(
         "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
     ));
     TestApp {
         app,
+        admin,
         store,
         signer,
         objects,
@@ -114,7 +133,7 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
 
 async fn register_app(ta: &TestApp) -> (String, String) {
     let res = ta
-        .app
+        .admin
         .clone()
         .oneshot(
             Request::builder()
@@ -415,6 +434,7 @@ async fn raw_subject_looking_like_a_tag_round_trips_as_raw() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -578,7 +598,7 @@ async fn app_upload_rejects_bad_metadata_with_typed_400s_and_rows() {
     .await;
     assert_eq!(res.status(), 400);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "multipart metadata is malformed or oversized",
         "the bounded read fires, not the subject bound"
     );
@@ -599,7 +619,10 @@ async fn app_upload_rejects_bad_metadata_with_typed_400s_and_rows() {
     )
     .await;
     assert_eq!(res.status(), 400, "the field walk is part-count bounded");
-    assert_eq!(body_json(res).await["error"], "too many multipart parts");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "too many multipart parts"
+    );
 
     // A collection that violates the canonical-field policy (§5.2).
     let res = put_multipart(
@@ -682,7 +705,10 @@ async fn app_upload_rejects_content_violations_with_the_byte_path_errors() {
     )
     .await;
     assert_eq!(res.status(), 415);
-    assert_eq!(body_json(res).await["error"], "unsupported media type");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "unsupported media type"
+    );
 
     // Declared PNG, text bytes → sniff mismatch, 415, never override (§5.3).
     let res = put_multipart(
@@ -695,7 +721,7 @@ async fn app_upload_rejects_content_violations_with_the_byte_path_errors() {
     .await;
     assert_eq!(res.status(), 415);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "content does not match the declared type"
     );
 
@@ -710,7 +736,7 @@ async fn app_upload_rejects_content_violations_with_the_byte_path_errors() {
     .await;
     assert_eq!(res.status(), 400);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "content does not match the declared digest"
     );
 
@@ -724,7 +750,10 @@ async fn app_upload_rejects_content_violations_with_the_byte_path_errors() {
     )
     .await;
     assert_eq!(res.status(), 400);
-    assert_eq!(body_json(res).await["error"], "upload body is empty");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "upload body is empty"
+    );
 
     // File part without a content type → 400 (nothing to verify against).
     let mut body = Vec::new();
@@ -1205,7 +1234,10 @@ async fn headerless_stream_is_capped_by_the_whole_request_limit() {
         .await
         .unwrap();
     assert_eq!(res.status(), 413, "the whole-request ceiling fires");
-    assert_eq!(body_json(res).await["error"], "size exceeds the upload cap");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "size exceeds the upload cap"
+    );
     let row = sqlx::query("SELECT result FROM audit_log WHERE action = 'document.upload.reject'")
         .fetch_one(ta.store.pool())
         .await

@@ -44,6 +44,7 @@ async fn record_upload_writes_the_declared_subject_kind() {
                     ip: Some("127.0.0.1"),
                     result: "ok",
                     detail: None,
+                    request_id: None,
                 },
             )
             .await
@@ -166,6 +167,7 @@ async fn migration_0002_backfills_subject_tag_kind_on_existing_databases() {
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await

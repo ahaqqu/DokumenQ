@@ -1,0 +1,90 @@
+# DokumenQ hardened systemd unit (DESIGN.md §7.1) — REFERENCE FILE.
+#
+# Host configuration goes through ahaqqu/vps under dokumenq/ (idempotent
+# apply; never edit the box directly, never wire this file in by hand from
+# the app repo — this is the shape the vps automation renders, with cert/env
+# paths filled in there).
+#
+# Placement (vps repo): /etc/systemd/system/dokumenq.service
+# Secrets: root-owned 0600 source files under /etc/dokumenq/secrets/, served
+# to the (unprivileged) service via LoadCredential= copies — the service
+# reads $CREDENTIALS_DIRECTORY/<name> (§5.9). Secrets NEVER live inside the
+# data root: a migration rsync or a restic snapshot must never carry them.
+
+[Unit]
+Description=DokumenQ — self-hosted file/attachment service (apps authorize, DokumenQ serves)
+Documentation=https://github.com/ahaqqu/DokumenQ
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dokumenq
+Group=dokumenq
+EnvironmentFile=/etc/dokumenq/dokumenq.env
+ExecStart=/usr/local/bin/dokumenq
+
+# Graceful drain on SIGTERM (§7.1); restarts page instead of spin.
+Restart=on-failure
+RestartSec=5
+StartLimitBurst=5
+
+# --- Hardening floor (§7.1 amendment 1) ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+# State root — the ONLY writable path (§7.2: data/, manifest/, snapshots/,
+# config/ under one root; the manifest DB and objects are state, not code).
+ReadWritePaths=/srv/dokumenq
+
+# Memory ceiling (§7.1: MemoryMax=1G) and fd headroom for streaming.
+MemoryMax=1G
+LimitNOFILE=65536
+
+# Secrets arrive as systemd-managed credential copies (§5.9/§5.12):
+# root-owned 0600 source files, mounted read-only into
+# /run/credentials/dokumenq.service for the unprivileged service.
+# Requires systemd >= 247 (LoadCredential + the %d specifier).
+LoadCredential=signing_key:/etc/dokumenq/secrets/signing.key
+LoadCredential=subject_tag_key:/etc/dokumenq/secrets/subject-tag.key
+LoadCredential=admin_token:/etc/dokumenq/secrets/admin.token
+
+# Secret PATHS must be set HERE, not in the EnvironmentFile: systemd
+# performs NO variable expansion in environment files, so a literal
+# "$CREDENTIALS_DIRECTORY/…" render would hand the service an unexpanded
+# string and fail startup (§5.9 fail-closed → restart loop). `%d` is the
+# unit specifier for the credentials directory and IS expanded in
+# Environment= directives.
+Environment=DOKUMENQ_SIGNING_SECRET_FILE=%d/signing_key
+Environment=DOKUMENQ_SUBJECT_TAG_KEY_FILE=%d/subject_tag_key
+Environment=DOKUMENQ_ADMIN_TOKEN_FILE=%d/admin_token
+
+# Rotation (§5.12): while rotating, provision the previous-epoch key and
+# uncomment both lines; retire them after one TTL window past cutover.
+# (LoadCredentialOptional=, systemd >= 254, is an alternative that tolerates
+# a missing source without failing the unit.)
+# LoadCredential=signing_key_previous:/etc/dokumenq/secrets/signing.key.previous
+# Environment=DOKUMENQ_SIGNING_KEY_PREVIOUS_FILE=%d/signing_key_previous
+
+# The env file carries the NON-SECRET configuration only (§7.3):
+# DOKUMENQ_DATA_ROOT, DOKUMENQ_NODE_ID, DOKUMENQ_BASE_URL, listener
+# addresses, caps, watermark, rate limits, and the OPTIONAL literal file
+# paths (e.g. DOKUMENQ_AT_REST_ATTESTATION_FILE=/etc/dokumenq/at-rest.attestation).
+# It never contains secret values — those exist only as LoadCredential
+# sources plus the %d-based Environment lines above.
+
+[Install]
+WantedBy=multi-user.target

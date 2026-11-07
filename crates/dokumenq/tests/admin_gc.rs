@@ -21,7 +21,7 @@ use sqlx::Row;
 use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
-use dokumenq::http::{AppState, router};
+use dokumenq::http::{AppState, admin_router, public_router};
 use dokumenq::manifest::{AuditEntry, NewDocument, Store, SubjectKind};
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Signer, SigningKey};
@@ -49,6 +49,13 @@ async fn setup() -> TestApp {
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admin_listen_addr: "127.0.0.1:8081".parse().unwrap(),
+        role: dokumenq::config::Role::ControlData,
+        max_upload_bytes_ceiling: 100 * 1024 * 1024,
+        disk_watermark_pct: 90,
+        at_rest_attestation_file: None,
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -60,6 +67,8 @@ async fn setup() -> TestApp {
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),
         config.signed_url_ttl_max,
@@ -68,12 +77,17 @@ async fn setup() -> TestApp {
     let admin_token = AdminToken::from_bytes(ADMIN_TOKEN.as_bytes().to_vec()).unwrap();
     let objects = ObjectStore::new(&data_root);
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer,
         admin_token,
         objects: objects.clone(),
         limiter,
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
     TestApp {
         state,
@@ -85,9 +99,16 @@ async fn setup() -> TestApp {
 
 /// Builds the router with a chosen mock peer address — the gate under test
 /// reads ConnectInfo, so the tests control it directly.
-fn app_at(ta: &TestApp, addr: &str) -> Router {
+fn app_at(ta: &TestApp, addr: &str, uri: &str) -> Router {
     let addr: SocketAddr = addr.parse().unwrap();
-    router(ta.state.clone()).layer(MockConnectInfo(addr))
+    // The §2.5.2 listener split: internal/admin paths live on the admin
+    // listener router, everything else on the public one.
+    let base = if uri.starts_with("/v1/internal") {
+        admin_router(ta.state.clone())
+    } else {
+        public_router(ta.state.clone())
+    };
+    base.layer(MockConnectInfo(addr))
 }
 
 async fn request(
@@ -101,7 +122,7 @@ async fn request(
     if let Some(token) = bearer {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
-    app_at(ta, addr)
+    app_at(ta, addr, uri)
         .oneshot(builder.body(Body::empty()).unwrap())
         .await
         .unwrap()
@@ -165,6 +186,7 @@ async fn seed_document_with_bytes(ta: &TestApp, app_id: &str, id: &str, content:
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -504,4 +526,156 @@ async fn gc_summary_is_not_leaked_to_unauthenticated_callers() {
     let res = request(&ta, "127.0.0.1:4242", "POST", "/v1/internal/admin/gc", None).await;
     assert_eq!(res.status(), 401);
     assert_eq!(gc_count(&ta, "admin.reject").await, 1);
+}
+
+// ---------------------------------------------------------------------------
+// §3.2/§9.1.9 per-app GC grace override
+// ---------------------------------------------------------------------------
+
+use dokumenq::manifest::{DataClass, NewAppCredential};
+
+/// Registers a credential directly (fixtures go through the store) with the
+/// §3.2 per-app grace override.
+async fn register_app_with_grace(ta: &TestApp, app_id: &str, gc_grace_days: Option<i64>) {
+    ta.store
+        .insert_app_credential(NewAppCredential {
+            app_id,
+            secret_hash: &format!("hash-{app_id}"),
+            allowed_origins_json: "[]",
+            data_class: DataClass::General,
+            quota_bytes: None,
+            quota_objects: None,
+            max_upload_bytes: None,
+            gc_grace_days,
+            created_at: util::unix_now(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn per_app_zero_grace_hard_deletes_immediately() {
+    let ta = setup().await;
+
+    // The vault-shaped app: gc_grace_days = 0 — its promise (#388) is that
+    // hard delete removes object AND metadata, so the undo window must not
+    // apply. A sibling app inherits the global 30-day window.
+    register_app_with_grace(&ta, "app-vault", Some(0)).await;
+    register_app_with_grace(&ta, "app-global", None).await;
+    let sha_vault = seed_document_with_bytes(&ta, "app-vault", "doc-vault", b"vault bytes").await;
+    let sha_global =
+        seed_document_with_bytes(&ta, "app-global", "doc-global", b"global bytes").await;
+    // The purge phase's mtime stability guard defers fresh objects; the
+    // soft deletes below are simulated as old, so age the bytes to match.
+    age_object(&ta, &sha_vault);
+    age_object(&ta, &sha_global);
+    // Soft-delete directly (the API path needs the real bearer): the vault
+    // document is deleted NOW (0-day grace), the global one 5 days ago.
+    sqlx::query("UPDATE documents SET deleted_at = ?1 WHERE id = 'doc-vault'")
+        .bind(util::unix_now())
+        .execute(ta.store.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE documents SET deleted_at = ?1 WHERE id = 'doc-global'")
+        .bind(util::unix_now() - 5 * DAY)
+        .execute(ta.store.pool())
+        .await
+        .unwrap();
+
+    let res = request(
+        &ta,
+        "127.0.0.1:4242",
+        "POST",
+        "/v1/internal/admin/gc",
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let summary = body_json(res).await;
+    assert_eq!(
+        summary["documents_collected"], 1,
+        "only the 0-day app's fresh deletion is past ITS window"
+    );
+    assert!(
+        !object_alive(&ta, &sha_vault),
+        "0-day grace = hard delete now"
+    );
+    assert!(
+        object_alive(&ta, &sha_global),
+        "the global app's 5-day-old deletion is still inside the 30-day window"
+    );
+    // Tombstones: audit rows survive the collected document (§3.2 no-FK).
+    assert_eq!(gc_count(&ta, "gc.document.collect").await, 1);
+}
+
+#[tokio::test]
+async fn per_app_longer_grace_overrides_the_global_window() {
+    let ta = setup().await;
+
+    // A 60-day window WIDENS the effective cutoff: a 40-day-old deletion is
+    // still undo-able for this app while the global app's is long gone.
+    register_app_with_grace(&ta, "app-slow", Some(60)).await;
+    register_app_with_grace(&ta, "app-default", None).await;
+    let sha_slow = seed_document_with_bytes(&ta, "app-slow", "doc-slow", b"slow bytes").await;
+    let sha_default =
+        seed_document_with_bytes(&ta, "app-default", "doc-default", b"default bytes").await;
+    age_object(&ta, &sha_slow);
+    age_object(&ta, &sha_default);
+    sqlx::query("UPDATE documents SET deleted_at = ?1 WHERE id = 'doc-slow'")
+        .bind(util::unix_now() - 40 * DAY)
+        .execute(ta.store.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE documents SET deleted_at = ?1 WHERE id = 'doc-default'")
+        .bind(util::unix_now() - 40 * DAY)
+        .execute(ta.store.pool())
+        .await
+        .unwrap();
+
+    let res = request(
+        &ta,
+        "127.0.0.1:4242",
+        "POST",
+        "/v1/internal/admin/gc",
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let summary = body_json(res).await;
+    assert_eq!(summary["documents_collected"], 1, "only the global app's");
+    let slow_left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM documents WHERE id = 'doc-slow'")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        slow_left.0, 1,
+        "the 60-day app keeps its 40-day-old tombstone"
+    );
+}
+
+#[tokio::test]
+async fn credential_less_documents_inherit_the_global_window() {
+    let ta = setup().await;
+    // No app_credentials row at all: the LEFT JOIN yields NULL → global.
+    seed_document_with_bytes(&ta, "app-orphan-cred", "doc-orphan-cred", b"orphan bytes").await;
+    sqlx::query("UPDATE documents SET deleted_at = ?1 WHERE id = 'doc-orphan-cred'")
+        .bind(util::unix_now() - 5 * DAY)
+        .execute(ta.store.pool())
+        .await
+        .unwrap();
+
+    let res = request(
+        &ta,
+        "127.0.0.1:4242",
+        "POST",
+        "/v1/internal/admin/gc",
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let summary = body_json(res).await;
+    assert_eq!(
+        summary["documents_collected"], 0,
+        "inside the 30-day window"
+    );
 }

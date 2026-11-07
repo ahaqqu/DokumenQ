@@ -17,7 +17,7 @@ use sqlx::Row;
 use tower::ServiceExt;
 
 use dokumenq::config::{AdminToken, Config, RateLimitConfig};
-use dokumenq::http::{AppState, router};
+use dokumenq::http::{AppState, admin_router, public_router};
 use dokumenq::manifest::{NewDocument, Store, SubjectKind};
 use dokumenq::rate_limit::RateLimiter;
 use dokumenq::signing::{Disposition, Method, MintRequest, Signer, SigningKey, UrlToken};
@@ -26,10 +26,11 @@ use dokumenq::util;
 
 /// The one response every byte-endpoint gate rejection must produce
 /// (R-A2 of issue #5).
-const UNIFORM_404_BODY: &[u8] = br#"{"error":"document not found"}"#;
+const UNIFORM_404_BODY: &[u8] = br#"{"error":{"code":"not_found","message":"document not found"}}"#;
 
 struct TestApp {
     app: Router,
+    admin: Router,
     store: Store,
     signer: Signer,
     objects: ObjectStore,
@@ -38,8 +39,19 @@ struct TestApp {
 }
 
 async fn setup() -> TestApp {
+    setup_with_attestation(false).await
+}
+
+/// `attestation` provisions the §5.4 vps-written LUKS attestation file the
+/// config points at (the runtime identity-gate fixture).
+async fn setup_with_attestation(attestation: bool) -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     let data_root: PathBuf = dir.path().join("root");
+    let attestation_file = data_root.join("config").join("at-rest.attestation");
+    if attestation {
+        std::fs::create_dir_all(attestation_file.parent().unwrap()).unwrap();
+        std::fs::write(&attestation_file, "synthetic attestation fixture").unwrap();
+    }
     let config = Config {
         data_root: data_root.clone(),
         node_id: "node-test".into(),
@@ -48,6 +60,13 @@ async fn setup() -> TestApp {
         admin_token_file: data_root.join("config").join("secrets").join("admin.token"),
         base_url: "https://dokumenq.ahaqqu.com".into(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        admin_listen_addr: "127.0.0.1:8081".parse().unwrap(),
+        role: dokumenq::config::Role::ControlData,
+        max_upload_bytes_ceiling: 100 * 1024 * 1024,
+        disk_watermark_pct: 90,
+        at_rest_attestation_file: attestation.then(|| attestation_file.clone()),
+        signing_key_previous_file: None,
+        subject_tag_key_file: None,
         max_upload_bytes_default: 1_000,
         signed_url_ttl_max: 300,
         gc_grace_days: 30,
@@ -59,6 +78,8 @@ async fn setup() -> TestApp {
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();
     let signer = Signer::new(
         SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
+        None,
+        SigningKey::from_bytes(vec![0x5E; 32]).unwrap(),
         config.node_id.clone(),
         config.base_url.clone(),
         config.signed_url_ttl_max,
@@ -66,19 +87,28 @@ async fn setup() -> TestApp {
     let objects = ObjectStore::new(&data_root);
     let limiter = Arc::new(RateLimiter::new(config.rate_limits));
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(config.clone()),
         store: store.clone(),
         signer: signer.clone(),
         admin_token: AdminToken::from_bytes(b"synthetic-admin-token-0123456789abcdef".to_vec())
             .unwrap(),
         objects: objects.clone(),
         limiter,
+        metrics: Arc::new(dokumenq::metrics::Metrics::new()),
+        disk: dokumenq::metrics::DiskMonitor::new(
+            config.data_root.clone(),
+            config.disk_watermark_pct,
+        ),
     };
-    let app = router(state).layer(MockConnectInfo(
+    let app = public_router(state.clone()).layer(MockConnectInfo(
+        "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let admin = admin_router(state).layer(MockConnectInfo(
         "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
     ));
     TestApp {
         app,
+        admin,
         store,
         signer,
         objects,
@@ -89,13 +119,22 @@ async fn setup() -> TestApp {
 
 const ADMIN_TOKEN: &str = "synthetic-admin-token-0123456789abcdef";
 
+/// The §2.5.2 listener split: internal/admin paths live on the admin
+/// listener router, everything else on the public one.
+fn router_for(ta: &TestApp, uri: &str) -> Router {
+    if uri.starts_with("/v1/internal") {
+        ta.admin.clone()
+    } else {
+        ta.app.clone()
+    }
+}
+
 async fn post_json(ta: &TestApp, uri: &str, bearer: Option<&str>, body: &Value) -> Response {
     let mut builder = Request::builder().method("POST").uri(uri);
     if let Some(token) = bearer {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
-    ta.app
-        .clone()
+    router_for(ta, uri)
         .oneshot(
             builder
                 .header("content-type", "application/json")
@@ -316,7 +355,10 @@ async fn signed_put_enforces_the_cap_again_while_streaming() {
         413,
         "streaming cap must abort the upload (§5.3)"
     );
-    assert_eq!(body_json(res).await["error"], "size exceeds the upload cap");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "size exceeds the upload cap"
+    );
     // No manifest row and no leftover temp files.
     assert!(!ta.store.document_id_taken(&doc_id).await.unwrap());
     let tmp_leftovers: Vec<_> = std::fs::read_dir(ta.data_root.join("data").join("tmp"))
@@ -402,7 +444,7 @@ async fn signed_put_rejects_wrong_content_type_with_typed_errors() {
     .await;
     assert_eq!(res.status(), 415);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "content does not match the declared type"
     );
     // Nothing may leak into the object store for a rejected upload (§5.3).
@@ -434,29 +476,21 @@ async fn signed_put_rejects_wrong_content_type_with_typed_errors() {
     .await;
     assert_eq!(res.status(), 415);
 
-    // Declared text/html → not on the allowlist, unsupported (§5.3).
-    let (url, _doc) = authorize_put(
+    // Declared text/html → not on the §5.3 allowlist, rejected at AUTHORIZE
+    // (the signed descriptor cannot carry a non-allowlisted mime at all —
+    // amendment 1 moves the gate before the mint; §2.4, §5.3).
+    let res = post_json(
         &ta,
-        &secret,
-        json!({"method": "put", "size": 5, "mime": "text/html", "subject": "s"}),
-    )
-    .await;
-    let res = request_bytes(
-        &ta,
-        "PUT",
-        &byte_uri(&url),
-        &[("content-type", "text/html")],
-        b"hello".to_vec(),
+        "/v1/authorize",
+        Some(&secret),
+        &json!({"method": "put", "size": 5, "mime": "text/html", "subject": "s"}),
     )
     .await;
     assert_eq!(res.status(), 415);
-    assert_eq!(body_json(res).await["error"], "unsupported media type");
-    let audits: i64 = sqlx::query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'object.put.reject' AND result = 'unsupported_media_type'")
-        .fetch_one(ta.store.pool())
-        .await
-        .unwrap()
-        .get("n");
-    assert_eq!(audits, 1);
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "unsupported media type"
+    );
 
     // No document survived any of the three rejects.
     assert_eq!(ta.store.audit_action_count("object.put").await.unwrap(), 0);
@@ -540,7 +574,7 @@ async fn signed_put_accepts_the_allowlist_and_verifies_declared_sha256() {
     .await;
     assert_eq!(res.status(), 400);
     assert_eq!(
-        body_json(res).await["error"],
+        body_json(res).await["error"]["message"],
         "content does not match the declared digest"
     );
     assert_eq!(
@@ -685,7 +719,10 @@ async fn signed_put_rejects_replayed_urls_and_missing_content_type_and_empty_bod
     )
     .await;
     assert_eq!(replay.status(), 409);
-    assert_eq!(body_json(replay).await["error"], "document already exists");
+    assert_eq!(
+        body_json(replay).await["error"]["message"],
+        "document already exists"
+    );
     let row: (String,) = sqlx::query_as("SELECT sha256 FROM documents WHERE id = ?1")
         .bind(&doc_id)
         .fetch_one(ta.store.pool())
@@ -702,15 +739,24 @@ async fn signed_put_rejects_replayed_urls_and_missing_content_type_and_empty_bod
     .get("n");
     assert_eq!(conflicts, 1, "replay is audited");
 
-    // Missing Content-Type → 400 (nothing to verify the declaration against).
-    let (url2, _doc) = authorize_put(
+    // Missing Content-Type HEADER → still succeeds: on the signed-PUT path
+    // the declaration lives in the signed `t=` (§2.6), the header is
+    // advisory. The recorded mime is the signed one.
+    let (url2, doc2) = authorize_put(
         &ta,
         &secret,
         json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
     )
     .await;
     let res = request_bytes(&ta, "PUT", &byte_uri(&url2), &[], payload.clone()).await;
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 201);
+    assert_eq!(body_json(res).await["mime"], "application/octet-stream");
+    let row: (String,) = sqlx::query_as("SELECT mime FROM documents WHERE id = ?1")
+        .bind(&doc2)
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.0, "application/octet-stream");
 
     // Empty body → 400.
     let (url3, _doc) = authorize_put(
@@ -728,7 +774,10 @@ async fn signed_put_rejects_replayed_urls_and_missing_content_type_and_empty_bod
     )
     .await;
     assert_eq!(res.status(), 400);
-    assert_eq!(body_json(res).await["error"], "upload body is empty");
+    assert_eq!(
+        body_json(res).await["error"]["message"],
+        "upload body is empty"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -764,6 +813,7 @@ async fn seed_document(ta: &TestApp, app_id: &str, doc_id: &str, payload: &[u8],
                 ip: Some("127.0.0.1"),
                 result: "ok",
                 detail: None,
+                request_id: None,
             },
         )
         .await
@@ -920,6 +970,13 @@ async fn byte_gate_rejections_are_byte_identical_across_all_failure_classes() {
     // Baseline: unknown doc with a *valid* signature (minted directly — an
     // app can authorize only existing docs, but signatures outlive rows).
     let mint = |doc_id: &str, app: &str, method: Method| {
+        // PUT mints structurally require the descriptor (§2.4 amendment-1);
+        // the values are irrelevant here — every case below fails before
+        // any descriptor enforcement.
+        let (size, mime) = match method {
+            Method::Put => (Some(12), Some("application/octet-stream")),
+            Method::Get => (None, None),
+        };
         ta.signer
             .mint(
                 MintRequest {
@@ -931,6 +988,8 @@ async fn byte_gate_rejections_are_byte_identical_across_all_failure_classes() {
                     jti: None,
                     collection: None,
                     sha256: None,
+                    size,
+                    mime,
                     disposition: Disposition::Attachment,
                 },
                 util::unix_now(),
@@ -985,6 +1044,8 @@ async fn byte_gate_rejections_are_byte_identical_across_all_failure_classes() {
                 jti: None,
                 collection: None,
                 sha256: None,
+                size: None,
+                mime: None,
                 disposition: Disposition::Attachment,
             },
             util::unix_now() - 11,
@@ -1179,7 +1240,7 @@ async fn byte_get_fails_closed_when_audit_write_fails() {
     let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
     assert_eq!(res.status(), 503);
     let body = body_json(res).await;
-    assert_eq!(body["error"], "service temporarily unavailable");
+    assert_eq!(body["error"]["message"], "service temporarily unavailable");
 }
 
 #[tokio::test]
@@ -1208,7 +1269,7 @@ async fn byte_get_reports_missing_object_as_internal_corruption_not_404() {
         500,
         "corruption is a server fault, not a 404 oracle"
     );
-    assert_eq!(body_json(res).await["error"], "internal error");
+    assert_eq!(body_json(res).await["error"]["message"], "internal error");
     let audit = sqlx::query("SELECT result FROM audit_log WHERE action = 'object.get.reject'")
         .fetch_one(ta.store.pool())
         .await
@@ -1295,4 +1356,555 @@ async fn signed_put_works_for_encoded_collections_and_declared_shas() {
         row.0, "vault #1 & notes",
         "signed collection survives the wire"
     );
+}
+
+// ---------------------------------------------------------------------------
+// §2.6 browser transfer contract: HEAD, CORS preflight, Range, ETag
+// ---------------------------------------------------------------------------
+
+/// Registers an app with a §2.6 CORS allowlist through the real endpoint.
+async fn register_app_with_origins(ta: &TestApp, origins: &[&str]) -> (String, String) {
+    let res = post_json(
+        ta,
+        "/v1/internal/admin/apps",
+        Some(ADMIN_TOKEN),
+        &json!({ "allowed_origins": origins }),
+    )
+    .await;
+    assert_eq!(res.status(), 201, "registration must succeed");
+    let body = body_json(res).await;
+    (
+        body["app_id"].as_str().unwrap().to_string(),
+        body["secret"].as_str().unwrap().to_string(),
+    )
+}
+
+/// A GET-signed URL for a seeded document.
+async fn signed_get_url(ta: &TestApp, secret: &str, doc_id: &str) -> String {
+    let res = post_json(
+        ta,
+        "/v1/authorize",
+        Some(secret),
+        &json!({"method": "get", "doc_id": doc_id, "subject": "household:9"}),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    body_json(res).await["url"].as_str().unwrap().to_string()
+}
+
+/// The §1.3 byte-identity, verified at the HEADER level (R6-A4/D1-A1): a
+/// wrong-method probe on a routed `/v1/o/{doc_id}` path must be
+/// indistinguishable from a gated 404 — status, body, and the ABSENCE of
+/// the `Allow` header axum would otherwise stamp with the routed methods.
+#[tokio::test]
+async fn wrong_method_probes_stay_headerless_404s_on_the_byte_path() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    seed_document(&ta, &app_id, "doc-allow", b"allow bytes", "a.bin").await;
+    let url = signed_get_url(&ta, &secret, "doc-allow").await;
+    let uri = byte_uri(&url);
+
+    for (method, path, label) in [
+        ("POST", uri.as_str(), "wrong method on a routed path"),
+        ("DELETE", uri.as_str(), "another wrong method"),
+        (
+            "POST",
+            "/v1/o/doc/extra/segments",
+            "extra-segments route miss",
+        ),
+        ("PUT", "/v1/o/", "trailing-slash fallback"),
+    ] {
+        let res = request_bytes(&ta, method, path, &[], Vec::new()).await;
+        assert_eq!(res.status(), 404, "{label}");
+        assert!(
+            res.headers().get("allow").is_none(),
+            "{path} ({method}) stamped Allow — route existence leaked in header form"
+        );
+        assert_eq!(
+            body_bytes(res).await,
+            UNIFORM_404_BODY.to_vec(),
+            "{label} must be byte-identical to the gated rejection"
+        );
+    }
+}
+
+#[tokio::test]
+async fn signed_head_answers_headers_under_a_get_signature() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    let payload = b"head-only bytes".to_vec();
+    seed_document(&ta, &app_id, "doc-head", &payload, "head.pdf").await;
+    let url = signed_get_url(&ta, &secret, "doc-head").await;
+
+    let res = request_bytes(&ta, "HEAD", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(
+        res.status(),
+        200,
+        "§2.6: HEAD answers under a get signature"
+    );
+    let headers = res.headers().clone();
+    assert_eq!(body_bytes(res).await, Vec::<u8>::new(), "HEAD has no body");
+    assert_eq!(
+        headers.get("content-length").unwrap(),
+        &payload.len().to_string()
+    );
+    assert_eq!(
+        headers.get("content-disposition").unwrap(),
+        HeaderValue::from_static("attachment; filename=\"head.pdf\"")
+    );
+    assert_eq!(
+        headers.get("x-content-type-options").unwrap(),
+        HeaderValue::from_static("nosniff"),
+        "the §2.6 hygiene set rides on HEAD too"
+    );
+    assert_eq!(
+        headers.get("etag").unwrap(),
+        &HeaderValue::from_str(&format!("\"{}\"", util::sha256_hex(&payload))).unwrap()
+    );
+
+    // §6: the HEAD operation is audited as `object.head`.
+    let row: (String,) = sqlx::query_as(
+        "SELECT result FROM audit_log WHERE action = 'object.head' AND document_id = 'doc-head'",
+    )
+    .fetch_one(ta.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.0, "ok");
+
+    // A PUT signature must NOT answer HEAD (method-scoped, §5.2).
+    let (put_url, _doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(&ta, "HEAD", &byte_uri(&put_url), &[], Vec::new()).await;
+    // 404 with the body stripped (HEAD responses never carry one) — the
+    // status is the contract; the body shape is pinned by the GET tests.
+    assert_eq!(res.status(), 404);
+    assert_eq!(body_bytes(res).await, Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn preflight_answers_before_the_signature_gate() {
+    let ta = setup().await;
+    let (_app_id, secret) = register_app_with_origins(&ta, &["https://app.example"]).await;
+    seed_document(&ta, &_app_id, "doc-preflight", b"cors bytes", "c.pdf").await;
+    let url = signed_get_url(&ta, &secret, "doc-preflight").await;
+    let uri = byte_uri(&url);
+
+    // A preflight carries NO signature: it is answered before the gate (§6).
+    // The `a=` app id from the query names the allowlist.
+    let res = request_bytes(
+        &ta,
+        "OPTIONS",
+        &uri,
+        &[("origin", "https://app.example")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 204);
+    let headers = res.headers().clone();
+    assert_eq!(
+        headers.get("access-control-allow-origin").unwrap(),
+        HeaderValue::from_static("https://app.example"),
+        "the MATCHED origin is echoed, never *"
+    );
+    assert_eq!(
+        headers.get("access-control-allow-methods").unwrap(),
+        HeaderValue::from_static("GET, PUT, HEAD, OPTIONS")
+    );
+    assert_eq!(
+        headers.get("access-control-allow-headers").unwrap(),
+        HeaderValue::from_static("content-type, content-disposition")
+    );
+    assert_eq!(
+        headers.get("access-control-max-age").unwrap(),
+        HeaderValue::from_static("600")
+    );
+    assert!(
+        headers.get("access-control-allow-credentials").is_none(),
+        "no credentials: the signed URL IS the credential (§2.6)"
+    );
+
+    // A foreign origin matches nothing → no CORS headers (the browser does
+    // the blocking); the preflight itself still answers 204.
+    let res = request_bytes(
+        &ta,
+        "OPTIONS",
+        &uri,
+        &[("origin", "https://evil.example")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 204);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+
+    // No Origin header → nothing to echo.
+    let res = request_bytes(&ta, "OPTIONS", &uri, &[], Vec::new()).await;
+    assert_eq!(res.status(), 204);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+
+    // The preflight writes NO audit rows (§6) — the rows present are the
+    // setup's (register + mint + seed); the three preflights above add none.
+    let rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(ta.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.0, 3,
+        "a preflight (and its unsigned probe) is not audited"
+    );
+}
+
+#[tokio::test]
+async fn matched_origins_echo_on_byte_responses() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app_with_origins(&ta, &["https://app.example"]).await;
+    seed_document(&ta, &app_id, "doc-echo", b"echo bytes", "e.bin").await;
+    let url = signed_get_url(&ta, &secret, "doc-echo").await;
+
+    // GET with a matched Origin → the echo + Vary + expose list.
+    let res = request_bytes(
+        &ta,
+        "GET",
+        &byte_uri(&url),
+        &[("origin", "https://app.example")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let headers = res.headers().clone();
+    assert_eq!(
+        headers.get("access-control-allow-origin").unwrap(),
+        HeaderValue::from_static("https://app.example")
+    );
+    assert_eq!(
+        headers.get("vary").unwrap(),
+        HeaderValue::from_static("Origin"),
+        "caches must key on Origin (§2.6)"
+    );
+    assert_eq!(
+        headers.get("access-control-expose-headers").unwrap(),
+        HeaderValue::from_static("content-disposition, content-length, etag, x-request-id")
+    );
+
+    // Foreign origin → no echo, bytes still serve (CORS is browser-side).
+    let res = request_bytes(
+        &ta,
+        "GET",
+        &byte_uri(&url),
+        &[("origin", "https://evil.example")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+
+    // No Origin → no echo (server-side Mode A consumers see nothing).
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn range_requests_serve_206_416_and_full_200_shapes() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    let payload: Vec<u8> = (0u8..=99).collect(); // 100 bytes, positions == values
+    seed_document(&ta, &app_id, "doc-range", &payload, "range.bin").await;
+    let url = signed_get_url(&ta, &secret, "doc-range").await;
+    let uri = byte_uri(&url);
+
+    // Single closed range → 206 + Content-Range + the exact slice.
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=10-19")], Vec::new()).await;
+    assert_eq!(res.status(), 206);
+    let headers = res.headers().clone();
+    assert_eq!(body_bytes(res).await, payload[10..20].to_vec());
+    assert_eq!(
+        headers.get("content-range").unwrap(),
+        HeaderValue::from_static("bytes 10-19/100")
+    );
+    assert_eq!(headers.get("content-length").unwrap(), "10");
+    assert_eq!(
+        headers.get("accept-ranges").unwrap(),
+        HeaderValue::from_static("bytes")
+    );
+
+    // Open-ended range.
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=90-")], Vec::new()).await;
+    assert_eq!(res.status(), 206);
+    let headers = res.headers().clone();
+    assert_eq!(body_bytes(res).await, payload[90..].to_vec());
+    assert_eq!(
+        headers.get("content-range").unwrap(),
+        &HeaderValue::from_static("bytes 90-99/100")
+    );
+
+    // Suffix range: the last N bytes.
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=-7")], Vec::new()).await;
+    assert_eq!(res.status(), 206);
+    assert_eq!(body_bytes(res).await, payload[93..].to_vec());
+
+    // End past the object clamps to the last byte.
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=95-500")], Vec::new()).await;
+    assert_eq!(res.status(), 206);
+    assert_eq!(body_bytes(res).await, payload[95..].to_vec());
+
+    // Unsatisfiable → 416 + `Content-Range: bytes */<size>` (§2.6).
+    let res = request_bytes(&ta, "GET", &uri, &[("range", "bytes=100-")], Vec::new()).await;
+    assert_eq!(res.status(), 416);
+    assert_eq!(
+        res.headers().get("content-range").unwrap(),
+        &HeaderValue::from_static("bytes */100")
+    );
+
+    // Multi-range → the full 200 (§2.6 pins single-range support).
+    let res = request_bytes(
+        &ta,
+        "GET",
+        &uri,
+        &[("range", "bytes=0-1,10-11")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(body_bytes(res).await, payload);
+
+    // Malformed → ignored → the full 200 (RFC 9110 §14.2).
+    for bad in ["bytes=abc", "items=0-1", "bytes=20-10", "bytes="] {
+        let res = request_bytes(&ta, "GET", &uri, &[("range", bad)], Vec::new()).await;
+        assert_eq!(res.status(), 200, "{bad} must be ignored");
+        assert_eq!(body_bytes(res).await, payload);
+    }
+}
+
+#[tokio::test]
+async fn etag_and_if_none_match_answer_304() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    let payload = b"conditional bytes".to_vec();
+    seed_document(&ta, &app_id, "doc-etag", &payload, "c.bin").await;
+    let url = signed_get_url(&ta, &secret, "doc-etag").await;
+    let uri = byte_uri(&url);
+    let etag = format!("\"{}\"", util::sha256_hex(&payload));
+
+    // The strong ETag IS the content digest (§2.6).
+    let res = request_bytes(&ta, "GET", &uri, &[], Vec::new()).await;
+    assert_eq!(
+        res.headers().get("etag").unwrap(),
+        &HeaderValue::from_str(&etag).unwrap()
+    );
+
+    // If-None-Match with the digest → 304, no body.
+    let res = request_bytes(&ta, "GET", &uri, &[("if-none-match", &etag)], Vec::new()).await;
+    assert_eq!(res.status(), 304);
+    let headers = res.headers().clone();
+    assert_eq!(body_bytes(res).await, Vec::<u8>::new());
+    assert_eq!(
+        headers.get("etag").unwrap(),
+        &HeaderValue::from_str(&etag).unwrap()
+    );
+
+    // `*` and comma lists match too; the weak form compares by content.
+    for candidate in ["*", &format!("W/{etag}"), &format!("{etag}, \"other\"")] {
+        let res = request_bytes(
+            &ta,
+            "GET",
+            &uri,
+            &[("if-none-match", candidate)],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(res.status(), 304, "{candidate} must match");
+    }
+
+    // A different digest → the full 200.
+    let res = request_bytes(
+        &ta,
+        "GET",
+        &uri,
+        &[("if-none-match", "\"deadbeef\"")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(body_bytes(res).await, payload);
+
+    // HEAD honors the same conditional semantics.
+    let res = request_bytes(&ta, "HEAD", &uri, &[("if-none-match", &etag)], Vec::new()).await;
+    assert_eq!(res.status(), 304);
+    assert_eq!(body_bytes(res).await, Vec::<u8>::new());
+}
+
+/// §2.6: non-ASCII download names ride RFC 5987 `filename*=UTF-8''…` with an
+/// ASCII fallback; pure-ASCII names keep the plain quoted-string form.
+#[tokio::test]
+async fn non_ascii_filenames_get_rfc5987_filename_star() {
+    let ta = setup().await;
+    let (app_id, secret) = register_app(&ta).await;
+    seed_document(
+        &ta,
+        &app_id,
+        "doc-rfc5987",
+        b"unicode name bytes",
+        "ktp-アリ.docx",
+    )
+    .await;
+    let url = signed_get_url(&ta, &secret, "doc-rfc5987").await;
+
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200);
+    let disposition = res
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        disposition.starts_with("attachment;"),
+        "default disposition is attachment: {disposition}"
+    );
+    assert!(
+        disposition.contains("; filename*=UTF-8''ktp-%E3%82%A2%E3%83%AA.docx"),
+        "the RFC 5987 form percent-encodes the UTF-8 name: {disposition}"
+    );
+    assert!(
+        disposition.contains("filename=\"ktp-.docx\""),
+        "the ASCII fallback drops the non-ASCII characters: {disposition}"
+    );
+
+    // HEAD carries the same disposition.
+    let res = request_bytes(&ta, "HEAD", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        disposition
+    );
+
+    // An ASCII name keeps the simple form (no filename* noise).
+    seed_document(&ta, &app_id, "doc-ascii-name", b"ascii bytes", "plain.pdf").await;
+    let url = signed_get_url(&ta, &secret, "doc-ascii-name").await;
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(
+        res.headers().get("content-disposition").unwrap(),
+        HeaderValue::from_static("attachment; filename=\"plain.pdf\"")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// §5.4 runtime at-rest gate (amendment 1 #4): identity-class byte
+// operations refuse while the attestation is absent
+// ---------------------------------------------------------------------------
+
+use dokumenq::manifest::{DataClass, NewAppCredential};
+
+/// Inserts an identity-class credential directly (registration through the
+/// API would refuse without an attestation — the very gate under test).
+async fn register_identity_app(ta: &TestApp) -> (String, String) {
+    let app_id = format!("app_{}", util::new_ulid());
+    let secret = "synthetic-identity-secret-0123456789";
+    let secret_hash = util::sha256_hex(secret.as_bytes());
+    ta.store
+        .insert_app_credential(NewAppCredential {
+            app_id: &app_id,
+            secret_hash: &secret_hash,
+            allowed_origins_json: "[]",
+            data_class: DataClass::Identity,
+            quota_bytes: None,
+            quota_objects: None,
+            max_upload_bytes: None,
+            gc_grace_days: None,
+            created_at: util::unix_now(),
+        })
+        .await
+        .unwrap();
+    (app_id, secret.to_string())
+}
+
+#[tokio::test]
+async fn identity_class_byte_ops_refuse_without_the_at_rest_attestation() {
+    let ta = setup().await; // no attestation provisioned
+    let (app_id, secret) = register_identity_app(&ta).await;
+    seed_document(&ta, &app_id, "doc-identity", b"identity bytes", "ktp.pdf").await;
+
+    let res = post_json(
+        &ta,
+        "/v1/authorize",
+        Some(&secret),
+        &json!({"method": "get", "doc_id": "doc-identity", "subject": "household:9"}),
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        200,
+        "authorize still mints (the gate is the byte surface)"
+    );
+    let url = body_json(res).await["url"].as_str().unwrap().to_string();
+
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(
+        res.status(),
+        503,
+        "§5.4: identity byte ops answer 503 without the attestation"
+    );
+    let body = body_json(res).await;
+    assert_eq!(body["error"]["code"], "service_unavailable");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("at-rest attestation"),
+        "the §5.4 precise error: {body}"
+    );
+    // The reject row distinguishes the cause (§5.5).
+    let row: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'object.get.reject'
+         AND result = 'at_rest_unattested'",
+    )
+    .fetch_one(ta.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.0, 1);
+
+    // PUT is equally gated.
+    let (put_url, _doc_id) = authorize_put(
+        &ta,
+        &secret,
+        json!({"method": "put", "size": 4, "mime": "application/octet-stream", "subject": "s"}),
+    )
+    .await;
+    let res = request_bytes(
+        &ta,
+        "PUT",
+        &byte_uri(&put_url),
+        &[("content-type", "application/octet-stream")],
+        b"body".to_vec(),
+    )
+    .await;
+    assert_eq!(res.status(), 503);
+}
+
+#[tokio::test]
+async fn identity_class_byte_ops_serve_once_the_attestation_is_provisioned() {
+    let ta = setup_with_attestation(true).await;
+    let (app_id, secret) = register_identity_app(&ta).await;
+    seed_document(
+        &ta,
+        &app_id,
+        "doc-identity-ok",
+        b"identity bytes",
+        "ktp.pdf",
+    )
+    .await;
+    let url = signed_get_url(&ta, &secret, "doc-identity-ok").await;
+
+    let res = request_bytes(&ta, "GET", &byte_uri(&url), &[], Vec::new()).await;
+    assert_eq!(res.status(), 200, "a provisioned attestation serves");
+    assert_eq!(body_bytes(res).await, b"identity bytes".to_vec());
 }
