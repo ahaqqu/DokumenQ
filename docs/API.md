@@ -45,11 +45,12 @@ no document data.
 ### 1.2 Signed-URL format
 
 ```
-https://<BASE_URL>/v1/o/<doc_id>?m=get|put&e=<unix>&a=<app_id>&u=<subject_tag>&d=inline|attachment[&c=<collection>][&s=<sha256>][&jti=<nonce>]&mac=<b64url>
+https://<BASE_URL>/v1/o/<doc_id>?k=<kid>&m=get|put&e=<unix>&a=<app_id>&u=<subject_tag>[&c=<collection>][&s=<sha256>][&z=<size>][&t=<mime>][&jti=<nonce>]&d=inline|attachment&mac=<b64url>
 ```
 
 | Param | Meaning | Signed? |
 |---|---|---|
+| `k` | Signing-key epoch id (`kid`, §5.12) — derived from the key material, so one kid names exactly one key | yes |
 | `m` | Method scope: `get` or `put` | yes |
 | `e` | Expiry, unix seconds | yes |
 | `a` | Issuing `app_id` | yes |
@@ -57,10 +58,16 @@ https://<BASE_URL>/v1/o/<doc_id>?m=get|put&e=<unix>&a=<app_id>&u=<subject_tag>&d
 | `d` | Disposition honored by signed GETs: `inline` or `attachment` (default `attachment`) | yes |
 | `c` | Optional collection label, recorded on manifest creation (signed PUT) | yes |
 | `s` | Optional declared sha256 (64-hex), verified at signed-PUT completion | yes |
+| `z` | Signed upload size (PUT only) — **enforced** at PUT completion: a body whose length differs is rejected | yes |
+| `t` | Signed canonical mime (PUT only) — the sniff references exactly this value | yes |
 | `jti` | Reserved for single-use URLs — minted as `None` in v1 (§9 Q7) | yes |
 | `mac` | HMAC-SHA256 over the canonical string, base64url | — |
 
-`mac = HMAC-SHA256(node_signing_secret, node|doc_id|method|expiry|app_id|subject_tag[|jti][|collection][|sha256]|disposition)`.
+`mac = HMAC-SHA256(epoch_signing_secret, kid|node|doc_id|method|expiry|app_id|subject_tag[|jti][|collection][|sha256][|size][|mime]|disposition)`.
+The signed `z`/`t` descriptor (amendment 1, §9.1.2) makes the authorize-time
+upload intent **enforced** at completion rather than re-declared by the
+browser: a PUT whose body length or sniffed type differs from the signed
+descriptor is rejected (415).
 Every path segment and query value is percent-encoded (RFC 3986 unreserved
 set) at mint and percent-decoded at parse, so special characters cannot split
 the URL; the canonical string itself is `|`-joined, and every field in it must
@@ -107,16 +114,22 @@ debugging hint.
 
 | Method & path | Auth | Purpose | § |
 |---|---|---|---|
-| `GET /v1/healthz` | none | Liveness/readiness | [§5](#5-admin--ops) |
-| `POST /v1/authorize` | app token | Mint a short-TTL signed URL | [§4.1](#41-post-v1authorize--mint-a-signed-url) |
+| `GET /v1/healthz` | none | Liveness (never checks disk) | [§5.1](#51-get-v1healthz) |
+| `GET /v1/readyz` | none | Readiness incl. the §7.3 disk watermark | [§5.2](#52-get-v1readyz) |
+| `POST /v1/authorize` | app token | Mint a short-TTL signed URL (reserves quota for PUT intents) | [§4.1](#41-post-v1authorize--mint-a-signed-url) |
 | `PUT /v1/documents` | app token | Server-side multipart upload (adapter path) | [§4.2](#42-put-v1documents--server-side-upload) |
 | `GET /v1/documents` | app token | List (cursor pagination) | [§4.3](#43-get-v1documents--list) |
 | `GET /v1/documents/{doc_id}` | app token | Document metadata | [§4.4](#44-get-v1documentsdoc_id--metadata) |
 | `DELETE /v1/documents/{doc_id}` | app token | Soft delete (30-day grace) | [§4.5](#45-delete-v1documentsdoc_id--soft-delete) |
-| `GET /v1/o/{doc_id}` | signed URL | Stream bytes | [§3.2](#32-get-v1odoc_id--stream-bytes) |
+| `GET /v1/o/{doc_id}` | signed URL | Stream bytes (Range + ETag + CORS echo) | [§3.1](#31-get-v1odoc_id--stream-bytes) |
+| `HEAD /v1/o/{doc_id}` | signed URL (`m=get`) | Headers only under a get signature | [§3.1](#31-get-v1odoc_id--stream-bytes) |
+| `OPTIONS /v1/o/{doc_id}` | none (unsigned) | §2.6 CORS preflight — answered before the signature gate, never audited | [§3.2](#32-options-v1odoc_id--cors-preflight) |
 | `PUT /v1/o/{doc_id}` | signed URL | Receive bytes | [§3.3](#33-put-v1odoc_id--receive-bytes) |
-| `POST /v1/internal/admin/apps` | admin token + loopback | Register an app | [§5.2](#52-post-v1internaladminapps--register-an-app) |
-| `POST /v1/internal/admin/gc` | admin token + loopback | Trigger a GC sweep | [§5.3](#53-post-v1internaladmingc--trigger-a-gc-sweep) |
+| `POST /v1/internal/admin/apps` | admin token + loopback | Register an app | [§5.3](#53-post-v1internaladminapps--register-an-app) |
+| `GET /v1/internal/admin/apps` | admin token + loopback | List apps (policy + state, never secrets) | [§5.4](#54-get-v1internaladminapps--list-apps) |
+| `POST /v1/internal/admin/apps/{app_id}/revoke` | admin token + loopback | Revoke an app | [§5.5](#55-post-v1internaladminappsapp_idrevoke--revoke-an-app) |
+| `POST /v1/internal/admin/gc` | admin token + loopback | Trigger a GC sweep | [§5.6](#56-post-v1internaladmingc--trigger-a-gc-sweep) |
+| `GET /metrics` | admin token + loopback | Prometheus text (§7.5) | [§5.7](#57-get-metrics) |
 
 ---
 
@@ -136,18 +149,34 @@ soft-deleted documents all answer the uniform 404. Object presence and size
 sanity are checked before any bytes leave the node; a manifest row whose bytes
 are missing or of the wrong size is corruption, answered 500 — not 404.
 
-Response `200`:
+Response `200` headers — the §2.6 hygiene set rides on EVERY byte response:
 
 | Header | Value |
 |---|---|
 | `content-type` | The recorded mime |
-| `content-length` | Exact object size |
+| `content-length` | Exact object size (or slice length on 206) |
+| `accept-ranges` | `bytes` |
+| `etag` | `"<sha256>"` — strong; the content digest IS the identity |
 | `cache-control` | `private, no-store` |
 | `content-disposition` | `inline` or `attachment` per the signed `d=`; always with a sanitized basename (fallback `upload.bin`) |
 | `x-content-type-options` | `nosniff` |
+| `referrer-policy` | `no-referrer` |
+| `cross-origin-resource-policy` | `cross-origin` |
+| `content-security-policy` | `default-src 'none'; sandbox` |
+| `access-control-allow-origin` | The MATCHED entry of the signing app's allowlist, echoed verbatim — never `*`; absent without a matched `Origin` (§2.6) |
+| `vary` | `Origin` (when the echo applies) |
+| `access-control-expose-headers` | `content-disposition, content-length, etag, x-request-id` (with the echo) |
 
-The body streams from disk — never fully buffered (§2.4). **No Range support**:
-a `Range` header is ignored and the full body is served (`200`).
+`Range` (§2.6): a single range answers `206` + `content-range`
+(`bytes start-end/size`); `bytes=-N` serves the last N; an end past the
+object clamps; unsatisfiable → `416` + `content-range: bytes */<size>`;
+multi-range or malformed → the full `200` (RFC 9110 §14.2: an invalid Range
+is ignored, not an error). `If-None-Match` matching the ETag (`*`, comma
+lists, and `W/` prefixes compare by content) → `304` without a body.
+`inline` is honored only for the sniffable allowlist — `text/html` and
+`image/svg+xml` are not on it, so inline preview cannot become stored XSS.
+
+The body streams from disk — never fully buffered (§2.4).
 
 Errors: uniform 404 (all signature failures + not-found, §1.3), 429 (per-IP),
 500 (`object missing` / `object corrupt`), 503 (audit write failed).
@@ -156,7 +185,21 @@ Errors: uniform 404 (all signature failures + not-found, §1.3), 429 (per-IP),
 curl '<BASE_URL>/v1/o/<DOC_ID>?m=get&e=1700000000&a=app_x&u=<subject_tag>&d=attachment&mac=<MAC>' -o file.bin
 ```
 
-### 3.2 `PUT /v1/o/{doc_id}` — receive bytes
+### 3.2 `OPTIONS /v1/o/{doc_id}` — CORS preflight
+
+Answered **before** signature verification (a preflight carries no signed
+method), bounded by the per-IP bucket, and writes NO audit row (§6). The
+allowlist comes from the URL's unsigned `a=` app id — a preflight authorizes
+nothing; the actual request still faces the signature gate. Matched origin →
+`204` with `access-control-allow-origin` (the matched entry, never `*`),
+`access-control-allow-methods: GET, PUT, HEAD, OPTIONS`,
+`access-control-allow-headers: content-type, content-disposition`,
+`access-control-max-age: 600`, and NO `access-control-allow-credentials` (the
+signed URL IS the credential). No match / no `Origin` / no `a=` → bare `204`,
+no CORS headers (the browser does the blocking). Apps registered without an
+allowlist are server-side (Mode A) only.
+
+### 3.3 `PUT /v1/o/{doc_id}` — receive bytes
 
 Requires a valid `m=put` signature minted for this doc_id. Enforcement order
 (each step typed; §5.3 hardening, §2.3 cap):
@@ -166,23 +209,29 @@ Requires a valid `m=put` signature minted for this doc_id. Enforcement order
 | 1 | Per-IP rate limit (before the signature gate) | 429 |
 | 2 | Signature gate | uniform 404 |
 | 3 | Per-subject upload bucket (§5.7) | 429 |
-| 4 | Replay guard — any live **or soft-deleted** row with this doc_id | 409 |
-| 5 | Content-Length pre-check vs the per-object cap (before the body is read) | 413 |
-| 6 | `Content-Type` declaration present | 400 |
-| 7 | `Content-Type` on the allowlist ([§4.2](#42-put-v1documents--server-side-upload)) | 415 |
-| 8 | Per-chunk streaming cap (sha256 computed on the way; no full buffering) | 413 |
-| 9 | Magic-byte sniff vs declared mime — mismatch rejects, **never overrides** | 415 |
-| 10 | Body not empty | 400 |
-| 11 | Declared digest: computed sha256 vs the signed `s=` parameter | 400 |
-| 12 | Manifest + `object_refs` + audit commit in one transaction | 409 on duplicate |
+| 4 | Disk watermark (§7.3: a full disk is a clean 503 with its audit row) | 503 |
+| 5 | Replay guard — any live **or soft-deleted** row with this doc_id | 409 |
+| 6 | Signed descriptor present (`z` + `t` — mint refuses PUT URLs without one) | uniform 404 |
+| 7 | Content-Length pre-check vs the per-object cap (before the body is read) | 413 |
+| 8 | `Content-Length` == the signed `z` (the descriptor cannot be widened) | 415 |
+| 9 | Signed `t` on the allowlist | 415 |
+| 10 | Per-chunk streaming cap (sha256 computed on the way; no full buffering) | 413 |
+| 11 | Magic-byte sniff vs the signed `t` — mismatch rejects, **never overrides** | 415 |
+| 12 | Body not empty | 400 |
+| 13 | Delivered length == signed `z` | 415 |
+| 14 | Declared digest: computed sha256 vs the signed `s=` parameter | 400 |
+| 15 | Quota re-check + settle + manifest + `object_refs` + audit commit in one transaction (§2.3 A7) | 413 over quota, 409 on duplicate |
+
+Every failed step releases the authorize-time quota lease (best-effort; the
+GC reaps it anyway within the TTL).
 
 The filename comes from the request's `Content-Disposition` `filename=`
 parameter (quoted or bare; RFC 5987 `filename*` is not parsed), sanitized to a
 basename; omission falls back to `upload.bin`.
 
-The enforced media-type declaration is the PUT request's own `Content-Type`
-header — the `mime` supplied at authorize time is validated but **not** carried
-into the signature (see [Design deltas](#9-design-deltas)).
+The enforced media-type declaration is the SIGNED `t=` parameter (the authorize
+request's `mime`, canonicalized) — the request's own `Content-Type` header is
+not consulted (§2.6 amendment 1).
 
 Response `201`:
 
@@ -211,9 +260,10 @@ on every endpoint in this section.
 
 ### 4.1 `POST /v1/authorize` — mint a signed URL
 
-Verify token → per-app rate limit → validate intent → mint → audit the mint
-(fail-closed: a failed mint-audit write answers 503 rather than minting an
-unaudited URL, §5.5).
+Verify token → per-app rate limit → validate intent → mint → **reserve quota**
+(PUT intents, §2.3 A7) → audit the mint (fail-closed: a failed mint-audit write
+answers 503 rather than minting an unaudited URL, §5.5). A PUT intent above the
+§7.3 disk watermark answers 503 before any lease or mint.
 
 Request body:
 
@@ -221,8 +271,8 @@ Request body:
 |---|---|---|---|
 | `method` | `"get"` \| `"put"` | yes | |
 | `doc_id` | string | for `get` | Must be a live document of this app, else 404 |
-| `size` | integer | for `put` | Must be ≤ the app's per-object cap, else 413; a fresh ULID doc_id is minted |
-| `mime` | string | for `put` | Must be non-empty; validated only — not carried into the signature |
+| `size` | integer | for `put` | Must be ≤ the app's per-object cap, else 413; also **reserved** against the app's aggregate quota (§2.3 A7 — 413 `quota exceeded` when the lease does not fit); SIGNED as `z=` |
+| `mime` | string | for `put` | Must be on the §5.3 allowlist (aliases normalize); SIGNED as `t=` |
 | `collection` | string | no | Opaque label (§2.3); non-empty, ≤ 128 bytes, no `\|`, no control chars |
 | `sha256` | string | no | 64-hex (case-insensitive, normalized to lowercase); verified at signed-PUT completion |
 | `subject` | string | yes | Trimmed, non-empty, ≤ 128 bytes, no control characters |
@@ -249,6 +299,11 @@ curl -X POST '<BASE_URL>/v1/authorize' \
 ```
 
 ### 4.2 `PUT /v1/documents` — server-side upload
+
+Quota (§2.3 A7): the multipart form declares no size, so the upload leases its
+per-object cap before any byte streams and the commit settles the lease down to
+the real size. An app whose quota cannot hold the cap is refused (413) before
+uploading; above the §7.3 disk watermark the upload is a clean 503.
 
 `multipart/form-data` for app-backend transfers (the §8 Mode-A adapter path).
 Same hardening as the signed-PUT path — the two upload surfaces share one
@@ -361,7 +416,21 @@ it forwards (§5.8). Never rate-limited — monitoring must not 429.
 
 Status `200` when all checks pass, `503` otherwise.
 
-### 5.2 `POST /v1/internal/admin/apps` — register an app
+### 5.2 `GET /v1/readyz`
+
+Readiness (§6): the manifest accepts a write transaction, the data root is
+reachable, and the §7.3 disk watermark is not exceeded — `503` when any check
+fails. Unlike [`healthz`](#51-get-v1healthz), which never checks disk (a full
+disk must not restart-loop the service), readiness is exactly where the
+watermark belongs.
+
+```json
+{ "status": "ok", "node": "n1",
+  "checks": { "manifest": true, "data_root": true, "disk": true },
+  "disk": { "used_pct": 41, "free_bytes": 68719476736, "watermark_pct": 90 } }
+```
+
+### 5.3 `POST /v1/internal/admin/apps` — register an app
 
 Gates, in order: loopback peer (non-loopback → bare empty 404, token never
 compared), then the admin bearer token (failure → 401 + `admin.reject` audit
@@ -369,18 +438,51 @@ row). Issues `app_id` + a 256-bit base64url secret **once** — the response
 body is the only plaintext that ever exists; the manifest keeps the SHA-256
 hash (§2.3).
 
+Request body (all fields optional — `{}` is the all-defaults server-side app):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `allowed_origins` | string[] | §2.6 CORS allowlist (http(s) origins, normalized, deduped). Empty/omitted = server-side only |
+| `data_class` | string | `general` (default) or `identity` — identity requires the vps-written LUKS attestation (§5.4), else 503 |
+| `quota_bytes` | integer | Aggregate live-bytes quota (§2.3, logical bytes) — `> 0` |
+| `quota_objects` | integer | Aggregate live-object-count quota — `> 0` |
+| `max_upload_bytes` | integer | Per-object cap override, clamped to `DOKUMENQ_MAX_UPLOAD_BYTES_CEILING` |
+
 Response `201`:
 
 | Field | Type | Meaning |
 |---|---|---|
 | `app_id` | string | `app_<lowercase ULID>` |
 | `secret` | string | The app's bearer secret — shown once |
+| `allowed_origins` / `data_class` / `quota_bytes` / `quota_objects` / `max_upload_bytes` | — | The stored policy |
 
 ```sh
-curl -X POST 'http://127.0.0.1:8080/v1/internal/admin/apps' -H 'Authorization: Bearer <ADMIN_TOKEN>'
+curl -X POST 'http://127.0.0.1:8081/v1/internal/admin/apps' -H 'Authorization: Bearer <ADMIN_TOKEN>' \
+  -H 'Content-Type: application/json' \
+  -d '{"allowed_origins":["https://rumaq.ahaqqu.com"],"data_class":"identity","quota_bytes":1073741824,"max_upload_bytes":12582912}'
 ```
 
-### 5.3 `POST /v1/internal/admin/gc` — trigger a GC sweep
+### 5.4 `GET /v1/internal/admin/apps` — list apps
+
+Policy and state of every registered app — never secret material. Rows carry
+`app_id`, `allowed_origins`, `data_class`, `quota_bytes`, `quota_objects`,
+`max_upload_bytes`, `created_at`, `revoked_at`.
+
+```sh
+curl 'http://127.0.0.1:8081/v1/internal/admin/apps' -H 'Authorization: Bearer <ADMIN_TOKEN>'
+```
+
+### 5.5 `POST /v1/internal/admin/apps/{app_id}/revoke` — revoke an app
+
+Sets `revoked_at`: the app token stops authenticating immediately and
+outstanding signed URLs die within one TTL (§2.3). Audited; an unknown app is a
+typed 404.
+
+```sh
+curl -X POST 'http://127.0.0.1:8081/v1/internal/admin/apps/<APP_ID>/revoke' -H 'Authorization: Bearer <ADMIN_TOKEN>'
+```
+
+### 5.6 `POST /v1/internal/admin/gc` — trigger a GC sweep
 
 Same gate shape as registration. Takes **no request parameters**: per-run
 bounds are fixed constants — at most 500 documents collected, 50 000 objects
@@ -402,6 +504,7 @@ Response `200`:
 | `documents_collected` | integer | Hard-deleted this run |
 | `objects_purged` | integer | Objects unlinked this run |
 | `bytes_freed` | integer | Bytes reclaimed |
+| `reservations_reaped` | integer | Expired §2.3 quota leases released (A7 GC) |
 | `documents_remaining` | boolean | Soft-deleted docs past grace still queued — re-trigger |
 | `objects_truncated` | boolean | Listing/purge bounds truncated this run — re-trigger |
 | `skipped_fresh` | integer | Orphans deferred by the mtime stability guard (collect on a later run, never lost) |
@@ -412,8 +515,21 @@ non-loopback answers the bare empty 404, loopback answers `405` +
 method-gate shape, §1.3 — shared with registration).
 
 ```sh
-curl -X POST 'http://127.0.0.1:8080/v1/internal/admin/gc' -H 'Authorization: Bearer <ADMIN_TOKEN>'
+curl -X POST 'http://127.0.0.1:8081/v1/internal/admin/gc' -H 'Authorization: Bearer <ADMIN_TOKEN>'
 ```
+
+### 5.7 `GET /metrics`
+
+The §7.5 Prometheus text exposition on the admin listener (§2.5.2) — admin
+token required; scraped over SSH/tailnet or a loopback-only scrape, never
+through the public vhost. Counters: `dokumenq_requests_total{surface}`,
+`dokumenq_request_latency_seconds_sum{surface}`,
+`dokumenq_response_status_total{class}` (incl. `429`), `dokumenq_bytes_total`
+(byte path in/out), `dokumenq_uploads_total{outcome,reason}`,
+`dokumenq_object_missing_total`. Gauges (scrape-time): `dokumenq_disk_bytes`,
+`dokumenq_disk_used_percent{watermark}`, `dokumenq_manifest_bytes`,
+`dokumenq_audit_rows`, `dokumenq_quota_reservations`,
+`dokumenq_snapshot_age_seconds` (absent until the first §5.6 snapshot exists).
 
 ---
 
@@ -458,10 +574,11 @@ Every typed error is a JSON body with a single `error` field:
 | 405 | Wrong method | `Allow` header on loopback internal-admin probes; axum defaults elsewhere |
 | 409 | Signed-PUT replay / duplicate doc_id | `document already exists` |
 | 413 | Over-cap upload | `size exceeds the upload cap` |
+| 413 | Aggregate quota exceeded (§2.3 A7, at authorize or PUT completion) | `quota exceeded` |
 | 415 | Unlisted Content-Type, or sniff mismatch | `unsupported media type` / `content does not match the declared type` |
 | 429 | Rate limit exceeded | `rate limit exceeded` + `Retry-After` |
 | 500 | Internal fault (details only in the log, §2.2) | `internal error` |
-| 503 | Fail-closed audit write, unreadable manifest, missing credential row | `service temporarily unavailable` |
+| 503 | Fail-closed audit write, unreadable manifest, missing credential row, **disk above the §7.3 watermark** | `service temporarily unavailable` |
 
 Corrupt-state signals on the byte path (`object missing`, `object corrupt`)
 answer 500, not 404 — a manifest row whose bytes vanished is corruption, and
@@ -487,7 +604,14 @@ Optional:
 | `DOKUMENQ_DATA_ROOT` | `/srv/dokumenq` | — |
 | `DOKUMENQ_REGISTRY_PATH` | `<data_root>/config/registry.json` | — |
 | `DOKUMENQ_LISTEN_ADDR` | `127.0.0.1:8080` | Must parse as a socket address |
-| `DOKUMENQ_MAX_UPLOAD_BYTES_DEFAULT` | 104857600 (100 MiB) | Must be > 0 |
+| `DOKUMENQ_ADMIN_LISTEN_ADDR` | `127.0.0.1:8081` | Loopback only — the admin listener is never proxied (§2.5.2) |
+| `DOKUMENQ_ROLE` | `control+data` | M1 value; `control`/`data` are rejected as M3 roles |
+| `DOKUMENQ_MAX_UPLOAD_BYTES_DEFAULT` | 10485760 (10 MiB, amendment 1 #6) | Must be > 0 and ≤ the ceiling |
+| `DOKUMENQ_MAX_UPLOAD_BYTES_CEILING` | 104857600 (100 MiB) | Must be > 0; bounds every per-app override |
+| `DOKUMENQ_DISK_WATERMARK_PCT` | 90 | 1..=99 — uploads 503 and readiness flips above it (§7.5) |
+| `DOKUMENQ_AT_REST_ATTESTATION_FILE` | unset | When set, its presence gates `data_class=identity` registration (§5.4) |
+| `DOKUMENQ_SIGNING_KEY_PREVIOUS_FILE` | unset | Previous-epoch key, accepted for one TTL window during rotation (§5.12) |
+| `DOKUMENQ_SUBJECT_TAG_KEY_FILE` | unset | Purpose-separated subject-tag key; without it tags derive from the signing key (startup warning) |
 | `DOKUMENQ_SIGNED_URL_TTL_MAX` | 300 | Must be 1..=300 (§5.2) |
 | `DOKUMENQ_GC_GRACE_DAYS` | 30 | Must be **> 0** — a 0-day window would silently disable the §9 Q6 undo window and is a startup error |
 | `DOKUMENQ_LOG_LEVEL` | `info` | Must be a valid `tracing` filter (`trace`…`off`, or `target=level` directives) — an invalid value fails startup, never a silent fallback |
@@ -503,17 +627,20 @@ Optional:
 Where the shipped code differs from `docs/DESIGN.md`, the code wins. Known
 deltas:
 
-1. **Signed-URL parameters** (§2.4): shipped URLs add three signed query
-   parameters beyond the sketch — `d` (disposition, always present), `c`
-   (collection), `s` (declared sha256) — all inside the MAC; `jti` is reserved
-   but never minted in v1.
-2. **Upload mime declaration** (§6/§5.3): the enforced declaration is the PUT
-   request's own `Content-Type` header (allowlist-checked, sniffed); the
-   `mime` field authorize requires for `put` intents is validated but not
-   carried into the signature.
-3. **Quotas** (§2.3): only the per-object cap (`max_upload_bytes` credential
-   override, else `DOKUMENQ_MAX_UPLOAD_BYTES_DEFAULT`) is enforced — the
-   aggregate `max_bytes`/`max_objects` quotas are not.
+1. **Signed-URL parameters** (§2.4): shipped URLs carry the amendment-1
+   descriptor inside the MAC — `d` (disposition, always present), `c`
+   (collection), `s` (declared sha256), `z` (size) and `t` (mime) on PUT
+   intents, plus the §5.12 `k` key-epoch id; `jti` is reserved but never
+   minted in v1. The §2.4 sketch's field order is implemented as specified.
+2. **App-token upload lease** (§2.3 A7): the multipart form declares no size,
+   so `PUT /v1/documents` reserves the app's per-object CAP (the honest upper
+   bound) and the commit settles the lease down to the real size. The
+   signed-PUT path leases the exact signed `z`.
+3. **Commit-time credential lookup** (§2.3): a vanished credential row at PUT
+   completion is treated as "no quota is knowable" in the store layer; the
+   fail-closed 503 for missing rows lives at the upload pre-checks
+   (`resolve_upload_cap`) on both surfaces. The service never deletes
+   credential rows, so the case is corrupt-state only.
 4. **Rate-limit surface** (§5.7): documents CRUD also carries a pre-auth
    per-IP bucket, and the per-subject upload bucket also applies to the
    app-token multipart upload (one budget across both upload paths) — the
@@ -532,19 +659,23 @@ deltas:
 
 ## 10. Not yet shipped (M2+)
 
-- **`kid`/signing-key rotation** — the per-node secret (§5.2) has no versioned
-  key id or rotation runbook yet.
-- **`quota_reservations` / aggregate quotas** — `max_bytes`/`max_objects`
-  enforcement and reservation flow (§2.3; ahaqqu/RumaQ#384, #377).
+- **Off-box archival target** — the §5.6 nightly restic/R2 hand-off ships as
+  an interface stub (`dokumenq::archive`, no credentials); snapshots stay
+  local under `{data_root}/snapshots/` until the ops slice provisions the
+  target. The hourly snapshot mechanism itself is live.
 - **Restore API** — the §9 Q6 30-day grace is operational only; no un-delete
   endpoint exists before GC collects the row.
-- **Browser-transfer CORS/Range contract** — `/v1/o` serves full bodies with
-  no `Range` support and no CORS posture (§2.4/§6).
-- **Read grants** — `PUT /v1/documents/{id}/grants` and ACL enforcement (§6
-  `read_grants`).
+- **Admin PATCH surface** (§6) — quotas/origins/CIDRs are fixed at
+  registration; updates need a re-register or an M2 endpoint.
+- **Secret rotation endpoint** (§6 `rotate`) — the previous-epoch key is
+  accepted for verification (§5.12), but the app-secret rotation endpoint is
+  not wired.
+- **Read grants** — removed from v1 by amendment 1 (§3.2); the table remains
+  as schema residue for now.
 - **Cluster view** — `GET /v1/internal/cluster` registry/ring introspection
   (§6; M3).
 - **Single-use signed URLs** — the `jti` nonce table (§2.4/§9 Q7) is built-in
   but off; `single_use=true` is a 400.
 - **`prefix` list filter** (§6) — deferred until a consumer needs it.
-- **Node targeting + one-hop authorize redirect** (§2.4/§4.1) — M3 multi-node.
+- **Node targeting + per-node hostnames** (§2.4/§4.1) — M3 multi-node; M1
+  always mints for the serving node.
