@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { indexedDB } from 'fake-indexeddb';
 
-import { BASE, FakeClock, makeBlob, reopenQueue, settle, success201, testQueue, type TestQueue } from './helpers.ts';
+import { BASE, FakeBroadcastProvider, FakeClock, FakeLockProvider, makeBlob, reopenQueue, settle, success201, testQueue, type TestQueue } from './helpers.ts';
 import { createOfflineQueue } from '../src/index.ts';
 import { createIndexedDbStorage } from '../src/queue.ts';
 import { IDB_STORE_NAME, PROTOCOL_VERSION } from '../src/version.ts';
@@ -220,7 +220,11 @@ describe('default storage (§4: IndexedDB store dokumenq-offline-v1)', () => {
       // network — CI proved that lesson: an NXDOMAIN lookup outlived settle()).
       clock: new FakeClock(),
       fetchImpl: success201() as unknown as typeof fetch,
-      config: { baseUrl: BASE, maxUploadBytes: 10_000 },
+      config: { baseUrl: BASE, maxUploadBytes: 10_000, triggers: { syncOnOpen: false, syncOnReconnect: false, visibilityCooldownMs: 0 } },
+      // E2 — isolated provider fakes (Node 26 ships real in-process
+      // navigator.locks/BroadcastChannel; the defaults would contend/mirror
+      // across tests in the same worker).
+      providers: { locks: new FakeLockProvider(), broadcast: new FakeBroadcastProvider(), serviceWorkerWake: null },
     });
     return { queue, storage };
   }

@@ -375,7 +375,10 @@ describe('concurrency + commit delivery (§5.5, §5.2)', () => {
 
     // NOTE: two engine instances over one storage (the reopen) BOTH hold
     // commit redelivery duties on the shared clock — each delivers
-    // at-least-once (§5.2). E2's leader election collapses this to one.
+    // at-least-once (§5.2). E2's leader election collapses this to ONE in the
+    // coordinated case — pinned by the multitab suite's shared-lock tests;
+    // the reopen fixtures here use isolated per-instance providers, so this
+    // suite keeps pinning the per-instance recovery semantics.
     const queue2 = await reopenQueue(t, { hooks: { onCommitted: async () => void deliveries++ } });
     t.clock.advance(1_000); // the commit-failure backoff must elapse first (§5.5)
     await queue2.sync();

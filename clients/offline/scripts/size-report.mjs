@@ -1,7 +1,9 @@
 // Bundle-size report (OFFLINE-SYNC.md §3 budgets, §12): bundles the engine
-// core with esbuild and reports raw + gzip size. E1 reports the measured
-// number in CI (target ≤ 25 KB gz for the core; E2 owns the ≤ 45 KB gz full
-// surface). Zero runtime dependencies — devDependencies never enter the bundle.
+// with esbuild and reports raw + gzip size. E1 measured the core (≤ 25 KB gz,
+// informational); E2 owns the ≤ 45 KB gz FULL-SURFACE budget — this script
+// FAILS (exit 1) when the full surface is over budget, so the CI report is a
+// gate, not a note. Zero runtime dependencies — devDependencies never enter
+// the bundle.
 import { build } from 'esbuild';
 import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +27,8 @@ const js = result.outputFiles[0].contents;
 const rawBytes = js.byteLength;
 const gzipBytes = gzipSync(js, { level: 9 }).byteLength;
 
-// §3 budgets (bytes): 25 KB gz core (E1), 45 KB gz full surface (E2).
+// §3 budgets (bytes): 25 KB gz core (E1, informational), 45 KB gz full
+// surface (E2 — the gate).
 const CORE_BUDGET = 25 * 1024;
 const FULL_BUDGET = 45 * 1024;
 
@@ -36,9 +39,14 @@ const report = {
   coreBudgetGzipBytes: CORE_BUDGET,
   fullBudgetGzipBytes: FULL_BUDGET,
   underCoreBudget: gzipBytes <= CORE_BUDGET,
+  underFullBudget: gzipBytes <= FULL_BUDGET,
 };
 
 console.log(JSON.stringify(report, null, 2));
 console.log(
-  `bundle-size: ${report.gzipKiB} KiB gz — core budget (25 KiB, E1): ${report.underCoreBudget ? 'OK' : 'OVER'} · full budget (45 KiB, E2 target): ${gzipBytes <= FULL_BUDGET ? 'OK' : 'OVER'}`,
+  `bundle-size: ${report.gzipKiB} KiB gz — full surface (45 KiB budget, E2 gate): ${report.underFullBudget ? 'OK' : 'OVER'}` +
+    ` · core reference (25 KiB, E1): ${report.underCoreBudget ? 'under' : 'over (informational)'}`,
 );
+if (!report.underFullBudget) {
+  process.exitCode = 1;
+}

@@ -2,7 +2,7 @@
   "name": "@dokumenq/offline",
   "version": "0.1.0",
   "private": true,
-  "description": "DokumenQ offline sync engine core (E1) — host-agnostic client package (docs/OFFLINE-SYNC.md §3)",
+  "description": "DokumenQ offline sync engine (E1 core + E2 sync triggers + resilience) \u2014 host-agnostic client package (docs/OFFLINE-SYNC.md \u00a73)",
   "type": "module",
   "engines": {
     "node": ">=24"
@@ -17,7 +17,8 @@
     "check": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "size": "node scripts/size-report.mjs"
+    "size": "node scripts/size-report.mjs",
+    "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

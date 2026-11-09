@@ -104,13 +104,19 @@ export function createIndexedDbStorage(dbName: string = IDB_DB_NAME): QueueStora
       db?.close();
       db = null;
     },
+    // E2-B3 — the database name scopes the default mirror channel: queues
+    // over different databases never cross-adopt.
+    storageId: dbName,
   };
 }
+
+let memoryStorageSeq = 0;
 
 /** §3 — volatile in-memory backend: reference implementation and test seam. */
 export function createMemoryStorage(): QueueStorage & { size(): number } {
   const records = new Map<string, QueueItem>();
   let opened = false;
+  const storageId = `memory-${++memoryStorageSeq}`;
 
   return {
     async open(): Promise<void> {
@@ -135,5 +141,8 @@ export function createMemoryStorage(): QueueStorage & { size(): number } {
     size(): number {
       return records.size;
     },
+    // E2-B3 — per-instance identity: two memory storages are two distinct
+    // queues and must never share a coordination scope.
+    storageId,
   };
 }
