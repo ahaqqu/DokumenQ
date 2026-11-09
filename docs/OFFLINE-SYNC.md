@@ -474,9 +474,9 @@ is display information. Retention is explicit:
 | `failed{permanent}`, `failed{blocked}` | keep until the user acts | keep | engine; the reason is why it exists |
 | `discarded` | delete | delete | engine (`queue.discard`) |
 
-`queue.prune()` (leader, on open and after each drain) enforces the table and
-is the only writer of deletions; the host can surface "N synced items" and let
-the user trim history. With a 10 MiB cap and an unbounded history this is the
+`queue.prune()` (host-scheduled: on open and after each drain) enforces the
+table and is the only writer of deletions; the host can surface "N synced
+items" and let the user trim history. With a 10 MiB cap and an unbounded history this is the
 difference between a working PWA and the browser evicting the whole origin.
 
 **Eviction is a first-class failure**, not a retry: an unreadable/zero-length

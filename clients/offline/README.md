@@ -253,10 +253,11 @@ DokumenQ app registration and authorizer route), and its own UI surface.
 ## 8. Operational notes
 
 - **Retention is explicit (§8):** the blob is deleted the moment bytes are
-  committed; `prune()` (automatic after drains, callable by you) enforces
-  the table. `done` records keep metadata + `syncedAt` for display; failed
-  records keep everything until the user acts (`discard`). A queue that
-  never prunes will eventually get the whole origin evicted by the browser.
+  committed; `prune()` enforces the table — **and you schedule it**: the
+  engine never calls it on its own, so call it on open and after drains.
+  `done` records keep metadata + `syncedAt` for display; failed records
+  keep everything until the user acts (`discard`). A queue that never
+  prunes will eventually get the whole origin evicted by the browser.
 - **Eviction is a first-class failure:** an unreadable/zero-length blob at
   `preparing` → `failed{permanent: blob-missing}` with a "re-capture"
   action — never retried.
