@@ -1,6 +1,6 @@
 //! App-token documents surface (DESIGN.md §2.3, §3.2, §5.5, §6): the CRUD
-//! endpoints (list, get metadata, soft-delete) and the server-side upload
-//! (`PUT /v1/documents`, the adapter path). Its own HTTP subdomain (the
+//! endpoints (list, get metadata, soft-delete, restore) and the server-side
+//! upload (`PUT /v1/documents`, the adapter path). Its own HTTP subdomain (the
 //! [`crate::byte_endpoints`] precedent): it shares
 //! [`crate::http::AppState`], the shared audit helpers, the uniform
 //! no-existence-leak 404, and — for the upload — the exact byte-path
@@ -39,6 +39,13 @@
 //! still a typed 409, R2-A1) and `object_refs` rows survive — refcounted
 //! GC (§3.2) drops refs only at hard-delete time, after the grace window.
 //!
+//! Restore (§6 restore): the undo half of that window — POST restore clears
+//! `deleted_at` on the app's own tombstoned row (same-transaction audit,
+//! fail-closed), re-arming a fresh window on any re-delete. Unknown,
+//! foreign, live, and GC-collected rows all answer the uniform 404 (§2.3 —
+//! a live row must not be distinguishable from a missing one through the
+//! restore surface either).
+//!
 //! Audit (§5.5): the upload's success row commits in the SAME transaction
 //! as the documents + object_refs rows (record_upload — the byte path's
 //! fail-closed rule, not weakened); get and delete are fail-closed on
@@ -69,7 +76,7 @@ use crate::audit::{RequestCtx, audit, audit_best_effort};
 use crate::canonical::{normalize_subject_field, valid_canonical_field};
 use crate::error::{ApiError, uniform_not_found};
 use crate::http::AppState;
-use crate::manifest::{DocumentRecord, ListFilter, SoftDeleteOutcome, SubjectKind};
+use crate::manifest::{DocumentRecord, ListFilter, RestoreOutcome, SoftDeleteOutcome, SubjectKind};
 use crate::rate_limit::Surface;
 use crate::signing::Signer;
 use crate::util;
@@ -107,6 +114,13 @@ pub(crate) struct DocumentDeleteAction;
 
 impl AppAction for DocumentDeleteAction {
     const REJECT_ACTION: &'static str = "document.delete.reject";
+    const SURFACE: Surface = Surface::Documents;
+}
+
+pub(crate) struct DocumentRestoreAction;
+
+impl AppAction for DocumentRestoreAction {
+    const REJECT_ACTION: &'static str = "document.restore.reject";
     const SURFACE: Surface = Surface::Documents;
 }
 
@@ -162,6 +176,10 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
             any(gated_fallback)
                 .get(get_document)
                 .delete(delete_document),
+        )
+        .route(
+            "/{doc_id}/restore",
+            any(gated_fallback).post(restore_document),
         )
         .fallback(gated_fallback)
 }
@@ -464,6 +482,101 @@ async fn delete_document(
                 &ctx,
                 Some(&credential.app_id),
                 "document.delete.reject",
+                None,
+                Some(&doc_id),
+                "not_found",
+            )
+            .await;
+            Ok(uniform_not_found())
+        }
+    }
+}
+
+/// `POST /v1/documents/{id}/restore` (§6 restore): the undo half of the §9
+/// Q6 soft-delete window — clears `deleted_at` on the app's own tombstoned
+/// row, audited fail-closed in the same transaction
+/// ([`crate::manifest::Store::restore_document`], the DELETE rule).
+///
+/// Visibility (§2.3 no-existence-leak): unknown, foreign-app, LIVE (nothing
+/// to restore), and GC-collected documents all answer the same uniform 404 —
+/// a 200 on a live foreign row would be an existence oracle the GET/DELETE
+/// surfaces deny, and the second of two racing restores loses and answers
+/// 404 exactly like a DELETE of an already-deleted row. The grace window
+/// needs no separate check here: the tombstone row's existence IS the open
+/// window (GC collection removes the row exactly when the window closes).
+///
+/// GC-race semantics are pinned on [`crate::manifest::Store::restore_document`]
+/// (restore wins over a listed-but-uncollected sweep; a collected row is a
+/// uniform 404) and exercised in `tests/document_restore.rs`.
+async fn restore_document(
+    State(state): State<Arc<AppState>>,
+    identity: DocIdentity<DocumentRestoreAction>,
+) -> Result<Response, ApiError> {
+    let DocIdentity {
+        credential,
+        ctx,
+        doc_id,
+        ..
+    } = identity;
+
+    // The tombstoned row supplies the audit row's subject_tag (A1 pattern,
+    // kind-exact). A row that vanishes between this lookup and the UPDATE
+    // (a concurrent GC sweep collected it) lands in the NotFound arm — the
+    // same uniform 404 either way.
+    let record = match state
+        .store
+        .find_soft_deleted_document_record(&credential.app_id, &doc_id)
+        .await?
+    {
+        Some(record) => record,
+        None => {
+            reject_row(
+                &state,
+                &ctx,
+                Some(&credential.app_id),
+                "document.restore.reject",
+                None,
+                Some(&doc_id),
+                "not_found",
+            )
+            .await;
+            return Ok(uniform_not_found());
+        }
+    };
+    let subject_tag = audit_subject_tag(&state.signer, &record);
+    let restored_at = util::unix_now();
+    let outcome = state
+        .store
+        .restore_document(
+            &credential.app_id,
+            &record.id,
+            restored_at,
+            crate::manifest::AuditEntry {
+                node: &state.config.node_id,
+                app_id: Some(&credential.app_id),
+                subject_tag: Some(&subject_tag),
+                action: "document.restore",
+                document_id: Some(&record.id),
+                ip: ctx.ip.as_deref(),
+                request_id: ctx.request_id.as_deref(),
+                result: "ok",
+                detail: None,
+            },
+        )
+        .await?;
+
+    match outcome {
+        RestoreOutcome::Restored { restored_at } => Ok((
+            StatusCode::OK,
+            Json(json!({ "id": record.id, "restored_at": restored_at })),
+        )
+            .into_response()),
+        RestoreOutcome::NotFound => {
+            reject_row(
+                &state,
+                &ctx,
+                Some(&credential.app_id),
+                "document.restore.reject",
                 None,
                 Some(&doc_id),
                 "not_found",

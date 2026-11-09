@@ -11,4 +11,10 @@ version = 2
 ignore = [
     # Example shape (keep sorted by removal date):
     # { id = "RUSTSEC-0000-0000", reason = "accepted until <date> — tracked in #<n>" },
+    # Pre-existing on main (the advisory DB moved under us, no DokumenQ
+    # change introduced it). Bundled SQLite < 3.54.0 via sqlx 0.8.6;
+    # local-only attack vector (needs a crafted db+wal pair planted by a
+    # party that is already inside the service's trust boundary — §7.2
+    # deployment shape has none). Accepted until the sqlx 0.9 upgrade.
+    { id = "RUSTSEC-2026-0459", reason = "accepted until 2026-12-31 — sqlx 0.8→0.9 upgrade tracked in #26" },
 ]

@@ -110,6 +110,19 @@ pub fn admin_router(state: AppState) -> Router {
             "/v1/internal/admin/apps/{app_id}/revoke",
             internal_post(crate::admin_endpoints::revoke_app),
         )
+        // §6 rotate: mint a new secret, shown once; the old one dies
+        // immediately (§2.3 "rotation = issue new credential, revoke old";
+        // the disclosed delta from the §5.12 prev-hash sketch is in API.md).
+        .route(
+            "/v1/internal/admin/apps/{app_id}/rotate",
+            internal_post(crate::admin_endpoints::rotate_app_secret),
+        )
+        // §6 PATCH: the policy surface (quotas / origins / data class) —
+        // registration's validators, one copy (§6: no drift).
+        .route(
+            "/v1/internal/admin/apps/{app_id}",
+            internal_patch(crate::admin_endpoints::patch_app),
+        )
         // §6 admin & ops: the GC sweep trigger (§3.2 refcounted GC, §9 Q6).
         // Same gate family as registration: admin token + private interface
         // (§5.8), enforced inside the handler — `internal_post` carries the
@@ -426,6 +439,27 @@ where
     T: 'static,
 {
     any(wrong_method_fallback_get).get(handler)
+}
+
+/// The PATCH-only internal route builder (the §6 policy-PATCH shape): the
+/// same `any(fallback)` discipline as [`internal_post`] — a method probe on
+/// the PATCH route answers the headerless route-miss 404 off-loopback and
+/// the local operator's `405` + `Allow: PATCH` on loopback.
+pub(crate) fn internal_patch<H, T>(handler: H) -> MethodRouter<Arc<AppState>>
+where
+    H: Handler<T, Arc<AppState>>,
+    T: 'static,
+{
+    any(wrong_method_fallback_patch).patch(handler)
+}
+
+/// PATCH twin of [`wrong_method_fallback`]: `Allow: PATCH` on loopback, the
+/// bare route-miss 404 (no `Allow`, no body) anywhere else.
+async fn wrong_method_fallback_patch(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
+    if private_interface(&addr) {
+        return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "PATCH")]).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 /// GET twin of [`wrong_method_fallback`]: `Allow: GET` on loopback, the

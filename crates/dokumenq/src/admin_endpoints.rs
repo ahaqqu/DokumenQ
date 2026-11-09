@@ -1,6 +1,9 @@
 //! The §6 admin & ops handlers (DESIGN.md §2.5.2, §2.3, §5.4, §6, §7.5):
-//! app registration (issues `app_id` + secret ONCE), the app list, revoke,
-//! and the `/metrics` scrape. Extracted from `http.rs` (the B1 split — the
+//! app registration (issues `app_id` + secret ONCE), the app list, the
+//! policy PATCH (§6 — the same validators as registration, one copy),
+//! secret rotation (§6 — new secret shown once, old hash replaced
+//! immediately), revoke, and the `/metrics` scrape. Extracted from `http.rs`
+//! (the B1 split — the
 //! router/serve plumbing stays there; these handlers own the admin-token +
 //! private-interface gate family). The gate discipline: a non-loopback peer
 //! answers the same empty route-miss 404 a missing route would (the token
@@ -75,6 +78,117 @@ async fn admin_gate(
         ));
     }
     Ok(())
+}
+
+/// §2.6 origin-list validation, shared by registration and PATCH (§6: the
+/// PATCH validator MUST NOT drift from registration's — one copy). Empty/
+/// omitted = server-side only; entries are normalized and deduped.
+fn validate_origin_list(origins: &Option<Vec<String>>) -> Result<Vec<String>, ApiError> {
+    let Some(list) = origins else {
+        return Ok(Vec::new());
+    };
+    let mut seen: Vec<String> = Vec::with_capacity(list.len());
+    for origin in list {
+        let normalized = cors::validate_origin(origin)
+            .map_err(|e| ApiError::BadRequest(format!("allowed_origins: {e}")))?;
+        let normalized = normalized.as_str().to_string();
+        if !seen.contains(&normalized) {
+            seen.push(normalized);
+        }
+    }
+    Ok(seen)
+}
+
+/// §5.4 data-class resolution with the at-rest attestation gate (amendment 1
+/// #4), shared by registration and PATCH: `identity` without the
+/// vps-written LUKS attestation is a fail-closed 503 BEFORE any row changes,
+/// with its audited reject row.
+async fn resolve_data_class(
+    state: &AppState,
+    ctx: &crate::audit::RequestCtx,
+    raw: Option<&str>,
+) -> Result<DataClass, ApiError> {
+    match raw {
+        None | Some("general") => Ok(DataClass::General),
+        Some("identity") => {
+            if !state.config.at_rest_attested() {
+                audit_best_effort(
+                    state,
+                    ctx,
+                    None,
+                    None,
+                    "admin.app.reject",
+                    None,
+                    "at_rest_unattested",
+                )
+                .await;
+                return Err(ApiError::Unavailable(
+                    "data_class=identity requires the §5.4 at-rest attestation on this host",
+                ));
+            }
+            Ok(DataClass::Identity)
+        }
+        Some(other) => Err(ApiError::BadRequest(format!(
+            "data_class must be general or identity, got {other:?}"
+        ))),
+    }
+}
+
+/// §2.3/§3.2 policy-number validation, shared by registration and PATCH
+/// (§6): quotas and the per-object override are positive (zero would
+/// silently mean "unlimited" under an `IS NOT NULL` read — rejected
+/// instead), the override is clamped to the §7.3 ceiling, and the per-app
+/// grace override may be 0 (the vault's hard-delete contract) but never
+/// negative.
+fn validate_policy_values(
+    quota_bytes: Option<i64>,
+    quota_objects: Option<i64>,
+    max_upload_bytes: Option<i64>,
+    gc_grace_days: Option<i64>,
+    state: &AppState,
+) -> Result<(), ApiError> {
+    for (name, value) in [
+        ("quota_bytes", quota_bytes),
+        ("quota_objects", quota_objects),
+        ("max_upload_bytes", max_upload_bytes),
+    ] {
+        if value.is_some_and(|v| v <= 0) {
+            return Err(ApiError::BadRequest(format!("{name} must be > 0")));
+        }
+    }
+    // §3.2/§9.1.9: the per-app grace override may be 0 (the vault's
+    // hard-delete contract) — only negative days are a misconfiguration.
+    if gc_grace_days.is_some_and(|v| v < 0) {
+        return Err(ApiError::BadRequest(
+            "gc_grace_days must be >= 0 (0 = hard delete; omitted = global default)".into(),
+        ));
+    }
+    if let Some(max) = max_upload_bytes
+        && max > i64::try_from(state.config.max_upload_bytes_ceiling).unwrap_or(i64::MAX)
+    {
+        return Err(ApiError::BadRequest(
+            "max_upload_bytes exceeds the configured ceiling".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The §6 policy view of one app — the list row shape, never secret
+/// material (§5.4). Shared by the list, PATCH, and rotate responses so the
+/// three cannot drift.
+fn app_policy_json(app: &crate::manifest::AppAdminView) -> serde_json::Value {
+    let origins: Vec<String> = serde_json::from_str(&app.allowed_origins).unwrap_or_default();
+    json!({
+        "app_id": app.app_id,
+        "allowed_origins": origins,
+        "data_class": app.data_class,
+        "quota_bytes": app.quota_bytes,
+        "quota_objects": app.quota_objects,
+        "max_upload_bytes": app.max_upload_bytes,
+        "gc_grace_days": app.gc_grace_days,
+        "created_at": app.created_at,
+        "revoked_at": app.revoked_at,
+    })
 }
 
 /// `GET /metrics` (§6, §7.5): the Prometheus text exposition — counters from
@@ -226,21 +340,7 @@ pub(crate) async fn register_app(
 
     // §2.6: origin strings are validated here so the byte path can echo a
     // matched origin verbatim without re-parsing attacker input.
-    let origins: Vec<String> = match &req.allowed_origins {
-        None => Vec::new(),
-        Some(list) => {
-            let mut seen: Vec<String> = Vec::with_capacity(list.len());
-            for origin in list {
-                let normalized = cors::validate_origin(origin)
-                    .map_err(|e| ApiError::BadRequest(format!("allowed_origins: {e}")))?;
-                let normalized = normalized.as_str().to_string();
-                if !seen.contains(&normalized) {
-                    seen.push(normalized);
-                }
-            }
-            seen
-        }
-    };
+    let origins = validate_origin_list(&req.allowed_origins)?;
     let allowed_origins_json =
         serde_json::to_string(&origins).expect("a JSON array of strings serializes");
 
@@ -248,59 +348,17 @@ pub(crate) async fn register_app(
     // no LUKS attestation on this host, no identity registration. Fail
     // closed BEFORE the credential row exists: an identity app must never
     // come to life unattested.
-    let data_class = match req.data_class.as_deref() {
-        None | Some("general") => DataClass::General,
-        Some("identity") => {
-            if !state.config.at_rest_attested() {
-                audit_best_effort(
-                    &state,
-                    &ctx,
-                    None,
-                    None,
-                    "admin.app.reject",
-                    None,
-                    "at_rest_unattested",
-                )
-                .await;
-                return Err(ApiError::Unavailable(
-                    "data_class=identity requires the §5.4 at-rest attestation on this host",
-                ));
-            }
-            DataClass::Identity
-        }
-        Some(other) => {
-            return Err(ApiError::BadRequest(format!(
-                "data_class must be general or identity, got {other:?}"
-            )));
-        }
-    };
+    let data_class = resolve_data_class(&state, &ctx, req.data_class.as_deref()).await?;
 
     // §2.3 quotas: positive, and the per-object override clamped to the
-    // §7.3 ceiling. Zero would silently mean "unlimited" under a
-    // `IS NOT NULL` read; the registration rejects it instead.
-    for (name, value) in [
-        ("quota_bytes", req.quota_bytes),
-        ("quota_objects", req.quota_objects),
-        ("max_upload_bytes", req.max_upload_bytes),
-    ] {
-        if value.is_some_and(|v| v <= 0) {
-            return Err(ApiError::BadRequest(format!("{name} must be > 0")));
-        }
-    }
-    // §3.2/§9.1.9: the per-app grace override may be 0 (the vault's
-    // hard-delete contract) — only negative days are a misconfiguration.
-    if req.gc_grace_days.is_some_and(|v| v < 0) {
-        return Err(ApiError::BadRequest(
-            "gc_grace_days must be >= 0 (0 = hard delete; omitted = global default)".into(),
-        ));
-    }
-    if let Some(max) = req.max_upload_bytes
-        && max > i64::try_from(state.config.max_upload_bytes_ceiling).unwrap_or(i64::MAX)
-    {
-        return Err(ApiError::BadRequest(
-            "max_upload_bytes exceeds the configured ceiling".into(),
-        ));
-    }
+    // §7.3 ceiling — the SAME validator PATCH runs (no drift, §6).
+    validate_policy_values(
+        req.quota_bytes,
+        req.quota_objects,
+        req.max_upload_bytes,
+        req.gc_grace_days,
+        &state,
+    )?;
 
     let app_id = format!("app_{}", util::new_ulid());
     let secret = random_secret();
@@ -364,22 +422,8 @@ pub(crate) async fn list_apps(
         .store
         .list_apps()
         .await?
-        .into_iter()
-        .map(|app| {
-            let origins: Vec<String> =
-                serde_json::from_str(&app.allowed_origins).unwrap_or_default();
-            json!({
-                "app_id": app.app_id,
-                "allowed_origins": origins,
-                "data_class": app.data_class,
-                "quota_bytes": app.quota_bytes,
-                "quota_objects": app.quota_objects,
-                "max_upload_bytes": app.max_upload_bytes,
-                "gc_grace_days": app.gc_grace_days,
-                "created_at": app.created_at,
-                "revoked_at": app.revoked_at,
-            })
-        })
+        .iter()
+        .map(app_policy_json)
         .collect();
     Ok((StatusCode::OK, Json(json!({ "apps": apps }))).into_response())
 }
@@ -438,4 +482,182 @@ fn random_secret() -> String {
         .try_fill_bytes(&mut buf)
         .expect("OS entropy source failed");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// Tri-state PATCH deserialization (§6 PATCH): serde's plain
+/// `Option<Option<T>>` collapses a JSON `null` and a MISSING field into the
+/// same `None`, so the clear-vs-untouched distinction needs this wrapper —
+/// missing → `None` (leave the stored policy untouched), `null` →
+/// `Some(None)` (clear to unlimited / global default / empty allowlist),
+/// a value → `Some(Some(v))` (validate and set).
+fn double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(de).map(Some)
+}
+
+/// The §6 PATCH request body: the same fields as registration, but each is
+/// tri-state — omitted = leave the stored policy untouched, `null` = clear
+/// (unlimited quotas / the global grace window / an empty allowlist /
+/// `general`), a value = validate and set. [`double_option`] makes the three
+/// shapes distinguishable.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateAppPolicyRequest {
+    #[serde(default, deserialize_with = "double_option")]
+    pub allowed_origins: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub data_class: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub quota_bytes: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub quota_objects: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub max_upload_bytes: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub gc_grace_days: Option<Option<i64>>,
+}
+
+/// `PATCH /v1/internal/admin/apps/{app_id}` (§6 PATCH, §2.3): updates a
+/// registered app's policy — quotas, per-object cap override, grace window,
+/// §2.6 CORS allowlist, and the §5.4 data class (the design's §6 "Quotas /
+/// origins / data class"; the §6 sketch's CIDR allowlist has no schema
+/// column to land on and stays unshipped, API.md §9). Validation runs the
+/// SAME helpers registration runs (no drift), and the response is the
+/// §6 policy view — the list row shape, never secret material.
+pub(crate) async fn patch_app(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ctx: crate::audit::AuditCtx,
+    headers: HeaderMap,
+    Path(app_id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let ctx = ctx.0;
+    if let Err(response) = admin_gate(&state, &addr, &ctx, &headers).await {
+        return Ok(*response);
+    }
+
+    // An empty body is a legal no-op PATCH (read-back of the policy); a
+    // malformed one is the typed 400.
+    let req: UpdateAppPolicyRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        UpdateAppPolicyRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?
+    };
+
+    // Validate every SET value against the registration rules BEFORE
+    // touching the row — a PATCH that fails validation changes nothing.
+    let origins_json = match &req.allowed_origins {
+        None => None,
+        Some(list) => {
+            let origins = validate_origin_list(list)?;
+            Some(serde_json::to_string(&origins).expect("a JSON array of strings serializes"))
+        }
+    };
+    let data_class = match &req.data_class {
+        None => None,
+        Some(None) => Some(DataClass::General),
+        Some(Some(raw)) => Some(resolve_data_class(&state, &ctx, Some(raw)).await?),
+    };
+    // Tri-state numbers: validate only the SET arms (the clear arm is
+    // always legal — unlimited is registration's default posture).
+    validate_policy_values(
+        req.quota_bytes.flatten(),
+        req.quota_objects.flatten(),
+        req.max_upload_bytes.flatten(),
+        req.gc_grace_days.flatten(),
+        &state,
+    )?;
+
+    let update = crate::manifest::AppPolicyUpdate {
+        allowed_origins_json: origins_json,
+        data_class,
+        quota_bytes: req.quota_bytes,
+        quota_objects: req.quota_objects,
+        max_upload_bytes: req.max_upload_bytes,
+        gc_grace_days: req.gc_grace_days,
+    };
+    let Some(app) = state.store.update_app_policy(&app_id, update).await? else {
+        // The admin surface's uniform unknown-app answer (the revoke
+        // precedent): typed 404 + audited reject row.
+        audit_best_effort(
+            &state,
+            &ctx,
+            Some(&app_id),
+            None,
+            "admin.app.reject",
+            None,
+            "not_found",
+        )
+        .await;
+        return Err(ApiError::NotFound("app not found"));
+    };
+    audit_best_effort(
+        &state,
+        &ctx,
+        Some(&app_id),
+        None,
+        "admin.app.updated",
+        None,
+        "ok",
+    )
+    .await;
+
+    Ok((StatusCode::OK, Json(app_policy_json(&app))).into_response())
+}
+
+/// `POST /v1/internal/admin/apps/{app_id}/rotate` (§6 rotate, §2.3
+/// "rotation = issue new credential, revoke old"): mints a fresh 256-bit
+/// secret, replaces the stored hash — the old secret stops authenticating
+/// IMMEDIATELY (no `secret_prev_hash` overlap window in the shipped schema;
+/// the deviation from the DESIGN.md §5.12/§6 sketch is disclosed in API.md
+/// §9) — and returns the new plaintext exactly once (registration
+/// semantics, §2.3). Audited; an unknown app is the admin surface's typed
+/// 404.
+pub(crate) async fn rotate_app_secret(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ctx: crate::audit::AuditCtx,
+    headers: HeaderMap,
+    Path(app_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let ctx = ctx.0;
+    if let Err(response) = admin_gate(&state, &addr, &ctx, &headers).await {
+        return Ok(*response);
+    }
+
+    let secret = random_secret();
+    let secret_hash = util::sha256_hex(secret.as_bytes());
+    let Some(app) = state.store.rotate_app_secret(&app_id, &secret_hash).await? else {
+        audit_best_effort(
+            &state,
+            &ctx,
+            Some(&app_id),
+            None,
+            "admin.app.reject",
+            None,
+            "not_found",
+        )
+        .await;
+        return Err(ApiError::NotFound("app not found"));
+    };
+    // The §5.12 rotation audit name for the app-credential half.
+    audit_best_effort(
+        &state,
+        &ctx,
+        Some(&app_id),
+        None,
+        "admin.app.rotated",
+        None,
+        "ok",
+    )
+    .await;
+
+    let mut body = app_policy_json(&app);
+    body["secret"] = json!(secret);
+    body["rotated_at"] = json!(util::unix_now());
+    Ok((StatusCode::OK, Json(body)).into_response())
 }

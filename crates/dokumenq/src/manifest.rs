@@ -114,6 +114,27 @@ pub struct NewAppCredential<'a> {
     pub created_at: i64,
 }
 
+/// A policy PATCH for one registered app (§6 PATCH, §2.3). `None` = leave
+/// the column untouched; the tri-state quota/grace fields use `Some(None)`
+/// to CLEAR the override (unlimited / the global window) and `Some(Some(v))`
+/// to set it — the HTTP layer validates every set value against the same
+/// rules registration enforces (§6 PATCH: "validation identical to
+/// registration").
+#[derive(Debug, Clone, Default)]
+pub struct AppPolicyUpdate {
+    /// §2.6 CORS allowlist as stored JSON — `Some("[]")` clears it
+    /// (server-side only again).
+    pub allowed_origins_json: Option<String>,
+    /// §5.4 data class (the same at-rest attestation gate as registration).
+    pub data_class: Option<DataClass>,
+    pub quota_bytes: Option<Option<i64>>,
+    pub quota_objects: Option<Option<i64>>,
+    pub max_upload_bytes: Option<Option<i64>>,
+    /// §3.2/§9.1.9 per-app grace override; `Some(None)` = inherit the
+    /// global window again.
+    pub gc_grace_days: Option<Option<i64>>,
+}
+
 /// An app as the §6 admin list shows it: policy and state, never secret
 /// material (hashes stay in the module).
 #[derive(Debug, Clone, FromRow)]
@@ -242,6 +263,18 @@ pub struct ListFilter<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoftDeleteOutcome {
     Deleted { deleted_at: i64 },
+    NotFound,
+}
+
+/// Outcome of [`Store::restore_document`] (§6 restore): `Restored` carries
+/// the timestamp of the undo; `NotFound` covers unknown, foreign-app,
+/// already-live (nothing to restore), and GC-collected documents — the
+/// caller maps all four to the same uniform 404 (§2.3 no existence oracle:
+/// a live row must not be distinguishable from a missing one through the
+/// restore surface either).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Restored { restored_at: i64 },
     NotFound,
 }
 
@@ -752,6 +785,108 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    /// One app as the §6 admin view — the single-app form of
+    /// [`Store::list_apps`] (policy + state, never secret material). `None`
+    /// = unknown app (the caller maps it to the admin-surface typed 404).
+    pub async fn find_app_admin_view(
+        &self,
+        app_id: &str,
+    ) -> Result<Option<AppAdminView>, StoreError> {
+        Ok(sqlx::query_as::<_, AppAdminView>(
+            "SELECT app_id, allowed_origins, data_class, quota_bytes, quota_objects,
+                    max_upload_bytes, gc_grace_days, created_at, revoked_at
+             FROM app_credentials
+             WHERE app_id = ?1",
+        )
+        .bind(app_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Applies a policy PATCH to one registered app (§6 PATCH, §2.3): only
+    /// the provided fields change (`None` = leave untouched), each provided
+    /// value having been validated by the caller against the SAME rules
+    /// registration enforces — the validation lives at the HTTP surface so
+    /// registration and PATCH cannot drift. `Some(None)` in the tri-state
+    /// quota/grace fields clears the override (back to unlimited / the
+    /// global window); `allowed_origins_json`/`data_class` are `Some` when
+    /// they should be SET (a cleared allowlist is the `"[]"` JSON).
+    ///
+    /// Returns the refreshed [`AppAdminView`], or `None` when the app is
+    /// unknown (nothing mutated). Revoked apps stay patchable: the row is
+    /// the policy of record and revocation gates authentication, not
+    /// administration.
+    pub async fn update_app_policy(
+        &self,
+        app_id: &str,
+        update: AppPolicyUpdate,
+    ) -> Result<Option<AppAdminView>, StoreError> {
+        let mut sets: usize = 0;
+        let mut qb = sqlx::QueryBuilder::new("UPDATE app_credentials SET ");
+        if let Some(origins_json) = update.allowed_origins_json {
+            qb.push("allowed_origins = ").push_bind(origins_json);
+            sets += 1;
+        }
+        if let Some(data_class) = update.data_class {
+            if sets > 0 {
+                qb.push(", ");
+            }
+            qb.push("data_class = ").push_bind(data_class.as_str());
+            sets += 1;
+        }
+        for (column, value) in [
+            ("quota_bytes", update.quota_bytes),
+            ("quota_objects", update.quota_objects),
+            ("max_upload_bytes", update.max_upload_bytes),
+            ("gc_grace_days", update.gc_grace_days),
+        ] {
+            if let Some(value) = value {
+                if sets > 0 {
+                    qb.push(", ");
+                }
+                qb.push(column).push(" = ").push_bind(value);
+                sets += 1;
+            }
+        }
+        if sets == 0 {
+            // An empty PATCH is a read of the current policy — still 404 for
+            // an unknown app, so the caller must check existence either way.
+            return self.find_app_admin_view(app_id).await;
+        }
+        qb.push(" WHERE app_id = ").push_bind(app_id);
+        let result = qb.build().execute(&self.pool).await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.find_app_admin_view(app_id).await
+    }
+
+    /// Rotates an app secret (§6 rotate, §2.3 "rotation = issue new
+    /// credential, revoke old"): the stored hash is REPLACED, so the old
+    /// secret stops authenticating immediately — there is no
+    /// `secret_prev_hash` overlap window in the shipped schema (DESIGN.md
+    /// §3.2/§5.12 sketch it; the delta is disclosed in API.md §9), mirroring
+    /// revoke's immediacy. Returns the refreshed [`AppAdminView`], or `None`
+    /// for an unknown app (nothing mutated). A 256-bit random hash
+    /// colliding with another app's UNIQUE `secret_hash` is the only
+    /// rejection — practically impossible, and a 500 is the honest answer
+    /// to a broken RNG.
+    pub async fn rotate_app_secret(
+        &self,
+        app_id: &str,
+        secret_hash: &str,
+    ) -> Result<Option<AppAdminView>, StoreError> {
+        let result = sqlx::query("UPDATE app_credentials SET secret_hash = ?1 WHERE app_id = ?2")
+            .bind(secret_hash)
+            .bind(app_id)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.find_app_admin_view(app_id).await
+    }
+
     /// App-scoped existence check for authorize-on-existing-document.
     /// Scoped by `app_id` so a foreign app's object is indistinguishable
     /// from a missing one (§2.3 no-existence-leak rule).
@@ -963,6 +1098,103 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(SoftDeleteOutcome::Deleted { deleted_at })
+    }
+
+    /// App-scoped lookup of a SOFT-DELETED document with full §3.2 metadata —
+    /// the restore surface's row source (§6 restore: the subject_tag for the
+    /// audit row must come from the row being un-deleted, kind-exact per the
+    /// A1 rule). Scoped by `app_id` like every documents lookup; a foreign
+    /// app's tombstone is indistinguishable from a missing one (§2.3).
+    pub async fn find_soft_deleted_document_record(
+        &self,
+        app_id: &str,
+        doc_id: &str,
+    ) -> Result<Option<DocumentRecord>, StoreError> {
+        Ok(sqlx::query_as::<_, DocumentRecord>(
+            "SELECT id, app_id, collection, owner_subject, subject_kind, filename, mime, size,
+                    sha256, home_node, created_at
+             FROM documents
+             WHERE id = ?1 AND app_id = ?2 AND deleted_at IS NOT NULL",
+        )
+        .bind(doc_id)
+        .bind(app_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Restores a soft-deleted document (§6 restore): clears `deleted_at` and
+    /// writes the §5.5 audit row in the SAME transaction — the fail-closed
+    /// rule §6 pins for DELETE applies to its undo ("document delete/restore,
+    /// per §5.5/§6 fail-closed"): a failed audit INSERT rolls the restore
+    /// back, so a restore can never happen unaudited.
+    ///
+    /// GC-race semantics (§3.2 refcounted GC, §9 Q6 window — pinned here and
+    /// tested in `tests/document_restore.rs`): the UPDATE is a single
+    /// predicate-guarded statement — `deleted_at IS NOT NULL` is the
+    /// live-row immunity (a live or never-deleted document cannot be
+    /// "restored") and app-scoping keeps it within the tenant. SQLite
+    /// serializes writers, so exactly one of the two orderings happens:
+    ///
+    /// - the restore commits while the row still exists (the sweep has
+    ///   listed the candidate but not yet collected it): the restore WINS —
+    ///   the sweep's [`Store::collect_document`] then re-checks the dual
+    ///   immunity predicate (`deleted_at IS NOT NULL AND deleted_at <=
+    ///   cutoff`) inside its own transaction, finds a live row, and becomes
+    ///   a no-op. The bytes are safe: the sweep's purge phase re-derives its
+    ///   protected set from a FRESH manifest anti-join, which the restored
+    ///   `documents` row now guards.
+    /// - the sweep collects first (row gone): the restore matches 0 rows and
+    ///   answers [`RestoreOutcome::NotFound`] — the uniform 404; the bytes
+    ///   are already committed to reclamation.
+    ///
+    /// The cleared `deleted_at` also re-arms the grace window: the row left
+    /// every expired-tombstone query (the anchor is `deleted_at`), and a
+    /// RE-delete starts a fresh window from the new timestamp — a restored
+    /// document is never immediately GC-eligible (§9 Q6 undo window).
+    ///
+    /// `NotFound` covers unknown, foreign-app, live (nothing to restore), and
+    /// GC-collected documents alike; nothing mutates and no audit row is
+    /// written for an operation that did not happen (the caller writes its
+    /// own best-effort reject row and answers the uniform 404, §2.3).
+    pub async fn restore_document(
+        &self,
+        app_id: &str,
+        doc_id: &str,
+        restored_at: i64,
+        audit: AuditEntry<'_>,
+    ) -> Result<RestoreOutcome, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE documents SET deleted_at = NULL
+             WHERE id = ?1 AND app_id = ?2 AND deleted_at IS NOT NULL",
+        )
+        .bind(doc_id)
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            // Tx drops → rollback; nothing was mutated.
+            return Ok(RestoreOutcome::NotFound);
+        }
+        sqlx::query(
+            "INSERT INTO audit_log (ts, app_id, subject_tag, action, document_id, node, ip, result,
+                                    detail, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .bind(restored_at)
+        .bind(audit.app_id)
+        .bind(audit.subject_tag)
+        .bind(audit.action)
+        .bind(audit.document_id)
+        .bind(audit.node)
+        .bind(audit.ip)
+        .bind(audit.result)
+        .bind(audit.detail)
+        .bind(audit.request_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(RestoreOutcome::Restored { restored_at })
     }
 
     /// Lists soft-deleted documents past the GC grace window (§9 Q6, §7.3

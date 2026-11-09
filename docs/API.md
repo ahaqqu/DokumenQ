@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | M1 shipped surface — describes implemented behavior, not design aspirations |
+| Status | M1 + M2-prep shipped surface — describes implemented behavior, not design aspirations |
 | Source of truth | `docs/DESIGN.md` (architecture). Where design and code differ, the code wins — deltas are flagged in [Design deltas](#9-design-deltas) |
 | Scope | Reference only. Integration walkthrough is a separate M1 deliverable |
 | Base URL | `DOKUMENQ_BASE_URL` in production (e.g. `https://dokumenq.ahaqqu.com`, §9 Q3); `<BASE_URL>` in examples |
@@ -22,8 +22,11 @@ All endpoints live under `/v1`. Every response body is JSON except signed-GET by
 | Admin token | `POST /v1/internal/admin/*` | `Authorization: Bearer <admin token>` + loopback peer | Operator only, private interface (§5.8) |
 
 - **App secrets** are 256-bit base64url strings issued once at registration
-  (`POST /v1/internal/admin/apps`); the manifest stores only the SHA-256 hash
-  and lookups go by hash, so a revoked credential never authenticates (§2.3).
+  (`POST /v1/internal/admin/apps`) or rotation
+  ([§5.8](#58-post-v1internaladminappsapp_idrotate--rotate-an-app-secret));
+  the response body is the only plaintext that ever exists, the manifest
+  stores only the SHA-256 hash and lookups go by hash, so a revoked or
+  rotated-away credential never authenticates (§2.3).
   A missing or invalid bearer is a typed **401** before any document lookup —
   it leaks nothing about document existence.
 - **Signed URLs** are minted by `POST /v1/authorize` and verified per request
@@ -83,8 +86,11 @@ response** — status `404`, body
 - byte-path gate rejections: malformed, tampered, expired, wrong-method
   signatures; unknown, **foreign-app**, and **soft-deleted** documents (§2.3,
   §5.2);
-- documents CRUD lookups: unknown, foreign, and already-deleted documents
-  alike — never a distinct "was deleted" body (§6);
+- documents CRUD lookups (including the restore route): unknown, foreign,
+  and already-deleted documents alike — never a distinct "was deleted" body
+  (§6); a restore of a LIVE document answers the same 404 (nothing to
+  restore — a 200 there would be an existence oracle the GET/DELETE
+  surfaces deny);
 - every non-routed shape under `/v1/documents` and `/v1/o` (wrong method,
   extra segments, trailing slash): the scoped fallbacks answer the same body,
   so a **route miss is byte-identical to a gated not-found** — the endpoints
@@ -123,6 +129,7 @@ debugging hint.
 | `GET /v1/documents` | app token | List (cursor pagination) | [§4.3](#43-get-v1documents--list) |
 | `GET /v1/documents/{doc_id}` | app token | Document metadata | [§4.4](#44-get-v1documentsdoc_id--metadata) |
 | `DELETE /v1/documents/{doc_id}` | app token | Soft delete (30-day grace) | [§4.5](#45-delete-v1documentsdoc_id--soft-delete) |
+| `POST /v1/documents/{doc_id}/restore` | app token | Undo a soft delete (while the tombstone row exists) | [§4.6](#46-post-v1documentsdoc_idrestore--undo-a-soft-delete) |
 | `GET /v1/o/{doc_id}` | signed URL | Stream bytes (Range + ETag + CORS echo) | [§3.1](#31-get-v1odoc_id--stream-bytes) |
 | `HEAD /v1/o/{doc_id}` | signed URL (`m=get`) | Headers only under a get signature | [§3.1](#31-get-v1odoc_id--stream-bytes) |
 | `OPTIONS /v1/o/{doc_id}` | none (unsigned) | §2.6 CORS preflight — answered before the signature gate, never audited | [§3.2](#32-options-v1odoc_id--cors-preflight) |
@@ -130,6 +137,8 @@ debugging hint.
 | `POST /v1/internal/admin/apps` | admin token + loopback | Register an app | [§5.3](#53-post-v1internaladminapps--register-an-app) |
 | `GET /v1/internal/admin/apps` | admin token + loopback | List apps (policy + state, never secrets) | [§5.4](#54-get-v1internaladminapps--list-apps) |
 | `POST /v1/internal/admin/apps/{app_id}/revoke` | admin token + loopback | Revoke an app | [§5.5](#55-post-v1internaladminappsapp_idrevoke--revoke-an-app) |
+| `POST /v1/internal/admin/apps/{app_id}/rotate` | admin token + loopback | Rotate an app secret (new secret shown once) | [§5.8](#58-post-v1internaladminappsapp_idrotate--rotate-an-app-secret) |
+| `PATCH /v1/internal/admin/apps/{app_id}` | admin token + loopback | Update an app's policy (quotas / origins / data class / grace) | [§5.9](#59-patch-v1internaladminappsapp_id--update-an-apps-policy) |
 | `POST /v1/internal/admin/gc` | admin token + loopback | Trigger a GC sweep | [§5.6](#56-post-v1internaladmingc--trigger-a-gc-sweep) |
 | `GET /metrics` | admin token + loopback | Prometheus text (§7.5) | [§5.7](#57-get-metrics) |
 
@@ -416,14 +425,64 @@ failed audit write rolls the delete back). Consequences:
   forever (R2-A1);
 - bytes survive the grace window (`DOKUMENQ_GC_GRACE_DAYS`, default 30 days,
   §9 Q6) and are reclaimed only by a GC sweep (§5.3);
-- there is no restore endpoint in M1 — the undo window is operational (re-run
-  before GC collects the row).
+- the undo is the restore endpoint ([§4.6](#46-post-v1documentsdoc_idrestore--undo-a-soft-delete)) —
+  available until a GC sweep collects the tombstone row.
 
 Response `200`: `{"id": <doc_id>, "deleted_at": <unix seconds>}`. Errors: 401,
 uniform 404 (unknown/foreign/already-deleted), 429.
 
 ```sh
 curl -X DELETE '<BASE_URL>/v1/documents/<DOC_ID>' -H 'Authorization: Bearer <APP_TOKEN>'
+```
+
+### 4.6 `POST /v1/documents/{doc_id}/restore` — undo a soft delete
+
+Clears `deleted_at` on the requesting app's own tombstoned row (§6 restore:
+"only while the grace window is open" — the tombstone row's existence IS the
+open window: a GC sweep removes the row exactly when the window closes, so
+there is no separate window check to get wrong). The §5.5 audit row commits
+in the SAME transaction as the un-delete (the DELETE rule — a failed audit
+write rolls the restore back), and the restore is an UPDATE on the app's own
+row, which the §5.5 append-only triggers do not fence (they fence only
+`audit_log`).
+
+Semantics:
+
+- the doc_id, collection, filename, mime, size, sha256, subject and
+  `created_at` are untouched — restore re-serves the SAME document (the
+  strong ETag `"<sha256>"` is unchanged, so cached byte responses stay
+  coherent);
+- a RE-delete after a restore anchors a FRESH grace window on the new
+  `deleted_at` — a restored document is never immediately GC-eligible;
+- GC-race semantics (pinned and tested): a restore racing a sweep that has
+  listed but NOT yet collected the tombstone WINS (the sweep's per-document
+  collect predicate re-checks `deleted_at IS NOT NULL` in its own
+  transaction and becomes a no-op; the purge phase re-derives its protected
+  set from a fresh manifest anti-join the restored row now guards); a
+  restore arriving after the candidate was COLLECTED answers the uniform
+  404 — nothing resurrects a collected document;
+- unknown, foreign-app, LIVE (nothing to restore — including the second of
+  two racing restores), and GC-collected documents all answer the uniform
+  404 (§1.3 — byte-identical, no existence leak);
+- the §5.7 per-IP documents bucket gates the route (§6 rate-limit table,
+  "Per-IP · documents");
+- a restore can bring live usage back above the app's aggregate quota (the
+  soft delete freed the headroom while the tombstone stood; §2.3 pins quota
+  enforcement at authorize and PUT completion only — restore is not a new
+  write, so it is not a third enforcement point; uploads stop with 413
+  until the app is under again).
+
+Response `200`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | The restored doc_id |
+| `restored_at` | integer | Unix seconds of the restore |
+
+Errors: 401, uniform 404 (unknown/foreign/live/collected), 429.
+
+```sh
+curl -X POST '<BASE_URL>/v1/documents/<DOC_ID>/restore' -H 'Authorization: Bearer <APP_TOKEN>'
 ```
 
 ---
@@ -563,6 +622,87 @@ through the public vhost. Counters: `dokumenq_requests_total{surface}`,
 `dokumenq_audit_rows`, `dokumenq_quota_reservations`,
 `dokumenq_snapshot_age_seconds` (absent until the first §5.6 snapshot exists).
 
+### 5.8 `POST /v1/internal/admin/apps/{app_id}/rotate` — rotate an app secret
+
+Same gate shape as registration (loopback peer first — non-loopback answers
+the bare empty route-miss 404, token never compared — then the admin bearer
+token). Mints a fresh 256-bit base64url secret, REPLACES the stored hash,
+and returns the plaintext exactly once (registration semantics, §2.3).
+
+**Old-secret invalidation is IMMEDIATE** — there is no overlap window.
+DESIGN.md §2.3 sanctions exactly this ("rotation = issue new credential,
+revoke old"); the §5.12/§6 sketch of a `secret_prev_hash` grace window is
+NOT implemented (the shipped schema has no such column — see [Design
+deltas](#9-design-deltas)). Outstanding signed URLs are unaffected by the
+rotation (they are signed against the node's signing key, not the app
+secret) and still die on their own TTL / at revocation.
+
+Revocation composes honestly: a revoked app's secret can be rotated (the row
+is the credential of record), but the app stays revoked — the new secret
+does not resurrect authentication.
+
+Response `200` — the policy view (the list row shape, §5.4) plus the
+one-time secret:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `app_id` | string | |
+| `secret` | string | The NEW bearer secret — shown once, never again |
+| `rotated_at` | integer | Unix seconds of the rotation |
+| `allowed_origins` / `data_class` / `quota_bytes` / `quota_objects` / `max_upload_bytes` / `gc_grace_days` / `created_at` / `revoked_at` | — | The stored policy (never secret material) |
+
+Errors: typed 404 (`not_found`, message `app not found`) for an unknown app
+— the same byte-identical body revoke answers — 401.
+
+```sh
+curl -X POST 'http://127.0.0.1:8081/v1/internal/admin/apps/<APP_ID>/rotate' \
+  -H 'Authorization: Bearer <ADMIN_TOKEN>'
+```
+
+### 5.9 `PATCH /v1/internal/admin/apps/{app_id}` — update an app's policy
+
+The policy surface behind the premium lever (§6 PATCH, #384/#377): updates a
+registered app's quotas, per-object cap override, grace window, §2.6 CORS
+allowlist, and §5.4 data class on the admin listener. Validation runs the
+SAME code paths registration runs — every field a PATCH validates must
+accept or reject exactly as registration would (no drift; the test suite
+pins the parity field-for-field). Audited (`admin.app.updated`); an unknown
+app answers revoke's typed 404.
+
+The body is TRI-STATE — omitted, `null`, and a value mean three things:
+
+| Body shape | Meaning |
+|---|---|
+| field omitted | Leave the stored policy untouched |
+| field `null` | Clear: unlimited quota / the global grace window / an empty allowlist (server-side only) / `general` |
+| field with a value | Validate against the registration rules and set |
+
+Request fields (same vocabulary as [registration](#53-post-v1internaladminapps--register-an-app)):
+`allowed_origins`, `data_class`, `quota_bytes`, `quota_objects`,
+`max_upload_bytes` (clamped to the §7.3 ceiling), `gc_grace_days` (`0`
+allowed per app — the vault's hard-delete contract; negative is a 400). An
+empty body (`{}`) is a legal no-op that reads the policy back.
+
+The §5.4 at-rest gate applies to PATCH exactly as to registration:
+`data_class: "identity"` without the host attestation is a fail-closed 503
+BEFORE the row changes, with its audited reject row.
+
+Response `200` — the §6 policy view, the list row shape, never secret
+material: `app_id`, `allowed_origins`, `data_class`, `quota_bytes`,
+`quota_objects`, `max_upload_bytes`, `gc_grace_days`, `created_at`,
+`revoked_at`. Errors: typed 404 (unknown app), 400 (validation, message
+identical to registration's), 503 (identity without attestation), 401.
+
+Wrong method: non-loopback answers the bare empty 404, loopback answers
+`405` + `Allow: PATCH` (the internal-route method-gate shape, §1.3).
+
+```sh
+curl -X PATCH 'http://127.0.0.1:8081/v1/internal/admin/apps/<APP_ID>' \
+  -H 'Authorization: Bearer <ADMIN_TOKEN>' \
+  -H 'Content-Type: application/json' \
+  -d '{"quota_bytes": 1073741824, "gc_grace_days": 0}'
+```
+
 ---
 
 ## 6. Rate limits (§5.7)
@@ -691,6 +831,17 @@ deltas:
    declarations are a 415 before the body is read.
 8. **No node targeting** (§2.4/§4.1): M1 is single-node; `POST /v1/authorize`
    always mints for the serving node (no owner-redirect hop).
+9. **Secret rotation is immediate** (§5.8): the DESIGN.md §5.12/§6 sketch
+   moves the old hash to a `secret_prev_hash` column for an overlap window
+   (24 h default); the shipped schema has no such column, so rotation
+   replaces the hash atomically and the old secret stops authenticating
+   instantly — the semantics §2.3 itself pins ("rotation = issue new
+   credential, revoke old"), mirroring revoke. An overlap window, if ever
+   wanted, is migration 0010 plus this page.
+10. **PATCH surface fields** (§5.9 vs §6 "Quotas / origins / CIDRs / data
+    class"): the `authorize_cidrs` server-side caller allowlist (A2) has no
+    schema column, so the shipped PATCH covers quotas / per-object cap /
+    grace window / origins / data class only; CIDRs stay on the §10 list.
 
 ---
 
@@ -700,13 +851,9 @@ deltas:
   an interface stub (`dokumenq::archive`, no credentials); snapshots stay
   local under `{data_root}/snapshots/` until the ops slice provisions the
   target. The hourly snapshot mechanism itself is live.
-- **Restore API** — the §9 Q6 30-day grace is operational only; no un-delete
-  endpoint exists before GC collects the row.
-- **Admin PATCH surface** (§6) — quotas/origins/CIDRs are fixed at
-  registration; updates need a re-register or an M2 endpoint.
-- **Secret rotation endpoint** (§6 `rotate`) — the previous-epoch key is
-  accepted for verification (§5.12), but the app-secret rotation endpoint is
-  not wired.
+- **`authorize_cidrs` policy field** (§6 PATCH/A2) — the server-side caller
+  allowlist has no schema column; [§5.9](#59-patch-v1internaladminappsapp_id--update-an-apps-policy)
+  ships without it.
 - **Read grants** — removed from v1 by amendment 1 (§3.2); the table remains
   as schema residue for now.
 - **Cluster view** — `GET /v1/internal/cluster` registry/ring introspection
