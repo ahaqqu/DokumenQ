@@ -308,6 +308,12 @@ pub enum ReserveOutcome {
     /// The app carries no aggregate quota — nothing to reserve, and the
     /// commit-time re-check is a no-op for this app.
     Unlimited,
+    /// The requesting app already holds a document row for this doc_id
+    /// (issue #23, OQ-3(i) own-key exclusion at reserve time): the byte path
+    /// is create-only, so no new bytes can ever land — the replay guard
+    /// answers the reconcile 409 (§3.3 step 5) and no lease is taken. A
+    /// retried upload must not pay its own size twice.
+    DocumentExists,
     /// The declared bytes would push the app past `quota_bytes`.
     BytesExceeded { limit: i64 },
     /// One more object would push the app past `quota_objects`.
@@ -409,6 +415,27 @@ impl Store {
     /// is configured (`Unlimited` apps write no rows); the commit-time
     /// re-check in [`Store::record_upload`] stays the authoritative
     /// enforcement either way.
+    ///
+    /// Two OQ-3(i) own-key rules (issue #23) extend the §2.3 A7 pattern to
+    /// client-chosen doc_ids:
+    ///
+    /// - **Own-document exclusion at reserve time** — when the requesting
+    ///   app already holds a `documents` row for this doc_id (live or
+    ///   soft-deleted), the outcome is [`ReserveOutcome::DocumentExists`]:
+    ///   no lease is taken and no headroom is demanded, because the byte
+    ///   path is create-only and the replay guard will answer the reconcile
+    ///   409. The exclusion is app-scoped: a FOREIGN app's row stays
+    ///   indistinguishable from a fresh key here, so a quota-exhausted app
+    ///   cannot distinguish "fresh" from "taken elsewhere" at authorize
+    ///   time (§2.3 — the existence signal stays at the byte path's 409).
+    /// - **Own-lease renewal** — the insert is an upsert on `doc_id` (the
+    ///   PK), so re-authorizing an intent whose earlier attempt left a live
+    ///   lease RENEWS that lease (the headroom check above excludes the
+    ///   doc's own reservation, `reserved_*_conn`) instead of double-
+    ///   reserving or hitting the PK as a 500. The lease is advisory until
+    ///   the commit-time re-check; a pathological cross-app same-id race
+    ///   simply re-points the single lease row, and the authoritative
+    ///   enforcement never depended on it.
     pub async fn reserve_quota(
         &self,
         app_id: &str,
@@ -437,6 +464,13 @@ impl Store {
         if quota_bytes.is_none() && quota_objects.is_none() {
             return Ok(ReserveOutcome::Unlimited);
         }
+        // OQ-3(i) own-document exclusion (issue #23): the app's own row for
+        // this key — live or soft-deleted (the replay guard covers both,
+        // doc_ids are taken forever) — means no bytes can land; skip the
+        // reserve entirely instead of demanding the size a second time.
+        if Self::app_document_exists_conn(conn, app_id, doc_id).await? {
+            return Ok(ReserveOutcome::DocumentExists);
+        }
         if let Some(limit) = quota_bytes {
             let live = Self::live_bytes_conn(conn, app_id).await?;
             let reserved = Self::reserved_bytes_conn(conn, app_id, doc_id, now).await?;
@@ -451,9 +485,17 @@ impl Store {
                 return Ok(ReserveOutcome::ObjectsExceeded { limit });
             }
         }
+        // The upsert is the own-lease renewal (issue #23): the doc's own
+        // reservation row is replaced, never duplicated and never a PK
+        // violation on a re-authorized doc_id.
         sqlx::query(
             "INSERT INTO quota_reservations (doc_id, app_id, bytes, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(doc_id) DO UPDATE SET
+                app_id = excluded.app_id,
+                bytes = excluded.bytes,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at",
         )
         .bind(doc_id)
         .bind(app_id)
@@ -463,6 +505,26 @@ impl Store {
         .execute(&mut *conn)
         .await?;
         Ok(ReserveOutcome::Reserved)
+    }
+
+    /// Whether the app itself already holds a `documents` row for this
+    /// doc_id — live OR soft-deleted (the replay guard reserves the id
+    /// forever, R2-A1). Scoped by `app_id` so a foreign app's row is
+    /// indistinguishable from a fresh key (§2.3 no-existence-leak rule);
+    /// the OQ-3(i) reserve-skip's predicate (issue #23).
+    async fn app_document_exists_conn(
+        conn: &mut sqlx::SqliteConnection,
+        app_id: &str,
+        doc_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(
+            sqlx::query("SELECT 1 FROM documents WHERE id = ?1 AND app_id = ?2")
+                .bind(doc_id)
+                .bind(app_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .is_some(),
+        )
     }
 
     /// Releases one reservation (§2.3 settle's sibling): called when an
@@ -724,22 +786,33 @@ impl Store {
         .await?)
     }
 
-    /// Whether any document — live *or* soft-deleted — already uses this
-    /// doc_id, regardless of app (doc_id is the global primary key, so the
-    /// predicate mirrors the PK exactly: soft-deleted rows keep the id
-    /// reserved; R2-A1). Guards the signed-PUT path against replayed URLs:
-    /// a second upload for the same id must be rejected, never silently
-    /// overwrite the first (§2.4 mints fresh ULIDs per authorize, so a
-    /// duplicate is a replay). The check is advisory — the authoritative
-    /// enforcement is the PK, mapped by [`Store::record_upload`] to
-    /// [`StoreError::DuplicateDocument`] for the concurrent interleaving
-    /// this pre-check cannot close.
-    pub async fn document_id_taken(&self, doc_id: &str) -> Result<bool, StoreError> {
-        Ok(sqlx::query("SELECT 1 FROM documents WHERE id = ?1")
-            .bind(doc_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .is_some())
+    /// The row behind a replay-guard hit (issue #23, OQ-3(i)): the full
+    /// §3.2 record for a doc_id, ANY app, ANY state — live or soft-deleted
+    /// (doc_id is the global primary key, so the predicate mirrors the PK
+    /// exactly: soft-deleted rows keep the id reserved, R2-A1; this method
+    /// is the one replay-guard lookup since M1.x, retiring the boolean
+    /// `document_id_taken` twin, M1X-B1). The CALLER decides what may be
+    /// disclosed: the signed-PUT 409 carries the row's digest payload only
+    /// when `app_id` equals the signing app, so a foreign replay answers
+    /// the same bare conflict as before (§2.3 — the payload never crosses
+    /// apps; the create-only status distinction is the spec's accepted
+    /// minimum signal, OFFLINE-SYNC.md §0 (c)). The check is advisory —
+    /// the authoritative enforcement is the PK, mapped by
+    /// [`Store::record_upload`] to [`StoreError::DuplicateDocument`] for
+    /// the concurrent interleaving this pre-check cannot close.
+    pub async fn find_document_any_state(
+        &self,
+        doc_id: &str,
+    ) -> Result<Option<DocumentRecord>, StoreError> {
+        Ok(sqlx::query_as::<_, DocumentRecord>(
+            "SELECT id, app_id, collection, owner_subject, subject_kind, filename, mime, size,
+                    sha256, home_node, created_at
+             FROM documents
+             WHERE id = ?1",
+        )
+        .bind(doc_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     /// App-scoped lookup of a live document with full §3.2 metadata for the
@@ -1131,12 +1204,13 @@ impl Store {
     ///
     /// The `documents.id` primary key is the authoritative replay guard
     /// (R2-A1): two concurrent uploads of the same doc_id can both pass the
-    /// advisory [`Store::document_id_taken`] pre-check, so the PK violation
-    /// of the loser is mapped to [`StoreError::DuplicateDocument`] — the
-    /// caller turns it into the typed conflict (409) with its own audit row,
-    /// never a 500. Any other unique violation is impossible here: the
-    /// `documents` insert runs first and the remaining tables carry no
-    /// unique constraint the two inserts could collide on.
+    /// advisory pre-check ([`Store::find_document_any_state`], the
+    /// issue-#23 payload-aware form of the retired boolean guard), so the
+    /// PK violation of the loser is mapped to [`StoreError::DuplicateDocument`]
+    /// — the caller turns it into the typed conflict (409) with its own
+    /// audit row, never a 500. Any other unique violation is impossible
+    /// here: the `documents` insert runs first and the remaining tables
+    /// carry no unique constraint the two inserts could collide on.
     pub async fn record_upload(
         &self,
         doc: NewDocument<'_>,

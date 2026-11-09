@@ -212,7 +212,7 @@ Requires a valid `m=put` signature minted for this doc_id. Enforcement order
 | 2 | Signature gate | uniform 404 |
 | 3 | Per-subject upload bucket (§5.7) | 429 |
 | 4 | Disk watermark (§7.3: a full disk is a clean 503 with its audit row) | 503 |
-| 5 | Replay guard — any live **or soft-deleted** row with this doc_id | 409 |
+| 5 | Replay guard — any live **or soft-deleted** row with this doc_id (create-only: never an overwrite) | 409 — same-app replays carry `error.existing` (below) |
 | 6 | Signed descriptor present (`z` + `t` — mint refuses PUT URLs without one) | uniform 404 |
 | 7 | Content-Length pre-check vs the per-object cap (before the body is read) | 413 |
 | 8 | `Content-Length` == the signed `z` (the descriptor cannot be widened) | 415 |
@@ -251,6 +251,28 @@ curl -X PUT '<BASE_URL>/v1/o/<DOC_ID>?m=put&e=1700000000&a=app_x&u=<subject_tag>
   --data-binary @report.pdf
 ```
 
+Response `409` (`document_exists`, step 5): the byte path is create-only, so
+a retried PUT that lost its `201` reconciles from the EXISTING object instead
+of overwriting it (OQ-3(i) of `docs/OFFLINE-SYNC.md`). When the existing row
+belongs to the signing app, the envelope carries `error.existing` — the same
+fields the `201` body returns, sourced from `documents` (the authoritative
+manifest row, §3.2):
+
+```json
+{ "error": { "code": "document_exists", "message": "document already exists",
+             "existing": { "doc_id": "…", "size": 4, "sha256": "…", "mime": "…" } } }
+```
+
+Client semantics: compare `existing.sha256` with the retry's own digest —
+**match = already-synced** (treat the item as committed), **mismatch =
+permanent conflict** (same key, different bytes are never overwritten). A row
+belonging to a DIFFERENT app answers the bare envelope — no `existing`: the
+payload never crosses apps (§2.3), and the create-only status distinction
+(bare 409 vs 201) remains the spec's accepted minimum signal for a key a
+client already knows (OFFLINE-SYNC.md §0 (c) sanctions exactly this shape;
+the keyspace is 2^122, so it is not enumerable). The guard covers
+soft-deleted rows too (doc_ids are taken forever).
+
 ---
 
 ## 4. App-token endpoints
@@ -272,7 +294,7 @@ Request body:
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `method` | `"get"` \| `"put"` | yes | |
-| `doc_id` | string | for `get` | Must be a live document of this app, else 404 |
+| `doc_id` | string | `get`: required · `put`: optional | `get`: a live document of this app, else 404. `put` (OQ-3(i), issue #23): when present, a 26-char Crockford-base32 ULID (canonicalized to **uppercase**) or 36-char RFC 4122 UUID (canonicalized to **lowercase**); anything else is a 400 `bad_request` — never a 404, never silently replaced — and the descriptor is minted for the canonical key, so a retried upload re-derives the same document and reconciles through the §3.3 409 payload. When this app already holds the key (live or soft-deleted) the authorize succeeds **lease-free** — no quota reserve is taken (§2.3 A7 own-key exclusion). Absent: a fresh ULID, unchanged |
 | `size` | integer | for `put` | Must be ≤ the app's per-object cap, else 413; also **reserved** against the app's aggregate quota (§2.3 A7 — 413 `quota exceeded` when the lease does not fit); SIGNED as `z=` |
 | `mime` | string | for `put` | Must be on the §5.3 allowlist (aliases normalize); SIGNED as `t=` |
 | `collection` | string | no | Opaque label (§2.3); non-empty, ≤ 128 bytes, no `\|`, no control chars |
@@ -287,7 +309,7 @@ Response `200`:
 | Field | Type | Meaning |
 |---|---|---|
 | `url` | string | The signed URL (§1.2), ready for the browser |
-| `doc_id` | string | Existing id (`get`) or the freshly minted ULID (`put`) |
+| `doc_id` | string | Existing id (`get`); the client-supplied key in its canonical case (ULID uppercase, UUID lowercase) or the freshly minted key (`put`) |
 | `expires_at` | integer | Unix seconds |
 | `node` | string | This node's id |
 
@@ -583,7 +605,7 @@ contract, `message` is human-only:
 | 404 | `not_found` | Uniform not-found (§1.3): byte-identical body for every gated rejection and every route miss under `/v1/documents` and `/v1/o` |
 | 404 | — | Bare route-miss / non-loopback internal probe: empty body, no `Allow` header (never references document state) |
 | 405 | — | Wrong method: `Allow` header on loopback internal-admin probes; axum defaults elsewhere; the byte/documents families answer the headerless uniform 404 instead (§1.3) |
-| 409 | `document_exists` | Signed-PUT replay / duplicate doc_id |
+| 409 | `document_exists` | Signed-PUT replay / duplicate doc_id — same-app replays add `error.existing` `{doc_id, size, sha256, mime}` (§3.3); foreign-app replays answer the bare envelope (§2.3) |
 | 413 | `payload_too_large` | Over-cap upload (`size exceeds the upload cap`) or aggregate quota (§2.3 A7, `quota exceeded`) |
 | 415 | `unsupported_media_type` | Unlisted declaration, sniff mismatch, or signed-`z` length mismatch |
 | 429 | `rate_limited` | Rate limit exceeded — always with `Retry-After` |

@@ -3,6 +3,15 @@
 //! validate intent → mint → **reserve quota** (§2.3 A7, PUT intents) →
 //! audit the mint fail-closed. Extracted from `http.rs` (the B1 split) as
 //! its own HTTP subdomain in the byte_endpoints precedent.
+//!
+//! OQ-3(i) (issue #23): a `put` intent MAY bind the key the client already
+//! chose (the offline queue's enqueue-time id) — validated against the
+//! [`crate::canonical::normalize_client_doc_id`] grammar and minted for
+//! THAT key; absent, a fresh ULID is minted as before (§4.1). A key the
+//! app already holds reserves no quota — see
+//! [`crate::manifest::ReserveOutcome::DocumentExists`]; the byte path stays
+//! create-only and the replay guard's digest payload (§3.3 step 5) is what
+//! reconciles a retry.
 
 use std::sync::Arc;
 
@@ -16,7 +25,7 @@ use serde_json::json;
 
 use crate::app_auth::{AppAction, AppIdentity};
 use crate::audit::{audit, audit_best_effort};
-use crate::canonical::{normalize_subject_field, valid_canonical_field};
+use crate::canonical::{normalize_client_doc_id, normalize_subject_field, valid_canonical_field};
 use crate::error::ApiError;
 use crate::http::AppState;
 use crate::manifest::AppCredential;
@@ -222,8 +231,27 @@ async fn authorize_intent(
 
     let doc_id = match req.method {
         Method::Put => {
-            // doc_id is a fresh ULID minted at authorize time (§4.1).
-            util::new_ulid()
+            // §4.1 / OQ-3(i) of the offline sync spec (issue #23): a put
+            // intent MAY bind the key the client already chose — the
+            // offline queue's enqueue-time UUID — so a retried upload
+            // re-derives the SAME document instead of minting a duplicate
+            // (the byte path stays create-only: an existing key reconciles
+            // through the 409 digest payload, §3.3 step 5). Absent, the id
+            // is a fresh ULID minted at authorize time (§4.1, unchanged).
+            // A malformed key is a typed 400 — never a 404, never silently
+            // replaced. No app-ownership check happens here: a key held by
+            // ANOTHER app must stay indistinguishable from a fresh one at
+            // authorize time (§2.3) — the existence signal lives at the
+            // byte path's 409.
+            match req.doc_id.as_deref() {
+                Some(raw) => normalize_client_doc_id(raw).ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "doc_id must be a 26-character Crockford ULID or a 36-character UUID"
+                            .into(),
+                    )
+                })?,
+                None => util::new_ulid(),
+            }
         }
         Method::Get => {
             let doc_id = req
@@ -285,6 +313,13 @@ async fn authorize_intent(
         {
             crate::manifest::ReserveOutcome::Reserved
             | crate::manifest::ReserveOutcome::Unlimited => {}
+            // OQ-3(i) own-document exclusion (issue #23): the app already
+            // holds this doc_id, so the replay guard will answer the
+            // reconcile 409 and no lease is taken — a retried upload must
+            // not pay its own size twice. The exclusion is app-scoped at
+            // the store, so a foreign-held key still reserves (and 413s)
+            // exactly like a fresh one.
+            crate::manifest::ReserveOutcome::DocumentExists => {}
             // A9: quota rejections are the uniform 413 — same envelope the
             // per-object cap answers.
             crate::manifest::ReserveOutcome::BytesExceeded { .. }

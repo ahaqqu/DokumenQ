@@ -346,8 +346,9 @@ impl Signer {
         s.into_bytes()
     }
 
-    /// Mints a signed URL. `doc_id` is app-supplied for GETs and a fresh
-    /// ULID for PUTs (minted at authorize time, §4.1). Fails closed on
+    /// Mints a signed URL. `doc_id` is app-supplied (a GET target, or the
+    /// client-bound key of a PUT intent — issue #23 OQ-3(i)) or a fresh
+    /// ULID minted at authorize time (§4.1). Fails closed on
     /// fields that could not survive a parse round trip (see
     /// [`crate::canonical::validate_canonical_field`]); `subject` needs no
     /// such check — it enters the canonical string only as the HMAC-derived

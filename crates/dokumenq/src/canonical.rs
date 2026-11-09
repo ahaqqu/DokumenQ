@@ -53,6 +53,52 @@ pub fn valid_canonical_field(value: &str) -> bool {
     validate_canonical_field(value).is_ok()
 }
 
+/// The Crockford base32 alphabet (RFC 4648 base32 minus `I`, `L`, `O`, `U`)
+/// — the ULID shape's exact vocabulary. Canonical ULIDs are uppercase (what
+/// `crate::util::new_ulid` emits); Crockford's transcription aliases
+/// (`i`→1, `l`→1, `o`→0) are deliberately NOT accepted — a near-miss key is
+/// a client bug that must fail fast, not a key silently rebinding.
+const CROCKFORD_BASE32: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// The client-supplied document key grammar (issue #23, OQ-3(i) of
+/// docs/OFFLINE-SYNC.md): a `put` intent may bind the key the client already
+/// chose (the offline queue's enqueue-time id), so a retried upload
+/// re-derives the SAME document instead of minting a duplicate. Exactly one
+/// explicit shape is accepted — a 26-character Crockford-base32 ULID or a
+/// 36-character RFC 4122 hyphenated UUID (any version nibble; the form is
+/// the contract, not the generator) — and the accepted value is returned
+/// case-canonicalized (ULID → uppercase, UUID → lowercase) so the same key
+/// spelled in another case re-derives the same document rather than a
+/// case-variant duplicate. Anything else — empty, separator- or
+/// control-bearing, overlong, near-miss lengths, foreign alphabets — is
+/// `None`, which the authorize handler maps onto a typed 400 (never a 404,
+/// never silently replaced).
+///
+/// The canonical-field invariant (the module policy above) is implied by the
+/// two shapes: 26/36 bytes are well under [`CANONICAL_FIELD_MAX`], and
+/// neither alphabet contains `|` or control characters — the value is safe
+/// for the §2.4 canonical string by construction.
+pub fn normalize_client_doc_id(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    if bytes.len() == 26 {
+        let upper = value.to_ascii_uppercase();
+        return upper
+            .bytes()
+            .all(|c| CROCKFORD_BASE32.contains(&c))
+            .then_some(upper);
+    }
+    if bytes.len() == 36 {
+        let hyphens = [8usize, 13, 18, 23];
+        let shaped = hyphens.iter().all(|&i| bytes[i] == b'-')
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(i, &c)| hyphens.contains(&i) || c.is_ascii_hexdigit());
+        return shaped.then_some(value.to_ascii_lowercase());
+    }
+    None
+}
+
 /// Declared digest field (§6 upload descriptor): exactly 64 hex chars,
 /// normalized to lowercase so mint and parse build the same canonical string.
 pub fn normalize_sha256_field(value: &str) -> Option<String> {
@@ -150,6 +196,68 @@ mod tests {
         // Control characters are client errors, not stored noise.
         assert_eq!(normalize_subject_field("bad\nsubject"), None);
         assert_eq!(normalize_subject_field("bad\u{7f}subject"), None);
+    }
+
+    /// The client-supplied put key is exactly a 26-char Crockford ULID or a
+    /// 36-char RFC 4122 UUID, case-canonicalized (issue #23, OQ-3(i)) —
+    /// anything else is a typed 400 at the handler, never a silently
+    /// replaced key.
+    #[test]
+    fn normalize_client_doc_id_demands_ulid_or_uuid_shape() {
+        // A server-minted ULID round-trips (uppercase canonical form).
+        let ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string();
+        assert_eq!(normalize_client_doc_id(&ulid), Some(ulid.clone()));
+        // Lowercase ULIDs canonicalize to the same key.
+        assert_eq!(
+            normalize_client_doc_id(&ulid.to_ascii_lowercase()),
+            Some(ulid)
+        );
+        // UUIDs (any version nibble) canonicalize to lowercase.
+        assert_eq!(
+            normalize_client_doc_id("6F9619FF-8B86-D011-B42D-00C04FC964FF"),
+            Some("6f9619ff-8b86-d011-b42d-00c04fc964ff".to_string())
+        );
+        assert_eq!(
+            normalize_client_doc_id("550e8400-e29b-41d4-a716-446655440000"),
+            Some("550e8400-e29b-41d4-a716-446655440000".to_string())
+        );
+
+        // Near-miss lengths are not silently accepted.
+        assert_eq!(normalize_client_doc_id(&"0".repeat(25)), None);
+        assert_eq!(normalize_client_doc_id(&"0".repeat(27)), None);
+        assert_eq!(normalize_client_doc_id(&"a".repeat(35)), None);
+        assert_eq!(normalize_client_doc_id(&"a".repeat(37)), None);
+        // Crockford excludes I, L, O, U — no transcription aliases.
+        assert_eq!(normalize_client_doc_id(&format!("{:0<25}I", "0")), None);
+        assert_eq!(normalize_client_doc_id(&format!("{:0<25}L", "0")), None);
+        assert_eq!(normalize_client_doc_id(&format!("{:0<25}O", "0")), None);
+        assert_eq!(normalize_client_doc_id(&format!("{:0<25}U", "0")), None);
+        // UUID shape demands the hyphens and hex digits exactly.
+        assert_eq!(
+            normalize_client_doc_id("550e8400e29b41d4a716446655440000"),
+            None
+        );
+        assert_eq!(
+            normalize_client_doc_id("550e8400-e29b-41d4-a716-44665544000g"),
+            None
+        );
+        assert_eq!(
+            normalize_client_doc_id("550e8400-e29b-41d4-a7164-46655440000"),
+            None
+        );
+        // Free text that passes the canonical-field policy still fails the
+        // key shape (issue #23: the grammar is one explicit shape).
+        assert_eq!(normalize_client_doc_id("hello-world"), None);
+        assert_eq!(normalize_client_doc_id(""), None);
+        assert_eq!(normalize_client_doc_id("do|c"), None);
+        assert_eq!(normalize_client_doc_id("do\nc"), None);
+        assert_eq!(normalize_client_doc_id(&"a".repeat(129)), None);
+        // The implied canonical invariant: every accepted value would pass
+        // validate_canonical_field (safe for the §2.4 canonical string).
+        assert_eq!(
+            validate_canonical_field("550e8400-e29b-41d4-a716-446655440000"),
+            Ok(())
+        );
     }
 
     /// Digest fields are exactly 64 hex chars, lowercased so the canonical

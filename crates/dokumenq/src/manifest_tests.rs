@@ -300,8 +300,20 @@ async fn record_upload_commits_documents_refs_and_audit_atomically() {
             .unwrap()
             .get("collection");
     assert_eq!(collection, None);
-    assert!(store.document_id_taken("doc1").await.unwrap());
-    assert!(!store.document_id_taken("doc2").await.unwrap());
+    assert!(
+        store
+            .find_document_any_state("doc1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .find_document_any_state("doc2")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// R2-A1: the documents PK is the authoritative replay guard — a second
@@ -377,7 +389,11 @@ async fn record_upload_maps_a_pk_collision_to_a_typed_duplicate() {
         .await
         .unwrap();
     assert!(
-        store.document_id_taken("doc1").await.unwrap(),
+        store
+            .find_document_any_state("doc1")
+            .await
+            .unwrap()
+            .is_some(),
         "soft-deleted ids remain taken (R2-A1)"
     );
 }
@@ -789,7 +805,11 @@ async fn soft_delete_hides_document_keeps_refs_and_audits() {
         .get("n");
     assert_eq!(refs, 1, "object_refs rows survive soft delete (§3.2)");
     assert!(
-        store.document_id_taken("doc1").await.unwrap(),
+        store
+            .find_document_any_state("doc1")
+            .await
+            .unwrap()
+            .is_some(),
         "id stays taken (R2-A1)"
     );
 

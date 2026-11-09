@@ -337,7 +337,8 @@ for a read nor authenticate an app on a peer's behalf. Amendment 1 makes the rol
 - Registry = config file (JSON) with `node_id`, `role` (`control` | `data`), `base_url` (the
   node's own public hostname), `weight`, `state`. Deployed via the vps repo; no discovery,
   no gossip — the owner edits a file.
-- **New writes**: `doc_id` (ULID, minted at authorize time) → consistent-hash ring over the
+- **New writes**: `doc_id` (app-supplied ULID/UUID — issue #23 OQ-3(i) — or
+  minted at authorize time) → consistent-hash ring over the
   data nodes → target. The ring only decides *placement for new objects*; it is never
   consulted to find an existing one.
 - **Reads**: `documents.home_node` is the source of truth; the control plane mints for that
@@ -889,3 +890,4 @@ against; they are modest on purpose for a single-node, single-disk service.
 |---|---|---|
 | 0 | 2026-11-03 | Initial design (PR #1) |
 | 1 | 2026-11-04 | Review amendment: §2.4 signed descriptor + `kid`; §2.5 client identity, listeners, nginx contract; §2.6 browser transfer (CORS/Range/ETag); §3.2 roles, quota reservations, audit triggers, grants removed; §3.3 crash consistency + GC; §4 control plane; §5.4/5.5/5.6/5.9 hardening; §5.10–5.12; §6 API + error/retry semantics; §7.1–7.5 deployment and monitoring; §8 milestone deltas; §9.1 decisions; §10 threat model; §11 service levels |
+| 2 | 2026-11-07 | OQ-3(i) (issue #23): §4.1 `doc_id` is app-supplied or minted; the create-only §6 `409 document_exists` now carries the existing object's `{doc_id, size, sha256, mime}` payload (same app only — no cross-app oracle); §2.3 quota gains the own-key rules at authorize (existing keys reserve nothing, stale own leases renew) |
