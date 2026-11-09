@@ -1,6 +1,8 @@
 // §5.2 state machine, §5.5 scheduling/backoff/cap, §5.6 quota blocked state,
 // §7.2 identity fail-closed + suspend/resume. §5.3 status classification rows
-// live in upload.test.ts; retention in queue.test.ts.
+// live in upload.test.ts; retention in queue.test.ts. The E1-A1 ownership
+// guard (clear/discard during an in-flight attempt) and E1-B1 attempt
+// exemption for blocked outcomes are pinned in the final describe blocks.
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -479,6 +481,109 @@ describe('crash recovery (§5.2 mid-flight reset)', () => {
     expect((await queue2.items())[0]!.state).toBe('done');
     expect(t.authorizer.calls).toHaveLength(1);
     expect(view.id).toBe(raw.id);
+  });
+});
+
+describe('E1-A1 — abandonment during in-flight attempts (ownership guard)', () => {
+  /** A PUT that hangs until the test releases it. */
+  function hangingPut() {
+    const state: { resolve?: (r: Response) => void; reject?: (e: unknown) => void; input?: URL; init?: RequestInit } = {};
+    const handler = (input: URL, init: RequestInit): Promise<Response> =>
+      new Promise<Response>((resolve, reject) => {
+        state.resolve = resolve;
+        state.reject = reject;
+        state.input = input;
+        state.init = init;
+      });
+    return { state, handler };
+  }
+
+  it('clear() during a hanging PUT → the committed outcome never resurrects the record', async () => {
+    const put = hangingPut();
+    const t = await testQueue({ fetchHandler: put.handler });
+    await enqueueDoc(t); // drain reaches the hanging PUT
+    expect((await t.queue.items())[0]!.state).toBe('uploading'); // attempt in flight
+
+    await t.queue.clear(); // logout policy mid-attempt (§7.2)
+    expect((await t.storage.loadAll()).length).toBe(0);
+
+    // the PUT now resolves 201 — the bytes are in DokumenQ, but the engine
+    // no longer represents the item: nothing may be written back or emitted
+    const eventsBeforeResolve = t.events.length;
+    put.state.resolve!(await success201()(put.state.input!, put.state.init!));
+    await settle();
+
+    expect((await t.storage.loadAll()).length).toBe(0); // was: 1 row back, state done
+    expect((await t.queue.items()).length).toBe(0);
+    expect(t.events.length).toBe(eventsBeforeResolve); // nothing surfaced for the orphaned record
+    expect(t.clock.pendingCount()).toBe(0); // no wakeup armed for an orphaned record
+  });
+
+  it('discard() during a hanging PUT → the failure never resurrects record or blob; never re-uploads', async () => {
+    const put = hangingPut();
+    const t = await testQueue({ fetchHandler: put.handler });
+    const view = await enqueueDoc(t); // hanging PUT
+    expect((await t.queue.items())[0]!.state).toBe('uploading');
+
+    expect(await t.queue.discard(view.id)).toBe(true); // §5.2: deletes record + blob
+    expect((await t.storage.loadAll()).length).toBe(0);
+
+    put.state.reject!(new TypeError('fetch failed')); // the attempt now fails
+    await settle();
+
+    // the retryable-network failure must NOT resurrect the discarded item
+    expect((await t.storage.loadAll()).length).toBe(0); // was: failed{retryable} + blob back
+    expect((await t.queue.items()).length).toBe(0);
+    const resurrected = t.events.filter(
+      (e) => e.item.id === view.id && (e.item.state === 'failed' || e.item.state === 'uploaded' || e.item.state === 'done'),
+    );
+    expect(resurrected).toEqual([]); // nothing surfaced for the discarded id
+
+    // and it is never uploaded again: no drainable record, no wakeup
+    const putsBefore = t.fetch.callCount();
+    await t.queue.sync();
+    await settle();
+    expect(t.fetch.callCount()).toBe(putsBefore);
+    expect(t.clock.pendingCount()).toBe(0);
+  });
+});
+
+describe('E1-B1 — blocked outcomes consume no attempt budget', () => {
+  it('repeated manual retries of blocked(identity) keep the blocked reason — never reclassified', async () => {
+    const t = await testQueue({ authorizer: new StubAuthorizer(() => Promise.reject(new IdentityMismatchError('mismatch'))) });
+    const view = await enqueueDoc(t); // attempt 1 → blocked(identity)
+    expect((await t.queue.items())[0]!.failure).toMatchObject({ class: 'blocked', code: 'identity' });
+
+    // 10 rounds > maxAttempts (8): without the exemption this flips to retry-exhausted
+    for (let round = 0; round < 10; round++) {
+      const result = await t.queue.retry(view.id);
+      expect(result.accepted).toBe(true);
+      await settle();
+      const item = (await t.queue.items())[0]!;
+      expect(item.state).toBe('failed');
+      expect(item.failure).toMatchObject({ class: 'blocked', code: 'identity' });
+      expect(item.attempts).toBe(0); // blocked outcomes consume no attempt budget (§5.3)
+    }
+    expect(t.fetch.callCount()).toBe(0); // zero bytes ever moved
+  });
+
+  it('blocked(quota) survives repeated manual retries, then completes when the user frees space', async () => {
+    let succeed = false;
+    const t = await testQueue({
+      fetchHandler: (input, init) => (succeed ? success201()(input, init) : jsonResponse(413, { error: { code: 'payload_too_large', message: 'quota exceeded' } })),
+    });
+    const view = await enqueueDoc(t); // 413 → blocked(quota)
+    for (let round = 0; round < 5; round++) {
+      expect((await t.queue.retry(view.id)).accepted).toBe(true);
+      await settle();
+      const item = (await t.queue.items())[0]!;
+      expect(item.failure).toMatchObject({ class: 'blocked', code: 'quota' });
+      expect(item.attempts).toBe(0);
+    }
+    succeed = true; // the user freed quota → retry → done
+    expect((await t.queue.retry(view.id)).accepted).toBe(true);
+    await settle();
+    expect((await t.queue.items())[0]!.state).toBe('done');
   });
 });
 

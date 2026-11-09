@@ -146,7 +146,10 @@ export class OfflineEngine {
       }
       // Crash recovery: an item stuck mid-flight from a crashed run goes
       // back to queued and re-runs the attempt — safe under OQ-3(i) because
-      // the re-PUT reconciles through the 409 payload (§5.1).
+      // the re-PUT reconciles through the 409 payload (§5.1). The record is
+      // owned (registered) BEFORE any recovery write so the persist()
+      // ownership guard passes (E1-A1).
+      this.records.set(item.id, item);
       if (item.state === 'preparing' || item.state === 'uploading') {
         item.state = 'queued';
         item.failure = null;
@@ -157,7 +160,6 @@ export class OfflineEngine {
         item.failure = { class: 'retryable', code: 'network', message: 'recovered without failure detail' };
         await this.persist(item);
       }
-      this.records.set(item.id, item);
     }
     this.logger.info('queue.loaded', {
       items: this.records.size,
@@ -219,6 +221,9 @@ export class OfflineEngine {
       syncedAt: null,
       protocolVersion: PROTOCOL_VERSION,
     };
+    // Own the record BEFORE the first persist (E1-A1): the ownership guard in
+    // persist() skips any write-back for a record the engine no longer holds.
+    this.records.set(item.id, item);
 
     if (input.file.size > this.config.maxUploadBytes) {
       // §5.6 — oversize fails at enqueue, BEFORE the blob is stored, with the
@@ -231,6 +236,7 @@ export class OfflineEngine {
         message: `file is ${input.file.size} bytes, over config.maxUploadBytes (${this.config.maxUploadBytes})`,
       };
       await this.persist(item);
+      if (!this.owns(item)) return toView(item); // cleared during enqueue — never surfaced
       const view = toView(item); // snapshot BEFORE the detached drain can mutate the record
       this.emitChange({ type: 'enqueue', item: view });
       this.logger.info('item.enqueued', { itemId: item.id, failed: 'oversize' });
@@ -243,6 +249,7 @@ export class OfflineEngine {
     item.blob = input.file;
     item.sha256 = providedSha ?? (await sha256Hex(await input.file.arrayBuffer()));
     await this.persist(item);
+    if (!this.owns(item)) return toView(item); // cleared during hashing — never surfaced
     const view = toView(item); // snapshot BEFORE the detached drain can mutate the record
     this.emitChange({ type: 'enqueue', item: view });
     this.logger.info('item.enqueued', { itemId: item.id, bytes: item.bytes });
@@ -617,6 +624,14 @@ export class OfflineEngine {
     });
 
     if (outcome.kind === 'committed') {
+      // E1-A1 — clear()/discard(id) may have landed while the PUT was in
+      // flight: an abandoned outcome writes nothing back, emits nothing, and
+      // never reaches onCommitted. §5.2 pins discard as "deletes record +
+      // blob"; resurrection would defeat it and re-upload against user intent.
+      if (!this.owns(item)) {
+        this.logger.info('attempt.abandoned-after-commit', { itemId: item.id, via: outcome.via });
+        return;
+      }
       // §5.2 uploading → uploaded: bytes are safely in DokumenQ.
       item.state = 'uploaded';
       item.committedAt = this.clock.now();
@@ -631,11 +646,26 @@ export class OfflineEngine {
       return;
     }
 
+    if (outcome.failure.class === 'blocked') {
+      // E1-B1 — a blocked outcome consumes no attempt budget: §5.3 scopes the
+      // cap to "attempts exhausted" of the automatic retryable drain curve,
+      // and a blocked item is not failing to retry (it is not retryable by
+      // definition). Without this, repeated manual retries of blocked(identity)
+      // / blocked(quota) would reclassify the user-visible reason as
+      // blocked(retry-exhausted) after maxAttempts flips of the same switch.
+      item.attempts -= 1;
+    }
     await this.applyFailure(item, outcome.failure);
   }
 
   /** uploaded → done via onCommitted; rejection/timeout → failed{retryable: commit-failed} with backoff (§5.2). */
   private async deliverCommit(item: QueueItem): Promise<void> {
+    // E1-A1 — a discard/clear between pickNext (or the committed branch) and
+    // this call leaves the item orphaned; deliver nothing.
+    if (!this.owns(item)) {
+      this.logger.info('commit.abandoned', { itemId: item.id });
+      return;
+    }
     const view = toView(item);
     if (this.hooks?.onCommitted === undefined) {
       // No host record to create: the commit is acknowledged trivially.
@@ -683,6 +713,13 @@ export class OfflineEngine {
 
   /** failed{…} + backoff bookkeeping (§5.5): Retry-After wins; else exponential full jitter, capped. */
   private async applyFailure(item: QueueItem, failure: QueueFailure): Promise<void> {
+    // E1-A1 — the record may have been cleared/discarded while the attempt
+    // ran (the drain holds the item reference across awaits): an abandoned
+    // failure must not resurrect it in memory or storage.
+    if (!this.owns(item)) {
+      this.logger.info('attempt.failure-abandoned', { itemId: item.id, code: failure.code });
+      return;
+    }
     item.state = 'failed';
     item.failure = failure;
     const now = this.clock.now();
@@ -710,14 +747,34 @@ export class OfflineEngine {
     });
   }
 
-  /** Write-through persistence. Unknown-version records are NEVER written (§9). */
+  /**
+   * E1-A1 — the engine owns a record only while `records` holds that exact
+   * object. The drain holds item references across awaits, so a clear() or
+   * discard(id) that lands mid-attempt orphans the in-flight record; every
+   * write-back checks this and stands down instead of resurrecting the
+   * deleted record (which would re-upload against user intent, §5.2).
+   */
+  private owns(item: QueueItem): boolean {
+    return this.records.get(item.id) === item;
+  }
+
+  /**
+   * Write-through persistence. Unknown-version records are NEVER written
+   * (§9); records the engine no longer owns are NEVER written back (E1-A1).
+   * Callers must register the item in `records` before the first persist.
+   */
   private async persist(item: QueueItem): Promise<void> {
     if (!mayWriteRecord(item)) {
       // Unreachable: foreign items never enter this.records.
       throw new Error(`refusing to write record ${item.id} with unknown protocolVersion ${item.protocolVersion} (§9)`);
     }
+    if (!this.owns(item)) {
+      // Abandoned mid-attempt (clear()/discard(id) raced the drain): the
+      // deleted record stays deleted — skip the write-back silently.
+      this.logger.debug('persist.skipped-abandoned', { itemId: item.id, state: item.state });
+      return;
+    }
     await this.storage.put(item);
-    this.records.set(item.id, item);
   }
 
   /** Test/diagnostic surface: the suspended reason (host UI), or null. */
