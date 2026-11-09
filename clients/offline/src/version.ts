@@ -41,8 +41,12 @@ export const IDB_DB_NAME = 'dokumenq-offline';
  * - **complete** — it returns a full `QueueItem` (no sparse patch); the
  *   result is persisted verbatim;
  * - **total** — it never throws on a well-formed record of its `from`
- *   version; a record it cannot interpret must be left at `V` for the engine
- *   to refuse (§9: never guess).
+ *   version. A record it cannot interpret must be thrown on: the open then
+ *   fails loudly and the record stays at `V` in storage — never rewritten,
+ *   guessed, or deleted (§9). There is no per-record refuse channel inside
+ *   migration: the only legal non-throwing outcome is a record stamped
+ *   exactly `from + 1` (a step that returns its input unchanged trips that
+ *   stamp check and throws as a registry bug — see [`migrateRecord`]).
  * A step runs ONLY on records stamped at exactly its `from` version — that
  * stamp gate is what makes the chain idempotent.
  */
