@@ -280,6 +280,17 @@ export class OfflineEngine {
         this.logger.warn('item.unknown-version', { itemId: item.id, protocolVersion: item.protocolVersion });
         continue;
       }
+      if (!Number.isInteger(item.protocolVersion)) {
+        // §9 — non-integer protocolVersion (corrupt record, e.g. NaN): it
+        // fails every classifier — not known, not newer (NaN > 1 is false),
+        // and not migratable (NaN < 1 is false, so migrateRecord would
+        // return it unchanged and persist's §9 guard would then reject
+        // EVERY open). Refuse it as foreign: never rewrite, never delete;
+        // blocked overlay only.
+        foreign.set(item.id, item);
+        this.logger.warn('item.corrupt-version', { itemId: item.id, protocolVersion: item.protocolVersion });
+        continue;
+      }
       // §9 (E3) — record OLDER than this engine: migrate stepwise to the
       // current version. A missing step refuses the record (never rewrite,
       // never delete, never guess) with the same blocked overlay.

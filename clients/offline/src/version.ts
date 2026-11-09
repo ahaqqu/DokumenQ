@@ -8,7 +8,9 @@
 //!   rewritten and NEVER deleted. It is surfaced as
 //!   `failed{blocked: unsupported-version}` as an in-memory overlay only —
 //!   the persisted record is untouched so the engine that owns that version
-//!   can still process it (shipped E1).
+//!   can still process it (shipped E1). A non-integer stamp (corrupt record,
+//!   e.g. `NaN`) fails every classifier and is refused the same way (E3
+//!   hardening).
 //! - **Migrations** (structured rewrites between `protocolVersion`s; E3):
 //!   a record OLDER than this engine migrates stepwise through
 //!   [`MIGRATIONS`] at load time — idempotent (each step runs only on
@@ -67,9 +69,11 @@ export const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {};
  * object; the input is never mutated), the input itself when it is already
  * at/above `target` (the caller refuses above-target records as
  * unknown-newer, §9), or **null** when a step is missing (a gap below
- * target — refuse, never guess). A registry bug (a step that does not stamp
- * exactly `from + 1`) throws: it is an engine defect to fix in CI, not a
- * record property to tolerate.
+ * target — refuse, never guess). A `NaN` stamp also falls straight through
+ * (`NaN < target` is false), so callers must refuse non-integer stamps
+ * before migrating — the engine does this in `absorb`. A registry bug (a
+ * step that does not stamp exactly `from + 1`) throws: it is an engine
+ * defect to fix in CI, not a record property to tolerate.
  */
 export function migrateRecord(
   item: QueueItem,
@@ -100,26 +104,42 @@ export function isKnownVersion(item: Pick<QueueItem, 'protocolVersion'>): boolea
 /**
  * §9 — the in-memory blocked overlay for unknown-version items: the visible
  * state the host sees, without any persisted mutation of the record. The
- * message distinguishes the two refusal reasons: a record NEWER than this
- * engine ("update the app") and a record OLDER than this engine whose
- * migration step is not registered (a gap — the record is stuck by design
- * until an engine carrying the step runs).
+ * message distinguishes the three refusal reasons: a record NEWER than this
+ * engine ("update the app"), a record OLDER than this engine whose migration
+ * step is not registered (a gap — the record is stuck by design until an
+ * engine carrying the step runs), and a non-integer `protocolVersion` (a
+ * corrupt stamp no classifier accepts).
  */
 export function unsupportedVersionFailure(item: Pick<QueueItem, 'protocolVersion'>): {
   class: 'blocked';
   code: 'unsupported-version';
   message: string;
 } {
-  const newer = item.protocolVersion > PROTOCOL_VERSION;
+  if (item.protocolVersion > PROTOCOL_VERSION) {
+    return {
+      class: 'blocked',
+      code: 'unsupported-version',
+      message:
+        `item protocolVersion ${item.protocolVersion} is newer than this engine (${PROTOCOL_VERSION}); ` +
+        'update the app (docs/OFFLINE-SYNC.md §9). The record was not rewritten or deleted.',
+    };
+  }
+  if (!Number.isInteger(item.protocolVersion)) {
+    return {
+      class: 'blocked',
+      code: 'unsupported-version',
+      message:
+        `item protocolVersion ${item.protocolVersion} is not an integer schema version this engine can ` +
+        'interpret; the record was not rewritten or deleted (docs/OFFLINE-SYNC.md §9).',
+    };
+  }
   return {
     class: 'blocked',
     code: 'unsupported-version',
-    message: newer
-      ? `item protocolVersion ${item.protocolVersion} is newer than this engine (${PROTOCOL_VERSION}); ` +
-        'update the app (docs/OFFLINE-SYNC.md §9). The record was not rewritten or deleted.'
-      : `item protocolVersion ${item.protocolVersion} predates this engine (${PROTOCOL_VERSION}) and no ` +
-        'migration step is registered for the gap; the record was not rewritten or deleted ' +
-        '(docs/OFFLINE-SYNC.md §9).',
+    message:
+      `item protocolVersion ${item.protocolVersion} predates this engine (${PROTOCOL_VERSION}) and no ` +
+      'migration step is registered for the gap; the record was not rewritten or deleted ' +
+      '(docs/OFFLINE-SYNC.md §9).',
   };
 }
 
