@@ -5,14 +5,20 @@
 import type {
   AuthorizeOp,
   Authorizer,
+  BroadcastProvider,
+  ClaimRecord,
   Clock,
+  CoordinationStorage,
+  LockProvider,
   Logger,
+  MirrorMessage,
   OfflineQueue,
   OfflineQueueHooks,
   QueueStorage,
   StateChange,
 } from '../src/types.ts';
 import { createOfflineQueue } from '../src/index.ts';
+import type { OfflineQueueProviders } from '../src/index.ts';
 import { createMemoryStorage } from '../src/queue.ts';
 
 export const BASE = 'https://dokumenq.example.test';
@@ -160,6 +166,123 @@ export function makeBlob(content: string | Uint8Array): Blob {
   return new Blob([content as BlobPart], { type: 'application/octet-stream' });
 }
 
+// ---------------------------------------------------------------------------
+// E2 provider fakes (docs/OFFLINE-SYNC.md §7.1 — injectable seams)
+// ---------------------------------------------------------------------------
+
+/**
+ * §7.1 Web Locks fake. Exclusive per name within the registry it was given;
+ * a contended `tryRun` resolves false WITHOUT running the body (the §7.1
+ * follower stand-down). Pass a shared `held` map to coordinate several
+ * instances ("tabs"); omit it for an isolated per-queue registry.
+ */
+export class FakeLockProvider implements LockProvider {
+  private readonly held: Map<string, true>;
+  /** Names whose body is currently executing (for claim assertions). */
+  private readonly active = new Set<string>();
+  /** Every name ever acquired, in acquisition order (for per-item claim assertions). */
+  readonly acquisitions: string[] = [];
+
+  constructor(shared?: Map<string, true>) {
+    this.held = shared ?? new Map();
+  }
+
+  async tryRun(name: string, body: () => Promise<void>): Promise<boolean> {
+    if (this.held.has(name)) return false;
+    this.held.set(name, true);
+    this.active.add(name);
+    this.acquisitions.push(name);
+    try {
+      await body();
+      return true;
+    } finally {
+      this.active.delete(name);
+      this.held.delete(name);
+    }
+  }
+
+  isActive(name: string): boolean {
+    return this.active.has(name);
+  }
+}
+
+/**
+ * §7.1 BroadcastChannel fake. Delivery is ASYNC (a microtask, like the
+ * platform's message task) and never echoes to the poster (platform
+ * guarantee). Pass a shared `bus` to wire several providers into one
+ * "origin"; omit it for an isolated channel.
+ */
+export class FakeBroadcastProvider implements BroadcastProvider {
+  private readonly handlers = new Set<(message: MirrorMessage) => void>();
+  private readonly bus: Set<FakeBroadcastProvider>;
+  readonly posted: MirrorMessage[] = [];
+
+  constructor(bus?: Set<FakeBroadcastProvider>) {
+    this.bus = bus ?? new Set();
+    this.bus.add(this); // shared bus: register this provider as a bus member
+  }
+
+  post(message: MirrorMessage): void {
+    this.posted.push(message);
+    // Deliver on a microtask: BroadcastChannel message events never run
+    // synchronously inside the poster's stack — the enqueuer's own kick must
+    // win the election race before adopters react.
+    for (const provider of this.bus) {
+      if (provider === this) continue; // the poster never receives its own message
+      for (const handler of [...provider.handlers]) {
+        queueMicrotask(() => handler(message));
+      }
+    }
+  }
+
+  subscribe(handler: (message: MirrorMessage) => void): () => void {
+    this.handlers.add(handler);
+    return () => this.handlers.delete(handler);
+  }
+}
+
+/** §7.1 no-Web-Locks fallback storage fake: atomic in-memory CAS. */
+export class FakeCoordinationStorage implements CoordinationStorage {
+  private record: ClaimRecord | null = null;
+  /** CAS attempts, for contention assertions. */
+  casAttempts = 0;
+  /** Every SUCCESSFUL CAS write, in order (for takeover/epoch assertions). */
+  readonly successfulWrites: ClaimRecord[] = [];
+
+  async open(): Promise<void> {}
+  async get(_key: string): Promise<ClaimRecord | null> {
+    return this.record === null ? null : { ...this.record };
+  }
+  async compareAndSet(_key: string, expectedEpoch: number | null, next: ClaimRecord): Promise<boolean> {
+    this.casAttempts++;
+    const current = this.record === null ? null : this.record.epoch;
+    if (current !== expectedEpoch) return false;
+    this.record = { ...next };
+    this.successfulWrites.push({ ...next });
+    return true;
+  }
+  async removeIfHolder(_key: string, holder: string): Promise<void> {
+    if (this.record !== null && this.record.holder === holder) this.record = null;
+  }
+  async close(): Promise<void> {}
+}
+
+/**
+ * Provider defaults for engine tests: isolated per-queue Web Locks + mirror,
+ * all page triggers disabled. E1 flows (each queue acts on its own storage)
+ * keep their exact semantics; E2 coordination tests construct their own
+ * SHARED fakes explicitly.
+ */
+export function testProviders(): {
+  locks: FakeLockProvider;
+  broadcast: FakeBroadcastProvider;
+} {
+  return {
+    locks: new FakeLockProvider(),
+    broadcast: new FakeBroadcastProvider(),
+  };
+}
+
 export interface TestQueueOptions {
   authorizer?: StubAuthorizer;
   fetchHandler?: (input: URL, init: RequestInit, callIndex: number) => Response | Promise<Response>;
@@ -167,6 +290,7 @@ export interface TestQueueOptions {
   clock?: FakeClock;
   hooks?: OfflineQueueHooks;
   ownerKey?: string;
+  providers?: OfflineQueueProviders;
   config?: Partial<{
     baseUrl: string;
     maxUploadBytes: number;
@@ -177,6 +301,7 @@ export interface TestQueueOptions {
     doneSettleMs: number;
     uploadTimeoutMs: number;
     random: () => number;
+    triggers: Partial<{ syncOnOpen: boolean; syncOnReconnect: boolean; visibilityCooldownMs: number }>;
   }>;
 }
 
@@ -188,6 +313,8 @@ export interface TestQueue {
   storage: QueueStorage;
   events: StateChange[];
   logger: RecordingLogger;
+  locks: FakeLockProvider;
+  broadcast: FakeBroadcastProvider;
 }
 
 function testConfig(options: TestQueueOptions) {
@@ -203,6 +330,14 @@ function testConfig(options: TestQueueOptions) {
     doneSettleMs: options.config?.doneSettleMs ?? 0,
     uploadTimeoutMs: options.config?.uploadTimeoutMs ?? 5_000,
     random: options.config?.random ?? (() => 0.5),
+    // E2 — page triggers off by default so explicit sync() calls stay the
+    // only drain source (E1 test semantics); trigger tests opt back in.
+    triggers: {
+      syncOnOpen: false,
+      syncOnReconnect: false,
+      visibilityCooldownMs: 0,
+      ...options.config?.triggers,
+    },
   };
 }
 
@@ -214,6 +349,7 @@ export async function testQueue(options: TestQueueOptions = {}): Promise<TestQue
   const storage = options.storage ?? createMemoryStorage();
   const events: StateChange[] = [];
   const logger = new RecordingLogger();
+  const { locks, broadcast } = testProviders();
   const queue = await createOfflineQueue({
     authorizer,
     ownerKey: options.ownerKey ?? 'household:42',
@@ -223,14 +359,26 @@ export async function testQueue(options: TestQueueOptions = {}): Promise<TestQue
     hooks: options.hooks,
     fetchImpl: fetch.impl,
     config: testConfig(options),
+    providers: {
+      locks,
+      broadcast,
+      backgroundSync: null,
+      connectivity: null,
+      visibility: null,
+      serviceWorkerWake: null,
+      ...options.providers,
+    },
   });
   queue.onStateChange((change) => events.push(change));
-  return { queue, authorizer, fetch, clock, storage, events, logger };
+  return { queue, authorizer, fetch, clock, storage, events, logger, locks, broadcast };
 }
 
 /**
  * A second engine instance over the SAME storage (the "reopen after a crash /
  * deploy" path). Loaded records come from storage, not from engine A's cache.
+ * It gets its OWN isolated lock registry and mirror channel: the reopen path
+ * under test here is the single-instance recovery semantics, NOT multi-tab
+ * coordination (the E2 multi-tab suites build shared fakes explicitly).
  */
 export async function reopenQueue(
   t: Pick<TestQueue, 'storage' | 'clock' | 'logger' | 'authorizer' | 'fetch'>,
@@ -238,6 +386,7 @@ export async function reopenQueue(
 ): Promise<OfflineQueue> {
   const authorizer = options.authorizer ?? t.authorizer;
   const fetch = options.fetchHandler === undefined ? t.fetch : new FetchMock(options.fetchHandler);
+  const { locks, broadcast } = testProviders();
   return createOfflineQueue({
     authorizer,
     ownerKey: options.ownerKey ?? 'household:42',
@@ -247,6 +396,15 @@ export async function reopenQueue(
     hooks: options.hooks,
     fetchImpl: fetch.impl,
     config: testConfig({ ...options, fetchHandler: options.fetchHandler }),
+    providers: {
+      locks,
+      broadcast,
+      backgroundSync: null,
+      connectivity: null,
+      visibility: null,
+      serviceWorkerWake: null,
+      ...options.providers,
+    },
   });
 }
 

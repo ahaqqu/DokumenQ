@@ -31,6 +31,22 @@ export interface OfflineQueueConfig {
   doneSettleMs?: number;
   /** E1 addition (spec-silent): per-attempt fetch timeout (authorize + PUT, default 300 s = URL TTL cap). */
   uploadTimeoutMs?: number;
+  /**
+   * E2 (§5.4/§5.5) — trigger tuning. The fallbacks themselves are mandatory
+   * (§5.4); these keys only tune/limit when they fire, and every default is
+   * the spec behaviour.
+   */
+  triggers?: {
+    /** §5.4 — drain once when the queue opens (creation). Default true. */
+    syncOnOpen?: boolean;
+    /** §5.4 — drain on reachability hints (online event + healthz probe). Default true. */
+    syncOnReconnect?: boolean;
+    /**
+     * §5.5 — per-origin visibility-change cooldown in ms (no thundering herd
+     * on visibility change). 0 disables the visibility trigger. Default 5000.
+     */
+    visibilityCooldownMs?: number;
+  };
   /** E1 addition (test seam): full-jitter source, default Math.random. */
   random?: () => number;
 }
@@ -45,6 +61,11 @@ export interface ResolvedConfig {
   commitTimeoutMs: number;
   doneSettleMs: number;
   uploadTimeoutMs: number;
+  triggers: {
+    syncOnOpen: boolean;
+    syncOnReconnect: boolean;
+    visibilityCooldownMs: number;
+  };
   random: () => number;
 }
 
@@ -53,6 +74,7 @@ const DEFAULT_BACKOFF_BASE_MS = 30_000; // §5.5 — 30 s
 const DEFAULT_BACKOFF_MAX_MS = 15 * 60_000; // §5.5 — 15 min
 const DEFAULT_COMMIT_TIMEOUT_MS = 30_000; // §5.2 — host metadata hand-off
 const DEFAULT_UPLOAD_TIMEOUT_MS = 300_000; // = DOKUMENQ_SIGNED_URL_TTL_MAX (API.md §1.1)
+const DEFAULT_VISIBILITY_COOLDOWN_MS = 5_000; // §5.5 — per-origin visibility cooldown
 
 const KNOWN_KEYS: ReadonlySet<string> = new Set([
   'baseUrl',
@@ -63,6 +85,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   'commitTimeoutMs',
   'doneSettleMs',
   'uploadTimeoutMs',
+  'triggers',
   'random',
 ]);
 
@@ -211,6 +234,37 @@ export function resolveConfig(raw: unknown): ResolvedConfig {
     raw['uploadTimeoutMs'] === undefined ? DEFAULT_UPLOAD_TIMEOUT_MS : requireNumber(raw, 'uploadTimeoutMs');
   if (!(uploadTimeoutMs > 0)) throw new ConfigError('config.uploadTimeoutMs must be > 0');
 
+  // E2 (§5.4/§5.5) — trigger tuning; closed key set like every config surface.
+  const triggersRaw = raw['triggers'];
+  let syncOnOpen = true;
+  let syncOnReconnect = true;
+  let visibilityCooldownMs = DEFAULT_VISIBILITY_COOLDOWN_MS;
+  if (triggersRaw !== undefined) {
+    assertPlainObject(triggersRaw);
+    const triggerKeys = Object.keys(triggersRaw);
+    const badTriggerKeys = triggerKeys.filter((k) => k !== 'syncOnOpen' && k !== 'syncOnReconnect' && k !== 'visibilityCooldownMs');
+    if (badTriggerKeys.length > 0) {
+      throw new ConfigError(`unknown config.triggers key(s) [${badTriggerKeys.join(', ')}]`);
+    }
+    if (triggersRaw['syncOnOpen'] !== undefined) {
+      const v = triggersRaw['syncOnOpen'];
+      if (typeof v !== 'boolean') throw new ConfigError('config.triggers.syncOnOpen must be a boolean');
+      syncOnOpen = v;
+    }
+    if (triggersRaw['syncOnReconnect'] !== undefined) {
+      const v = triggersRaw['syncOnReconnect'];
+      if (typeof v !== 'boolean') throw new ConfigError('config.triggers.syncOnReconnect must be a boolean');
+      syncOnReconnect = v;
+    }
+    if (triggersRaw['visibilityCooldownMs'] !== undefined) {
+      const v = triggersRaw['visibilityCooldownMs'];
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+        throw new ConfigError('config.triggers.visibilityCooldownMs must be a finite number >= 0 (0 disables the trigger)');
+      }
+      visibilityCooldownMs = v;
+    }
+  }
+
   const random = raw['random'] === undefined ? Math.random : (raw['random'] as () => number);
   if (typeof random !== 'function') throw new ConfigError('config.random must be a function');
 
@@ -224,6 +278,7 @@ export function resolveConfig(raw: unknown): ResolvedConfig {
     commitTimeoutMs,
     doneSettleMs,
     uploadTimeoutMs,
+    triggers: { syncOnOpen, syncOnReconnect, visibilityCooldownMs },
     random,
   };
 }
