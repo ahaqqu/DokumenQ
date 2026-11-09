@@ -445,13 +445,22 @@ export class OfflineEngine {
             await this.runUploadAttempt(item);
           }
         } catch (err) {
-          // Defensive: an engine bug must not wedge the whole drain.
+          // Defensive: an engine bug (or a closed storage under a detached
+          // drain / late wakeup) must not wedge the drain or surface as an
+          // unhandled rejection — the failure record is best-effort here.
           this.logger.error('attempt.internal-error', { itemId: item.id, error: err instanceof Error ? err.message : String(err) });
-          await this.applyFailure(item, {
-            class: 'retryable',
-            code: 'server',
-            message: 'internal engine error during attempt; retrying with backoff',
-          });
+          try {
+            await this.applyFailure(item, {
+              class: 'retryable',
+              code: 'server',
+              message: 'internal engine error during attempt; retrying with backoff',
+            });
+          } catch (persistErr) {
+            this.logger.error('attempt.failure-persist-error', {
+              itemId: item.id,
+              error: persistErr instanceof Error ? persistErr.message : String(persistErr),
+            });
+          }
         }
       }
     } finally {

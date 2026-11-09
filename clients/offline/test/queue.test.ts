@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { indexedDB } from 'fake-indexeddb';
 
-import { BASE, makeBlob, reopenQueue, settle, success201, testQueue, type TestQueue } from './helpers.ts';
+import { BASE, FakeClock, makeBlob, reopenQueue, settle, success201, testQueue, type TestQueue } from './helpers.ts';
 import { createOfflineQueue } from '../src/index.ts';
 import { createIndexedDbStorage } from '../src/queue.ts';
 import { IDB_STORE_NAME, PROTOCOL_VERSION } from '../src/version.ts';
@@ -209,12 +209,17 @@ describe('prune (§8 retention table)', () => {
 });
 
 describe('default storage (§4: IndexedDB store dokumenq-offline-v1)', () => {
-  async function createOfflineQueueIdb() {
-    const storage = createIndexedDbStorage();
+  async function createOfflineQueueIdb(dbName?: string) {
+    const storage = createIndexedDbStorage(dbName);
     const queue = await createOfflineQueue({
       authorizer: { authorize: async (op) => ({ url: `${BASE}/v1/o/${op.docId}?mac=SECRETMAC`, docId: op.docId }) },
       ownerKey: 'household:42',
       storage,
+      // Deterministic boundaries: a FakeClock (no real wakeup timers that
+      // could fire after storage.close()) and a mocked fetch (never the real
+      // network — CI proved that lesson: an NXDOMAIN lookup outlived settle()).
+      clock: new FakeClock(),
+      fetchImpl: success201() as unknown as typeof fetch,
       config: { baseUrl: BASE, maxUploadBytes: 10_000 },
     });
     return { queue, storage };
@@ -240,6 +245,7 @@ describe('default storage (§4: IndexedDB store dokumenq-offline-v1)', () => {
 
   it('creates the §4 store and persists records in it (fake-indexeddb)', async () => {
     const { queue, storage } = await createOfflineQueueIdb();
+    queue.suspend('test'); // keep the item queued so the record still carries its blob
     const view = await queue.enqueue({ kind: 'document', file: makeBlob('idb'), mime: 'text/plain' });
     await settle();
     const records = await readIdbRecords();
@@ -250,16 +256,11 @@ describe('default storage (§4: IndexedDB store dokumenq-offline-v1)', () => {
   });
 
   it('opens a database that a NEWER engine already created — no VersionError (§9)', async () => {
-    let openedStorage: ReturnType<typeof createIndexedDbStorage> | null = null;
     // Simulate the post-deploy old-tab/new-tab case: a DB opened at version 7
     // by a "newer" engine, then the E1 engine opens WITHOUT a version (§9).
-    await new Promise<void>((resolve, reject) => {
-      const del = indexedDB.deleteDatabase('dokumenq-offline');
-      del.onsuccess = () => resolve();
-      del.onerror = () => reject(del.error);
-      del.onblocked = () => resolve();
-    });
-    const open = indexedDB.open('dokumenq-offline', 7);
+    // A dedicated DB name keeps the scenario independent of other tests.
+    const dbName = 'dokumenq-offline-v7sim';
+    const open = indexedDB.open(dbName, 7);
     open.onupgradeneeded = () => {
       open.result.createObjectStore(IDB_STORE_NAME, { keyPath: 'id' });
     };
@@ -269,13 +270,12 @@ describe('default storage (§4: IndexedDB store dokumenq-offline-v1)', () => {
     });
     open.result.close();
 
-    const created = await createOfflineQueueIdb();
-    openedStorage = created.storage;
-    const view = await created.queue.enqueue({ kind: 'document', file: makeBlob('future-proof'), mime: 'text/plain' });
+    const { queue, storage } = await createOfflineQueueIdb(dbName);
+    const view = await queue.enqueue({ kind: 'document', file: makeBlob('future-proof'), mime: 'text/plain' });
     expect(view.state).toBe('queued');
     await settle();
-    const records = await readIdbRecords();
+    const records = await readIdbRecords(dbName);
     expect(records.map((r) => r.id)).toContain(view.id);
-    await openedStorage.close(); // release the connection (the §9 no-version open succeeded)
+    await storage.close(); // the §9 no-version open succeeded against a version-7 DB
   });
 });
