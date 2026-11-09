@@ -2,7 +2,7 @@
 
 Status: **ADOPTED — in implementation** · 2026-11-07 · reviewed on PR #20
 (findings A–O, all addressed here — §14) · E1 delivered (PR #28), E2
-delivered (PR #30), E3 delivered by the PR that carries this line ·
+delivered (PR #30), E3 delivered (PR #31) ·
 Charter: ahaqqu/RumaQ#504 (decision record) · ahaqqu/RumaQ#391 (storage
 cutover) · depends on M1's API (DokumenQ#19).
 
@@ -594,7 +594,7 @@ E1**, because they constrain the schema that E1 writes:
   fallbacks and the SW wake rule (§7.1), backoff/`Retry-After`/drain policy,
   multi-tab + per-item claims, the quota/identity blocked states, integration
   tests vs a real instance.
-- **E3 — hardening + docs — DELIVERED (this PR):** protocol/queue
+- **E3 — hardening + docs — DELIVERED (PR #31):** protocol/queue
   **migrations** (§9 mechanism shipped; the registry is empty by fact — no
   schema change has ever shipped), README + integration guide for hosts
   (`clients/offline/README.md`, incl. the multi-queue-per-origin rules),
