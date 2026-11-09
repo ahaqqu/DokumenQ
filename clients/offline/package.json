@@ -2,7 +2,7 @@
   "name": "@dokumenq/offline",
   "version": "0.1.0",
   "private": true,
-  "description": "DokumenQ offline sync engine (E1 core + E2 sync triggers + resilience) \u2014 host-agnostic client package (docs/OFFLINE-SYNC.md \u00a73)",
+  "description": "DokumenQ offline sync engine (E1 core + E2 triggers/resilience + E3 hardening: migrations, host integration guide, API cross-reference) \u2014 host-agnostic client package (docs/OFFLINE-SYNC.md \u00a73/\u00a713)",
   "type": "module",
   "engines": {
     "node": ">=24"

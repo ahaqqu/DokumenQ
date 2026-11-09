@@ -14,23 +14,30 @@ async function enqueueDoc(t: TestQueue) {
 }
 
 /** Seed a record with a foreign (unknown) protocolVersion, then reopen the queue over it. */
-async function foreignVersionQueue(version: number): Promise<{ t: TestQueue; queue2: Awaited<ReturnType<typeof reopenQueue>>; id: string }> {
+async function foreignVersionQueue(version: number): Promise<{
+  t: TestQueue;
+  queue2: Awaited<ReturnType<typeof reopenQueue>>;
+  id: string;
+  before: QueueItem;
+}> {
   const t = await testQueue();
   const view = await enqueueDoc(t);
   const raw = (await t.storage.loadAll())[0] as QueueItem;
   const seeded: QueueItem = { ...raw, protocolVersion: version };
   await t.storage.put(seeded);
+  const before = (await t.storage.loadAll())[0] as QueueItem;
   const queue2 = await reopenQueue(t);
-  return { t, queue2, id: view.id };
+  return { t, queue2, id: view.id, before };
 }
 
 describe('§9 unknown-version refusal', () => {
-  it.each([2, 99, 0])('protocolVersion %i: surfaced blocked(unsupported-version), never processed', async (version) => {
+  it.each([2, 99])('protocolVersion %i (newer): surfaced blocked(unsupported-version), never processed', async (version) => {
     const { t, queue2, id } = await foreignVersionQueue(version);
     const items = await queue2.items();
     const foreign = items.find((i) => i.id === id)!;
     expect(foreign.state).toBe('failed');
     expect(foreign.failure).toMatchObject({ class: 'blocked', code: 'unsupported-version' });
+    expect(foreign.failure?.message).toMatch(/newer than this engine/);
     expect(foreign.failure?.message).toMatch(/update the app/);
     expect(foreign.failure?.message).toContain(String(version));
 
@@ -40,6 +47,62 @@ describe('§9 unknown-version refusal', () => {
     await queue2.sync();
     expect(t.authorizer.calls.length).toBe(authorizeBefore);
     expect(t.fetch.callCount()).toBe(putBefore);
+  });
+
+  it('protocolVersion 0 (older, production registry has no step): refused with the predates message', async () => {
+    // The production registry is empty (no schema change ever shipped), so a
+    // below-current record is a gap: same §9 refusal, distinct message.
+    const { t, queue2, id } = await foreignVersionQueue(0);
+    const items = await queue2.items();
+    const foreign = items.find((i) => i.id === id)!;
+    expect(foreign.state).toBe('failed');
+    expect(foreign.failure).toMatchObject({ class: 'blocked', code: 'unsupported-version' });
+    expect(foreign.failure?.message).toMatch(/predates this engine/);
+    expect(foreign.failure?.message).toMatch(/no migration step is registered/);
+    expect(await queue2.discard(id)).toBe(false); // still never deleted (§9)
+    expect((await t.storage.loadAll())[0]).toMatchObject({ protocolVersion: 0 }); // never rewritten
+  });
+
+  it('protocolVersion NaN (corrupt record): refused with the blocked overlay — open still succeeds, record untouched', async () => {
+    // R531-A1: NaN fails every classifier — not known, not newer (`NaN > 1`
+    // is false), not migratable (`NaN < 1` is false, so migrateRecord used to
+    // return it unchanged and persist's §9 guard rejected EVERY open). It
+    // must surface as foreign instead, like any unknown version.
+    const { t, queue2, id, before } = await foreignVersionQueue(NaN);
+    const items = await queue2.items();
+    const foreign = items.find((i) => i.id === id)!;
+    expect(foreign.state).toBe('failed');
+    expect(foreign.failure).toMatchObject({ class: 'blocked', code: 'unsupported-version' });
+    expect(foreign.failure?.message).toMatch(/not an integer/);
+    expect(foreign.failure?.message).toContain('NaN');
+    expect(t.logger.calls.some((c) => c.message === 'item.corrupt-version')).toBe(true);
+
+    // never processed: no NEW authorize, no NEW PUT (the record is read-only)
+    const authorizeBefore = t.authorizer.calls.length;
+    const putBefore = t.fetch.callCount();
+    await queue2.sync();
+    await queue2.prune();
+    expect(t.authorizer.calls.length).toBe(authorizeBefore);
+    expect(t.fetch.callCount()).toBe(putBefore);
+    expect(await queue2.discard(id)).toBe(false); // never deleted (§9)
+
+    const after = (await t.storage.loadAll())[0] as QueueItem;
+    expect(after).toEqual(before); // untouched in storage — no state/failure write-back
+    expect(after.protocolVersion).toBeNaN(); // the corrupt stamp survives the round-trip
+  });
+
+  it.each([
+    [0.5, 'not an integer'],
+    [Infinity, 'newer than this engine'],
+  ] as const)('protocolVersion %s: refusal classification preserved through the non-integer guard', async (version, fragment) => {
+    // R531-A1 hardening must not shift the previously correct verdicts: a
+    // fractional version is refused (non-integer message), and Infinity is
+    // still classified as unknown-NEWER ("update the app"), not corrupt.
+    const { queue2, id } = await foreignVersionQueue(version);
+    const foreign = (await queue2.items()).find((i) => i.id === id)!;
+    expect(foreign.state).toBe('failed');
+    expect(foreign.failure).toMatchObject({ class: 'blocked', code: 'unsupported-version' });
+    expect(foreign.failure?.message).toMatch(fragment);
   });
 
   it('never rewritten, never deleted: the raw record is byte-identical after sync/prune/discard/clear', async () => {
@@ -74,7 +137,7 @@ describe('§9 constants + helpers', () => {
 
   it('isKnownVersion accepts exactly the current version', () => {
     expect(isKnownVersion({ protocolVersion: 1 })).toBe(true);
-    for (const v of [0, 2, 99, -1]) expect(isKnownVersion({ protocolVersion: v })).toBe(false);
+    for (const v of [0, 2, 99, -1, NaN, 0.5]) expect(isKnownVersion({ protocolVersion: v })).toBe(false);
   });
 });
 

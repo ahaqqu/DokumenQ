@@ -22,7 +22,8 @@
 //!
 //! The host consumes this package as a version-pinned SOURCE dependency (a
 //! git dependency at an immutable SHA; this repo is private, no registry, §3).
-//! E3 adds migrations + the integration guide.
+//! E3 (§9/§13) adds the load-time migration registry (version.ts), the host
+//! integration guide (README.md), and the API.md contract cross-reference.
 
 import { OfflineEngine, toView } from './engine.ts';
 import { defaultClock, defaultLogger, resolveConfig } from './config.ts';
@@ -47,7 +48,8 @@ import {
   SYNC_LOCK_NAME,
 } from './multitab.ts';
 import { isAllowedMime, MEDIA_ALLOWLIST, normalizeMime, sanitizeFilename } from './upload.ts';
-import { IDB_DB_NAME, IDB_STORE_NAME, PROTOCOL_VERSION } from './version.ts';
+import { IDB_DB_NAME, IDB_STORE_NAME, MIGRATIONS, PROTOCOL_VERSION, migrateRecord } from './version.ts';
+import type { MigrationStep } from './version.ts';
 import { QueueDisposedError, IdentityMismatchError } from './types.ts';
 import type {
   Authorizer,
@@ -97,6 +99,7 @@ export type {
 } from './types.ts';
 export type { OfflineQueueConfig } from './config.ts';
 export type { ServiceWorkerWakeSource } from './triggers.ts';
+export type { MigrationStep } from './version.ts';
 
 export { QueueDisposedError, IdentityMismatchError };
 export { createIndexedDbStorage, createMemoryStorage, createIndexedDbCoordinationStorage };
@@ -109,7 +112,7 @@ export {
   MIRROR_CHANNEL_PREFIX,
 };
 export { isAllowedMime, MEDIA_ALLOWLIST, normalizeMime, sanitizeFilename };
-export { IDB_DB_NAME, IDB_STORE_NAME, PROTOCOL_VERSION };
+export { IDB_DB_NAME, IDB_STORE_NAME, MIGRATIONS, PROTOCOL_VERSION, migrateRecord };
 export { attachServiceWorkerWake };
 
 /**
@@ -157,6 +160,13 @@ export interface CreateOfflineQueueOptions {
   config: OfflineQueueConfig;
   /** Test seam: fetch implementation (defaults to global fetch). */
   fetchImpl?: typeof fetch;
+  /**
+   * Test seam (E3, §9): migration-registry override. Hosts leave this unset —
+   * the default registry is the engine's own `MIGRATIONS` and is versioned
+   * with the engine that owns the steps; a host-supplied registry would
+   * rewrite records with steps the engine was never shipped with.
+   */
+  migrations?: Readonly<Record<number, MigrationStep>>;
   /** E2 (§7.1/§5.4) — injectable browser-API seams; `undefined` = feature-detected default, `null` = disabled. */
   providers?: OfflineQueueProviders;
 }
@@ -210,6 +220,7 @@ export async function createOfflineQueue(options: CreateOfflineQueueOptions): Pr
     logger,
     hooks: options.hooks,
     fetchImpl: options.fetchImpl,
+    migrations: options.migrations,
     coordination: coordinator,
     broadcast,
     wakeup:

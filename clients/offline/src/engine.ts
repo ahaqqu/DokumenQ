@@ -1,7 +1,8 @@
 //! State machine, scheduler, retry/backoff, retention, lifecycle
 //! (docs/OFFLINE-SYNC.md §5.2, §5.5, §5.6, §7, §7.2, §8; versioning rules
-//! live in version.ts; pass structure in drain.ts; mirror protocol in
-//! mirror.ts; status derivation in status.ts; queue identity in id.ts).
+//! and the §9 migration registry live in version.ts; pass structure in
+//! drain.ts; mirror protocol in mirror.ts; status derivation in status.ts;
+//! queue identity in id.ts).
 //!
 //! §5.2 state machine (the persisted transitions):
 //!
@@ -60,7 +61,8 @@ import type {
 import { QueueDisposedError } from './types.ts';
 import { isAllowedMime, normalizeMime, safeErrorMessage, sanitizeFilename, executeUploadAttempt, sha256Hex } from './upload.ts';
 import type { ResolvedConfig } from './config.ts';
-import { isKnownVersion, mayWriteRecord, PROTOCOL_VERSION, unsupportedVersionFailure } from './version.ts';
+import { isKnownVersion, mayWriteRecord, MIGRATIONS, migrateRecord, PROTOCOL_VERSION, unsupportedVersionFailure } from './version.ts';
+import type { MigrationStep } from './version.ts';
 import { applyMirrorMessage, postChangeToMirror } from './mirror.ts';
 import type { MirrorSink } from './mirror.ts';
 import { computeQueueStatus } from './status.ts';
@@ -106,6 +108,12 @@ export interface EngineDeps {
   broadcast?: BroadcastProvider | null;
   /** E2 (§5.5) — wakeup scheduling seam (default: the injected clock). */
   wakeup: WakeupScheduler;
+  /**
+   * E3 (§9) — the migration registry. Defaults to the engine's own
+   * [`MIGRATIONS`]; a test seam only (hosts never supply one — the registry
+   * is versioned with the engine that owns the steps).
+   */
+  migrations?: Readonly<Record<number, MigrationStep>>;
   emit(change: StateChange): void;
 }
 
@@ -122,6 +130,8 @@ export class OfflineEngine {
   private readonly coordination: MultiTabCoordinator;
   private readonly broadcast: BroadcastProvider | null;
   private readonly wakeup: WakeupScheduler;
+  /** E3 (§9) — migration registry (default: the engine's own MIGRATIONS). */
+  private readonly migrations: Readonly<Record<number, MigrationStep>>;
 
   /** Known-version records — the engine may write these. */
   private records = new Map<string, QueueItem>();
@@ -179,6 +189,7 @@ export class OfflineEngine {
     };
     this.broadcast = deps.broadcast ?? null;
     this.wakeup = deps.wakeup;
+    this.migrations = deps.migrations ?? MIGRATIONS;
     this.emitChange = deps.emit;
     this.drainHost = {
       reloadForPass: () => this.reloadForPass(),
@@ -233,7 +244,7 @@ export class OfflineEngine {
           });
   }
 
-  /** Open storage, load records, apply §9 refusal and crash recovery. */
+  /** Open storage, load records, apply §9 migration + refusal and crash recovery. */
   async load(): Promise<void> {
     await this.storage.open();
     await this.absorb(await this.storage.loadAll(), 'open');
@@ -241,14 +252,15 @@ export class OfflineEngine {
 
   /**
    * Take storage's records as the truth: rebuild the in-memory maps, split
-   * §9-foreign records out, run crash recovery. Used at open AND at the
-   * start of every leader pass (§7.1: storage is the truth at handover —
-   * this closes the E1 caveat that two instances over one storage both act
-   * on the shared commit backlog).
+   * §9-foreign records out, migrate older-version records (E3), run crash
+   * recovery. Used at open AND at the start of every leader pass (§7.1:
+   * storage is the truth at handover — this closes the E1 caveat that two
+   * instances over one storage both act on the shared commit backlog).
    */
   private async absorb(loaded: QueueItem[], source: 'open' | 'pass'): Promise<void> {
     const records = new Map<string, QueueItem>();
     const foreign = new Map<string, QueueItem>();
+    const migrated: Array<{ item: QueueItem; from: number }> = [];
     const seen = new Set<string>();
     for (const item of loaded) {
       if (seen.has(item.id)) {
@@ -257,19 +269,52 @@ export class OfflineEngine {
         throw new Error(`storage returned duplicate queue item id ${item.id}`);
       }
       seen.add(item.id);
-      if (!isKnownVersion(item)) {
-        // §9 — unknown-newer item: never rewrite, never delete; blocked
+      if (isKnownVersion(item)) {
+        records.set(item.id, item);
+        continue;
+      }
+      if (item.protocolVersion > PROTOCOL_VERSION) {
+        // §9 — unknown-NEWER item: never rewrite, never delete; blocked
         // overlay in memory only.
         foreign.set(item.id, item);
         this.logger.warn('item.unknown-version', { itemId: item.id, protocolVersion: item.protocolVersion });
         continue;
       }
-      records.set(item.id, item);
+      if (!Number.isInteger(item.protocolVersion)) {
+        // §9 — non-integer protocolVersion (corrupt record, e.g. NaN): it
+        // fails every classifier — not known, not newer (NaN > 1 is false),
+        // and not migratable (NaN < 1 is false, so migrateRecord would
+        // return it unchanged and persist's §9 guard would then reject
+        // EVERY open). Refuse it as foreign: never rewrite, never delete;
+        // blocked overlay only.
+        foreign.set(item.id, item);
+        this.logger.warn('item.corrupt-version', { itemId: item.id, protocolVersion: item.protocolVersion });
+        continue;
+      }
+      // §9 (E3) — record OLDER than this engine: migrate stepwise to the
+      // current version. A missing step refuses the record (never rewrite,
+      // never delete, never guess) with the same blocked overlay.
+      const migratedItem = migrateRecord(item, this.migrations);
+      if (migratedItem === null) {
+        foreign.set(item.id, item);
+        this.logger.warn('item.unmigratable-version', { itemId: item.id, protocolVersion: item.protocolVersion });
+        continue;
+      }
+      migrated.push({ item: migratedItem, from: item.protocolVersion });
+      records.set(item.id, migratedItem);
     }
-    // Assign BEFORE the recovery writes: the ownership guard in persist()
-    // requires the record to be registered first (E1-A1).
+    // Assign BEFORE any write: the ownership guard in persist() requires the
+    // record to be registered first (E1-A1).
     this.records = records;
     this.foreign = foreign;
+    for (const { item, from } of migrated) {
+      // One record = one put = one atomic rewrite: a crash between records
+      // resumes at the next load (records already at the current stamp skip
+      // migration entirely), and the version stamp gates every step, so the
+      // rewrite is idempotent (§9).
+      await this.persist(item);
+      this.logger.info('item.migrated', { itemId: item.id, from, to: PROTOCOL_VERSION });
+    }
     for (const item of this.records.values()) {
       // Crash recovery: an item stuck mid-flight from a crashed run goes
       // back to queued and re-runs the attempt — safe under OQ-3(i) because
