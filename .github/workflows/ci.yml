@@ -74,7 +74,8 @@ jobs:
         working-directory: clients/offline
       - run: npm run check
         working-directory: clients/offline
-      # Build once, then hand the binary to the harness (DOKUMENQ_TEST_SERVER_BIN).
+      # Build once (repo root), then hand the binary to the harness
+      # (DOKUMENQ_TEST_SERVER_BIN).
       - run: cargo build --quiet
-      - run: DOKUMENQ_TEST_SERVER_BIN=$PWD/target/debug/dokumenq npm run test:integration
+      - run: DOKUMENQ_TEST_SERVER_BIN=${{ github.workspace }}/target/debug/dokumenq npm run test:integration
         working-directory: clients/offline
