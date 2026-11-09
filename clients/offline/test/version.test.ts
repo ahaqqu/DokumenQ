@@ -25,12 +25,13 @@ async function foreignVersionQueue(version: number): Promise<{ t: TestQueue; que
 }
 
 describe('§9 unknown-version refusal', () => {
-  it.each([2, 99, 0])('protocolVersion %i: surfaced blocked(unsupported-version), never processed', async (version) => {
+  it.each([2, 99])('protocolVersion %i (newer): surfaced blocked(unsupported-version), never processed', async (version) => {
     const { t, queue2, id } = await foreignVersionQueue(version);
     const items = await queue2.items();
     const foreign = items.find((i) => i.id === id)!;
     expect(foreign.state).toBe('failed');
     expect(foreign.failure).toMatchObject({ class: 'blocked', code: 'unsupported-version' });
+    expect(foreign.failure?.message).toMatch(/newer than this engine/);
     expect(foreign.failure?.message).toMatch(/update the app/);
     expect(foreign.failure?.message).toContain(String(version));
 
@@ -40,6 +41,20 @@ describe('§9 unknown-version refusal', () => {
     await queue2.sync();
     expect(t.authorizer.calls.length).toBe(authorizeBefore);
     expect(t.fetch.callCount()).toBe(putBefore);
+  });
+
+  it('protocolVersion 0 (older, production registry has no step): refused with the predates message', async () => {
+    // The production registry is empty (no schema change ever shipped), so a
+    // below-current record is a gap: same §9 refusal, distinct message.
+    const { t, queue2, id } = await foreignVersionQueue(0);
+    const items = await queue2.items();
+    const foreign = items.find((i) => i.id === id)!;
+    expect(foreign.state).toBe('failed');
+    expect(foreign.failure).toMatchObject({ class: 'blocked', code: 'unsupported-version' });
+    expect(foreign.failure?.message).toMatch(/predates this engine/);
+    expect(foreign.failure?.message).toMatch(/no migration step is registered/);
+    expect(await queue2.discard(id)).toBe(false); // still never deleted (§9)
+    expect((await t.storage.loadAll())[0]).toMatchObject({ protocolVersion: 0 }); // never rewritten
   });
 
   it('never rewritten, never deleted: the raw record is byte-identical after sync/prune/discard/clear', async () => {

@@ -19,6 +19,7 @@ import type {
 } from '../src/types.ts';
 import { createOfflineQueue } from '../src/index.ts';
 import type { OfflineQueueProviders } from '../src/index.ts';
+import type { MigrationStep } from '../src/version.ts';
 import { createMemoryStorage } from '../src/queue.ts';
 
 export const BASE = 'https://dokumenq.example.test';
@@ -291,6 +292,8 @@ export interface TestQueueOptions {
   hooks?: OfflineQueueHooks;
   ownerKey?: string;
   providers?: OfflineQueueProviders;
+  /** E3 (§9) test seam — synthetic migration steps; production tests omit it. */
+  migrations?: Readonly<Record<number, MigrationStep>>;
   config?: Partial<{
     baseUrl: string;
     maxUploadBytes: number;
@@ -358,6 +361,7 @@ export async function testQueue(options: TestQueueOptions = {}): Promise<TestQue
     logger,
     hooks: options.hooks,
     fetchImpl: fetch.impl,
+    migrations: options.migrations,
     config: testConfig(options),
     providers: {
       locks,
@@ -390,11 +394,12 @@ export async function reopenQueue(
   return createOfflineQueue({
     authorizer,
     ownerKey: options.ownerKey ?? 'household:42',
-    storage: t.storage,
+    storage: options.storage ?? t.storage,
     clock: options.clock ?? t.clock,
     logger: t.logger,
     hooks: options.hooks,
     fetchImpl: fetch.impl,
+    migrations: options.migrations,
     config: testConfig({ ...options, fetchHandler: options.fetchHandler }),
     providers: {
       locks,
