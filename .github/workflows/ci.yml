@@ -29,3 +29,26 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny check advisories
+
+  # docs/OFFLINE-SYNC.md §11.0 — the JS lane for clients/offline (E1). Runs
+  # ALONGSIDE the Rust gates above; neither replaces the other. The
+  # bundle-size step reports the measured gz size per §3 (E1 reports the
+  # number; E2 owns staying under the 45 KB full-surface budget).
+  clients-offline:
+    name: JS gates (clients/offline: typecheck, unit tests, bundle-size)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/offline/.nvmrc
+          cache: npm
+          cache-dependency-path: clients/offline/package-lock.json
+      - run: npm ci
+        working-directory: clients/offline
+      - run: npm run check
+        working-directory: clients/offline
+      - run: npm test
+        working-directory: clients/offline
+      - run: npm run size
+        working-directory: clients/offline
