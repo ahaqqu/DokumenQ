@@ -8,3 +8,7 @@
 *.db-shm
 /data/
 /manifest/
+
+# clients/offline (docs/OFFLINE-SYNC.md §11.0) — JS toolchain artifacts
+clients/offline/node_modules/
+clients/offline/dist/
