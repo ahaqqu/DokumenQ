@@ -354,7 +354,10 @@ describe('no-Web-Locks fallback: compare-and-set writerEpoch + heartbeat (§7.1)
       clock: opts.clock,
       logger,
       fetchImpl: fetch.impl,
-      config: { baseUrl: BASE, maxUploadBytes: 10_000, triggers: NO_TRIGGERS },
+      // Pinned jitter: backoff schedules must be deterministic across tabs
+      // (a Math.random jitter > 25 s would make the frozen leader's item
+      // not-yet-due from B's clock's view — an order-dependent flake).
+      config: { baseUrl: BASE, maxUploadBytes: 10_000, random: () => 0.5, triggers: NO_TRIGGERS },
       providers: { locks: null, coordination: opts.coordination, broadcast: new FakeBroadcastProvider(opts.bus) },
     });
     queue.onStateChange((change) => events.push(change));
@@ -440,21 +443,12 @@ describe('no-Web-Locks fallback: compare-and-set writerEpoch + heartbeat (§7.1)
     const storage = createMemoryStorage();
     const clockA = new FakeClock();
     const clockB = new FakeClock();
-    const a = await epochTab({
-      coordination,
-      storage,
-      clock: clockA,
-      // Failing + long backoff: the claim stays held and no wakeup fires
-      // inside the 25 s advance (first retry is at +30 s).
-      fetchHandler: async () => { throw new TypeError('offline'); },
-    });
-    const b = await epochTab({ coordination, storage, clock: clockB });
-    // Rebuild A's queue with a long backoff curve: simplest is a second tab
-    // with its own config — so instead just use a dedicated long-backoff tab.
-    const aLong = await createOfflineQueue({
+    // The leader: failing network + a long backoff curve, so its claim stays
+    // held and no wakeup fires inside the 25 s advance (first retry at +30 s).
+    const leader = await createOfflineQueue({
       authorizer: new StubAuthorizer(),
       ownerKey: 'household:42',
-      storage: createMemoryStorage(),
+      storage,
       clock: clockA,
       logger: new RecordingLogger(),
       fetchImpl: (async () => { throw new TypeError('offline'); }) as unknown as typeof fetch,
@@ -466,10 +460,9 @@ describe('no-Web-Locks fallback: compare-and-set writerEpoch + heartbeat (§7.1)
       },
       providers: { locks: null, coordination, broadcast: null },
     });
-    void a;
-    void b;
+    const b = await epochTab({ coordination, storage, clock: clockB });
 
-    await aLong.enqueue({ kind: 'document', file: makeBlob('one'), mime: 'text/plain' });
+    await leader.enqueue({ kind: 'document', file: makeBlob('one'), mime: 'text/plain' });
     await settle();
     const claim = await coordination.get('writer');
     expect(claim).not.toBeNull();
@@ -480,11 +473,73 @@ describe('no-Web-Locks fallback: compare-and-set writerEpoch + heartbeat (§7.1)
     await settle();
     clockB.advance(25_000);
     await b.queue.sync();
-    expect(b.authorizer.calls.length).toBe(0);
+    expect(b.authorizer.calls.length).toBe(0); // fresh claimant stood down
 
     const refreshed = await coordination.get('writer');
     expect(refreshed!.holder).toBe(claim!.holder);
     expect(refreshed!.heartbeatAt).toBeGreaterThan(claim!.heartbeatAt);
+  });
+
+  it('a suspended leader stands down: a follower takes over, resume re-elects (E2-A2)', async () => {
+    const coordination = new FakeCoordinationStorage();
+    const storage = createMemoryStorage();
+    const clockA = new FakeClock();
+    const clockB = new FakeClock();
+    // A's network fails: its item ends in backoff, so A holds the claim.
+    const a = await epochTab({ coordination, storage, clock: clockA, fetchHandler: async () => { throw new TypeError('offline'); } });
+    const b = await epochTab({ coordination, storage, clock: clockB });
+
+    await a.queue.enqueue({ kind: 'document', file: makeBlob('one'), mime: 'text/plain' });
+    await settle();
+    expect((await a.queue.items())[0]!.state).toBe('failed'); // backoff pending
+    expect(await coordination.get('writer')).not.toBeNull(); // claim held
+
+    // A suspends (host policy, §7.2): it cannot act, so it must not keep the
+    // claim heartbeating forever (E2-A2 — a resumed follower would stand
+    // down indefinitely). Idle suspend releases IMMEDIATELY — no staleness
+    // wait needed.
+    a.queue.suspend('signed out');
+    await settle();
+    expect(await coordination.get('writer')).toBeNull();
+
+    // B takes over and drains its own item — the lock-out is gone.
+    const bView = await b.queue.enqueue({ kind: 'document', file: makeBlob('two'), mime: 'text/plain' });
+    await settle();
+    expect(b.authorizer.calls.length).toBe(1);
+    expect((await b.queue.items()).find((i) => i.id === bView.id)!.state).toBe('done');
+
+    // A resumes: re-elects through the normal CAS path (either re-claiming
+    // after B's idle release, or standing down while B's fresh claim holds —
+    // both are correct §7.1 outcomes); it never acts while suspended-then-
+    // resumed against a fresh foreign claim.
+    a.queue.resume();
+    await settle();
+    expect(await coordination.get('writer')).not.toBeNull(); // leadership exists (A or B)
+    expect(a.authorizer.calls.length).toBe(1); // no new attempt: A's item is still in backoff (its clock never moved)
+  });
+
+  it('a suspension landing MID-PASS releases the claim once the finishing item settles (E2-A2)', async () => {
+    const coordination = new FakeCoordinationStorage();
+    const storage = createMemoryStorage();
+    const clock = new FakeClock();
+    const gate = gated201();
+    const a = await epochTab({ coordination, storage, clock, fetchHandler: gate.handler });
+
+    await a.queue.enqueue({ kind: 'document', file: makeBlob('one'), mime: 'text/plain' });
+    await settle();
+    expect(await coordination.get('writer')).not.toBeNull(); // mid-pass, claim held
+
+    // Suspend while the PUT is in flight: the claim must STAY (no widened
+    // overlap — the finishing item completes first).
+    a.queue.suspend('signed out');
+    await settle();
+    expect(await coordination.get('writer')).not.toBeNull();
+
+    // The in-flight item settles; the drain loop breaks (suspended) and the
+    // pass-end predicate releases the claim.
+    gate.openDrain();
+    await settle();
+    expect(await coordination.get('writer')).toBeNull();
   });
 
   it('concurrent claimants on a stale record: exactly one CAS wins, exactly one uploads', async () => {
@@ -654,6 +709,62 @@ describe('status() — the §5.2/§7 state query API', () => {
     expect(queue2.status().suspendedReason).toBe('signed out');
     queue2.resume();
     expect(queue2.status().suspended).toBe(false);
+  });
+});
+
+describe('default mirror channel scoping (E2-B3)', () => {
+  // These use the REAL BroadcastChannel (Node ships an in-process one) with
+  // the facade's default providers — the only suite exercising the default
+  // mirror path end-to-end.
+  it('two queues over the SAME storage adopt each other’s records (shared scope)', async () => {
+    const storage = createMemoryStorage();
+    const clock = new FakeClock();
+    const make = async (): Promise<{ queue: Awaited<ReturnType<typeof createOfflineQueue>>; fetch: FetchMock }> => {
+      const fetch = new FetchMock(success201());
+      const queue = await createOfflineQueue({
+        authorizer: new StubAuthorizer(),
+        ownerKey: 'household:42',
+        storage,
+        clock,
+        logger: new RecordingLogger(),
+        fetchImpl: fetch.impl,
+        config: { baseUrl: BASE, maxUploadBytes: 10_000, triggers: NO_TRIGGERS },
+      });
+      return { queue, fetch };
+    };
+    const a = await make();
+    const b = await make();
+
+    const view = await a.queue.enqueue({ kind: 'document', file: makeBlob('shared'), mime: 'text/plain' });
+    await settle();
+    const bItem = (await b.queue.items()).find((i) => i.id === view.id);
+    expect(bItem).toBeDefined(); // same storage → same channel → adopted
+    expect(bItem!.state).toBe('done');
+  });
+
+  it('two queues over DIFFERENT storages never cross-adopt (scoped channels)', async () => {
+    const clock = new FakeClock();
+    const make = async (): Promise<{ queue: Awaited<ReturnType<typeof createOfflineQueue>>; fetch: FetchMock }> => {
+      const fetch = new FetchMock(success201());
+      const queue = await createOfflineQueue({
+        authorizer: new StubAuthorizer(),
+        ownerKey: 'household:42',
+        storage: createMemoryStorage(), // per-instance identity → its own channel
+        clock,
+        logger: new RecordingLogger(),
+        fetchImpl: fetch.impl,
+        config: { baseUrl: BASE, maxUploadBytes: 10_000, triggers: NO_TRIGGERS },
+      });
+      return { queue, fetch };
+    };
+    const a = await make();
+    const b = await make();
+
+    const view = await a.queue.enqueue({ kind: 'document', file: makeBlob('private'), mime: 'text/plain' });
+    await settle();
+    expect((await b.queue.items()).find((i) => i.id === view.id)).toBeUndefined(); // scoped away
+    expect((await a.queue.items())[0]!.state).toBe('done'); // A drains its own queue regardless
+    expect(b.fetch.callCount()).toBe(0); // and B never acted on A's record
   });
 });
 

@@ -241,10 +241,10 @@ export class OfflineEngine {
 
   /**
    * Take storage's records as the truth: rebuild the in-memory maps, split
-   * §9-foreign records out, and run crash recovery. Used at open AND at the
+   * §9-foreign records out, run crash recovery. Used at open AND at the
    * start of every leader pass (§7.1: storage is the truth at handover —
    * this closes the E1 caveat that two instances over one storage both act
-   * on the shared commit backlog, and makes crash handover correct).
+   * on the shared commit backlog).
    */
   private async absorb(loaded: QueueItem[], source: 'open' | 'pass'): Promise<void> {
     const records = new Map<string, QueueItem>();
@@ -346,8 +346,8 @@ export class OfflineEngine {
       syncedAt: null,
       protocolVersion: PROTOCOL_VERSION,
     };
-    // Own the record BEFORE the first persist (E1-A1): the ownership guard in
-    // persist() skips any write-back for a record the engine no longer holds.
+    // Own the record BEFORE the first persist (E1-A1): persist() skips any
+    // write-back for a record the engine no longer holds.
     this.records.set(item.id, item);
 
     if (input.file.size > this.config.maxUploadBytes) {
@@ -551,6 +551,11 @@ export class OfflineEngine {
     this.suspended = true;
     this.suspendReason = reason;
     this.clearWakeup();
+    // E2-A2 — a suspended instance cannot act, so it must not hold the §7.1
+    // claim: a suspended epoch leader keeps heartbeating forever and locks
+    // every resumed follower out. Release when idle (immediate takeover); a
+    // MID-PASS suspension releases via drain.ts's pass-end predicate.
+    if (!this.draining) void this.coordination.release().catch(() => {});
     this.logger.info('queue.suspended', {});
   }
 
@@ -968,11 +973,7 @@ export class OfflineEngine {
     });
   }
 
-  /**
-   * E2 (§7.1) — mirror intake: applies what another tab posted (see
-   * mirror.ts for the protocol rules). No re-post during application (loop
-   * prevention); the engine's own ops post through emit().
-   */
+  /** E2 (§7.1) — mirror intake (protocol rules in mirror.ts; no re-post during application). */
   private applyMirror(message: MirrorMessage): void {
     if (this.applyingMirror) return;
     this.applyingMirror = true;
@@ -984,11 +985,10 @@ export class OfflineEngine {
   }
 
   /**
-   * Emit to host listeners and mirror to other tabs. Mirroring carries the
-   * FULL record (blob included — a structured clone is cheap) so a follower
-   * can adopt it verbatim and a later handover reload stays exact. Mirror
-   * application never re-posts (loop prevention), and a disposed engine
-   * posts nothing.
+   * Emit to host listeners and mirror to other tabs (full record — blob
+   * included, structured-clone cheap — so followers adopt verbatim; see
+   * mirror.ts). Applied mirrors never re-post; a disposed engine posts
+   * nothing.
    */
   private emit(change: StateChange): void {
     this.emitChange(change);

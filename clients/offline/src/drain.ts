@@ -42,8 +42,11 @@ export async function runLeaderPass(host: DrainHost, coordination: MultiTabCoord
       // §7 drain-vs-idle: with nothing pending there is no reason to sit on
       // the (epoch-mode) claim — stand down and let the next trigger
       // re-elect. In Web Locks mode the lock is only ever held for the pass
-      // itself (§7.1), so there is nothing to release.
-      if (!Number.isFinite(host.earliestPendingMs())) {
+      // itself (§7.1), so there is nothing to release. E2-A2: a queue that
+      // was suspended mid-pass releases too — the finishing item settled and
+      // a suspended instance must never keep the claim (it cannot act, and
+      // its heartbeat would lock resumed followers out).
+      if (!Number.isFinite(host.earliestPendingMs()) || host.isSuspended()) {
         await host.release();
       }
     });

@@ -55,8 +55,17 @@ export function itemLockName(id: string): string {
   return `dokumenq-offline-item-${id}`;
 }
 
-/** §7.1 — the BroadcastChannel name for the state mirror. */
-export const MIRROR_CHANNEL_NAME = 'dokumenq-offline';
+/**
+ * §7.1 — the BroadcastChannel name PREFIX for the state mirror. The full
+ * channel is scoped to the queue's storage identity (E2-B3): same-origin
+ * queues over DIFFERENT storages never cross-adopt each other's records.
+ */
+export const MIRROR_CHANNEL_PREFIX = 'dokumenq-offline';
+
+/** E2-B3 — the mirror channel for a storage identity (absent → shared 'default' scope). */
+export function mirrorChannelFor(storageId?: string): string {
+  return `${MIRROR_CHANNEL_PREFIX}:${storageId ?? 'default'}`;
+}
 
 // --------------------------------------------------------------- Web Locks
 
@@ -124,9 +133,9 @@ function isRecordLike(value: unknown): boolean {
  * mirroring only — the poster never receives its own message (platform
  * guarantee), which is what keeps mirror application from looping.
  */
-export function createDefaultBroadcastProvider(): BroadcastProvider | null {
+export function createDefaultBroadcastProvider(channelName: string = mirrorChannelFor()): BroadcastProvider | null {
   if (typeof BroadcastChannel !== 'function') return null;
-  const channel = new BroadcastChannel(MIRROR_CHANNEL_NAME);
+  const channel = new BroadcastChannel(channelName);
   return {
     post(message) {
       try {

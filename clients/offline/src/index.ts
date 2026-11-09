@@ -41,8 +41,9 @@ import {
   createDefaultLockProvider,
   createIndexedDbCoordinationStorage,
   itemLockName,
+  mirrorChannelFor,
   resolveMultiTabCoordinator,
-  MIRROR_CHANNEL_NAME,
+  MIRROR_CHANNEL_PREFIX,
   SYNC_LOCK_NAME,
 } from './multitab.ts';
 import { isAllowedMime, MEDIA_ALLOWLIST, normalizeMime, sanitizeFilename } from './upload.ts';
@@ -99,7 +100,14 @@ export type { ServiceWorkerWakeSource } from './triggers.ts';
 
 export { QueueDisposedError, IdentityMismatchError };
 export { createIndexedDbStorage, createMemoryStorage, createIndexedDbCoordinationStorage };
-export { createDefaultLockProvider, createDefaultBroadcastProvider, SYNC_LOCK_NAME, itemLockName, MIRROR_CHANNEL_NAME };
+export {
+  createDefaultLockProvider,
+  createDefaultBroadcastProvider,
+  mirrorChannelFor,
+  SYNC_LOCK_NAME,
+  itemLockName,
+  MIRROR_CHANNEL_PREFIX,
+};
 export { isAllowedMime, MEDIA_ALLOWLIST, normalizeMime, sanitizeFilename };
 export { IDB_DB_NAME, IDB_STORE_NAME, PROTOCOL_VERSION };
 export { attachServiceWorkerWake };
@@ -186,7 +194,10 @@ export async function createOfflineQueue(options: CreateOfflineQueueOptions): Pr
         ? createIndexedDbCoordinationStorage()
         : null
       : providers.coordination;
-  const broadcast = providers.broadcast === undefined ? createDefaultBroadcastProvider() : providers.broadcast;
+  // E2-B3 — the default mirror channel is scoped to the storage identity, so
+  // same-origin queues over different storages never cross-adopt records.
+  const broadcast =
+    providers.broadcast === undefined ? createDefaultBroadcastProvider(mirrorChannelFor(storage.storageId)) : providers.broadcast;
   const coordinator = await resolveMultiTabCoordinator(locks, coordination, clock, logger);
 
   const listeners = new Set<(change: StateChange) => void>();

@@ -177,6 +177,15 @@ export interface QueueStorage {
   put(item: QueueItem): Promise<void>;
   delete(id: string): Promise<void>;
   close(): Promise<void>;
+  /**
+   * E2-B3 — optional stable identity (e.g. the IndexedDB database name)
+   * scoping same-origin coordination surfaces: the default BroadcastChannel
+   * mirror channel is derived from it, so two queues over DIFFERENT
+   * storages never cross-adopt each other's records. Absent → the shared
+   * 'default' scope (a host running several queues over unnamed custom
+   * backends must pass an explicit `providers.broadcast` per queue).
+   */
+  readonly storageId?: string;
 }
 
 /** §3/§5.2 — host metadata hand-off, delivered at-least-once until it resolves. */

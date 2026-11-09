@@ -39,10 +39,17 @@ beforeAll(async () => {
   server = await startServer({ binary: binary! });
   app = await server.registerApp();
   // A second instance with a throttled per-subject upload bucket for the
-  // real-429 test (the rate limit env is per-process).
+  // §11.2 named resilience test (the rate limit env is per-process): 18/min
+  // so a 20-item drain overflows by exactly 2, and the token bucket's
+  // continuous refill (per_min/60 per second) lets the limited items
+  // complete within seconds of real time.
   rateLimitedServer = await startServer({
     binary: binary!,
-    env: { DOKUMENQ_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN: '2', DOKUMENQ_RATE_LIMIT_IP_PER_MIN: '10000' },
+    env: {
+      DOKUMENQ_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN: '18',
+      DOKUMENQ_RATE_LIMIT_IP_PER_MIN: '10000',
+      DOKUMENQ_RATE_LIMIT_AUTHORIZE_APP_PER_MIN: '10000',
+    },
   });
   rateLimitedApp = await rateLimitedServer.registerApp();
 }, 600_000);
@@ -67,6 +74,14 @@ async function makeQueue(
   options?: {
     putGate?: (docId: string) => Promise<void> | void;
     onPut?: (docId: string) => 'pass' | Response | Promise<'pass' | Response>;
+    /**
+     * A1 (E2 review) — applied AFTER the real fetch: the PUT has already
+     * reached the server. Return `response` to pass it through; THROW to
+     * swallow a response the server really produced (the lost-response
+     * shape §11.2 requires — the retry must genuinely hit the 409 replay
+     * guard, never a pre-fetch fake).
+     */
+    onPutResponse?: (docId: string, response: Response) => Promise<Response>;
     backoff?: { baseMs: number; maxMs: number };
     hooks?: { onCommitted: (item: QueueItemView) => Promise<void> };
   },
@@ -87,7 +102,11 @@ async function makeQueue(
       }
       if (options?.putGate !== undefined) await options.putGate(docId);
     }
-    return fetch(input, init);
+    const response = await fetch(input, init);
+    if (init?.method === 'PUT' && options?.onPutResponse !== undefined) {
+      return await options.onPutResponse(decodeURIComponent(url.pathname.split('/').pop() ?? ''), response);
+    }
+    return response;
   };
   const queue = await createOfflineQueue({
     authorizer,
@@ -117,14 +136,17 @@ async function drainUntil(
   clock: FakeClock,
   done: () => boolean | Promise<boolean>,
   maxMs = 20_000,
+  pacing?: { stepMs?: number; realSleepMs?: number },
 ): Promise<void> {
+  const stepMs = pacing?.stepMs ?? 500;
+  const realSleepMs = pacing?.realSleepMs ?? 40;
   const deadline = Date.now() + maxMs;
   for (;;) {
     if (await done()) return;
     if (Date.now() > deadline) throw new Error('drainUntil: condition not met in time');
-    clock.advance(500);
+    clock.advance(stepMs);
     await queue.sync();
-    for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    for (let i = 0; i < realSleepMs / 5; i++) await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
 
@@ -162,16 +184,22 @@ describe('integration: happy path + integrity (§11.2)', () => {
 });
 
 describe('integration: the OQ-3 exactly-once gate across a lost response (§5.1, §11.2)', () => {
-  it('a PUT that succeeds server-side but is lost client-side reconciles through the 409 payload — exactly one document', async () => {
+  it('a PUT that succeeds server-side but is lost client-side reconciles through the REAL 409 payload — exactly one document', async () => {
     const fx = { server: server!, app: app! };
-    let lostFirstPut = true;
+    // A1 (E2 review) — forward-then-swallow at the NETWORK layer: the first
+    // PUT actually reaches the server (which writes the object and answers
+    // 201), and only the CLIENT-side response is discarded. The retry must
+    // therefore hit the real replay guard and answer 409 + error.existing.
+    const realPutStatuses: number[] = [];
+    let swallowed = false;
     const t = await makeQueue(fx, {
-      onPut: async () => {
-        if (!lostFirstPut) return 'pass';
-        lostFirstPut = false;
-        // The server WRITES the object (the request completes there), but the
-        // client's response is lost — the classic lost-response retry.
-        return new Response('gateway gone', { status: 502 }); // classified retryable(server), nothing recorded client-side
+      onPutResponse: async (_docId, response) => {
+        realPutStatuses.push(response.status);
+        if (!swallowed) {
+          swallowed = true;
+          throw new TypeError('simulated lost response'); // server-side 201, client sees network failure
+        }
+        return response;
       },
     });
 
@@ -186,8 +214,11 @@ describe('integration: the OQ-3 exactly-once gate across a lost response (§5.1,
     expect(item.state).toBe('done');
     expect(item.serverDocId).toBe(view.id);
     expect(item.sha256).toBe(digest);
-    expect(t.putCalls.length).toBeGreaterThanOrEqual(2); // the retry happened
-    // The retry PUT answered 409 with the existing payload (digest equal) —
+    // The server received BOTH attempts: the first answered 201 (swallowed
+    // client-side), the retry genuinely hit the replay guard and answered
+    // 409 reconcile (digest-equal existing payload).
+    expect(realPutStatuses).toEqual([201, 409]);
+    expect(item.attempts).toBe(2); // both attempts consumed (§5.5)
     // OQ-3(i) reconcile — so no second document can exist.
     const docs = await t.authorizer.listDocuments(OWNER);
     expect(docs.filter((d) => d.docId === view.id)).toHaveLength(1);
@@ -292,33 +323,84 @@ describe('integration: oldest-first drain ordering (§5.5)', () => {
   });
 });
 
-describe('integration: 429 + Retry-After honored end-to-end (§5.3, §11.2)', () => {
-  it('the real rate limiter answers 429 with Retry-After and the engine records it over the curve', async () => {
+describe('integration: 20-item drain under the real per-subject bucket (§11.2)', () => {
+  it('drains 20 items: the real bucket 429s the overflow with Retry-After, honours it over the curve, and every limited item completes', async () => {
     const fx = { server: rateLimitedServer!, app: rateLimitedApp! };
-    const t = await makeQueue(fx);
+    // Hold every PUT until all 20 items are enqueued, then release: the
+    // drain burst outruns the bucket's continuous refill (per_min/60 per
+    // second), so the overflow is deterministically 2 — not refill-dependent.
+    const held: Array<() => void> = [];
+    let gateOpen = false;
+    const t = await makeQueue(fx, {
+      putGate: async () => {
+        if (gateOpen) return;
+        await new Promise<void>((resolve) => held.push(resolve));
+      },
+    });
     const views: string[] = [];
-    for (let i = 0; i < 4; i++) {
-      const bytes = new TextEncoder().encode(`rate-${i}`);
+    // Booking evidence: the engine computes nextAttemptAt = now + retryAfter·1000
+    // synchronously with the failure emit — capture the clock AT the event so
+    // the arithmetic assertion is exact regardless of later loop advances.
+    const bookedAt = new Map<string, number>();
+    t.queue.onStateChange((change) => {
+      if (change.type === 'transition' && change.item.failure?.code === 'rate-limited') {
+        bookedAt.set(change.item.id, t.clock.now());
+      }
+    });
+    for (let i = 0; i < 20; i++) {
+      const bytes = new TextEncoder().encode(`bucket-${i}`);
       const view = await t.queue.enqueue({ kind: 'document', file: new Blob([bytes]), mime: 'text/plain' });
       views.push(view.id);
-      t.clock.advance(1);
+      t.clock.advance(1); // strictly increasing createdAt — §5.5 oldest-first
     }
-    await drainUntil(t.queue, t.clock, async () => (await t.queue.items()).every((i) => i.state !== 'queued'), 30_000);
-
-    const items = await t.queue.items();
-    const states = items.map((i) => ({ id: i.id, state: i.state, code: i.failure?.code }));
-    const uploaded = items.filter((i) => i.state === 'done');
-    const limited = items.filter((i) => i.failure?.code === 'rate-limited');
-    expect(uploaded.length).toBe(2); // the per-subject bucket (2/min) admitted exactly two
-    expect(limited.length).toBe(2); // the rest answered 429
+    gateOpen = true;
+    for (const release of held.splice(0)) release();
+    // First pass: the bucket (18/min) admits exactly 18; the overflow answers
+    // the REAL 429 + Retry-After (the server's token bucket refills
+    // continuously, so the hint is a few seconds out). The condition waits
+    // for the pass to fully settle (done-or-failed — a `!== 'queued'` check
+    // races an item sitting mid-preparing/uploading and snapshots early).
+    await drainUntil(
+      t.queue,
+      t.clock,
+      async () => (await t.queue.items()).every((i) => i.state === 'done' || i.state === 'failed'),
+      60_000,
+    );
+    const snapshot = (await t.queue.items()).map((i) => ({
+      id: i.id,
+      state: i.state,
+      code: i.failure?.code,
+      retryAfter: i.failure?.retryAfter,
+      nextAttemptAt: i.nextAttemptAt,
+    }));
+    const done = snapshot.filter((i) => i.state === 'done');
+    const limited = snapshot.filter((i) => i.code === 'rate-limited');
+    expect(done.length).toBe(18); // the real bucket admitted exactly its capacity
+    expect(limited.length).toBe(2); // the overflow answered 429
     for (const item of limited) {
-      const retryAfter = item.failure!.retryAfter!;
-      expect(retryAfter).toBeGreaterThanOrEqual(1); // the REAL header, parsed and honoured
-      // Retry-After always wins over the backoff curve (§5.5): nextAttemptAt
-      // = now + retryAfter·1000 exactly.
-      expect(item.nextAttemptAt - t.clock.now()).toBe(retryAfter * 1000);
+      expect(item.retryAfter!).toBeGreaterThanOrEqual(1); // the REAL header, parsed and honoured
+      // Retry-After always wins over the backoff curve (§5.5):
+      // nextAttemptAt = booking time + retryAfter·1000 exactly.
+      expect(item.nextAttemptAt - bookedAt.get(item.id)!).toBe(item.retryAfter! * 1000);
     }
-    void states;
-  });
+    // Retry-After honored end-to-end: the limited items COMPLETE once the
+    // server's bucket refills. The refill runs in REAL seconds, so this loop
+    // paces fake time ≈ real time — the engine's retries land on the
+    // server's actual cadence instead of out-running it.
+    await drainUntil(
+      t.queue,
+      t.clock,
+      async () => (await t.queue.items()).every((i) => i.state === 'done'),
+      120_000,
+      { stepMs: 1_000, realSleepMs: 1_000 },
+    );
+    expect((await t.queue.items()).every((i) => i.state === 'done')).toBe(true);
+    // All twenty documents exist server-side, digests intact.
+    const docs = await t.authorizer.listDocuments(OWNER);
+    expect(docs.length).toBe(20);
+    for (const v of views) {
+      expect(docs.find((d) => d.docId === v)).toBeDefined();
+    }
+  }, 200_000);
 });
 });
