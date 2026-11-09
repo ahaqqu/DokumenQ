@@ -19,23 +19,20 @@ Delivered: E1 core (PR #28), E2 triggers + resilience (PR #30), E3 hardening
 
 ## 1. Install
 
-The package is consumed as a **version-pinned source dependency** — a git
-dependency at an immutable SHA (this repo is private; there is no registry,
-OFFLINE-SYNC.md §3). RumaQ resolves the sources at build time:
+The package is consumed as a **version-pinned source dependency** — sources
+resolved at an immutable commit SHA of this repo (this repo is private; there
+is no registry, OFFLINE-SYNC.md §3). Either mechanism works:
 
-```jsonc
-// host package.json
-{
-  "dependencies": {
-    "@dokumenq/offline": "github:ahaqqu/DokumenQ#<commit-sha>" // subtree path: clients/offline
-  }
-}
-```
+- a **scripts-driven sync** into the host tree (the repo's existing
+  contract-sync convention): copy `clients/offline/src` at a pinned SHA into
+  the host repo and commit the result; or
+- a **git-subdirectory dependency** resolved by the host's tooling (a plain
+  `github:` specifier cannot target a subdirectory on its own).
 
 Zero runtime dependencies; TypeScript sources are the export target
-(`exports: "." → ./src/index.ts`). **Lazy-load it** — the engine is a chunk,
-not a startup dependency (measured size is CI-gated: ≤ 45 KiB gz full
-surface; currently 12.3 KiB gz).
+(`exports: "." → ./src/index.ts`) — the host's bundler compiles them.
+**Lazy-load it** — the engine is a chunk, not a startup dependency (measured
+size is CI-gated: ≤ 45 KiB gz full surface; currently 12.3 KiB gz).
 
 ## 2. The boundary — the hard rule
 

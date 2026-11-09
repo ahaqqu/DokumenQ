@@ -9,7 +9,10 @@ cutover) · depends on M1's API (DokumenQ#19).
 ## 0. Open questions for the owner (these gate E1)
 
 Three decisions are the owner's, not this document's. E1 (#21) must not start
-before OQ-2 and OQ-3 are answered — §13.
+before OQ-2 and OQ-3 are answered — §13. *(Resolved: all three decided before
+E1 started — OQ-3 = option (i) via PR #24, OQ-2 = option (b), OQ-1 = v1
+plaintext as shipped (encryption stays the v2 flag); the options below are
+kept as the decision record.)*
 
 ### OQ-3 — idempotency: client-chosen `doc_id` (server delta) or host reconcile?
 
