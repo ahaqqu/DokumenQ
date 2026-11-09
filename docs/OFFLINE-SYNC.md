@@ -1,9 +1,10 @@
 # Offline Sync Engine — client package spec (`clients/offline/`)
 
-Status: **DRAFT for owner review** · 2026-11-07 · reviewed on PR #20
-(findings A–O, all addressed here — §14) · Charter: ahaqqu/RumaQ#504
-(decision record) · ahaqqu/RumaQ#391 (storage cutover) · depends on M1's API
-(DokumenQ#19).
+Status: **ADOPTED — in implementation** · 2026-11-07 · reviewed on PR #20
+(findings A–O, all addressed here — §14) · E1 delivered (PR #28), E2
+delivered (PR #30), E3 delivered by the PR that carries this line ·
+Charter: ahaqqu/RumaQ#504 (decision record) · ahaqqu/RumaQ#391 (storage
+cutover) · depends on M1's API (DokumenQ#19).
 
 ## 0. Open questions for the owner (these gate E1)
 
@@ -45,10 +46,13 @@ bad_request` (never a 404, never silently replaced). The `documents.id` PK is
 minted at authorize time" and DESIGN.md §4.1 must be amended to say
 "app-supplied or minted".
 *(c) The 409 payload.* The replay guard stays exactly as it is
-(`document_id_taken` → `409`), and the 409 body gains the existing object's
-`{doc_id, size, sha256, mime}` **only when `documents.app_id` equals the
-signing app** — otherwise the same bare 409, so there is no cross-app
-existence oracle (DESIGN.md §2.3/§5.2). The digest's source of truth is `documents`
+(`document_exists` → `409`; the shipped M1 error code — this section's
+original draft text said `document_id_taken`), and the 409 body gains the
+existing object's `{doc_id, size, sha256, mime}` **only when
+`documents.app_id` equals the signing app** — otherwise the same bare 409,
+so there is no cross-app existence oracle (DESIGN.md §2.3/§5.2). Shipped as
+proposed by the M1.x delta (DokumenQ#24): the same-app 409 carries
+`error.existing {doc_id, size, sha256, mime}` (API.md §3.3/§7). The digest's source of truth is `documents`
 (DESIGN.md §3.2 "authoritative"), where `sha256` is written at commit from the
 streamed digest; `object_refs.sha256` is the same value by construction, so no
 new bookkeeping is needed and no second read path is introduced.
@@ -494,7 +498,13 @@ E1**, because they constrain the schema that E1 writes:
   record; it can only mark it blocked.
 - **Migrations** (structured rewrites between `protocolVersion`s) are E3 and
   must be idempotent + resumable; until one exists, an unknown version is
-  refused rather than guessed.
+  refused rather than guessed. *E3 delivered the mechanism:* records older
+  than the engine migrate stepwise at load (registry in `src/version.ts`),
+  each step pure and stamp-gated (idempotent), one record = one atomic put
+  (resumable across crashes); a below-current version with no registered
+  step is refused, never guessed. No migration has ever shipped — E1, E2 and
+  E3 all write `protocolVersion` 1, so records move across the milestones
+  without any rewrite.
 
 ## 10. Threat model / device privacy (OQ-1)
 
@@ -566,25 +576,32 @@ E1**, because they constrain the schema that E1 writes:
 
 ## 13. Implementation milestones
 
-- **M1.x (only if OQ-3 = (i)):** the authorize `doc_id` + 409-payload delta of
-  §0. Precedes E1; small, reviewed like any API change (DESIGN.md §2.4/§4.1
-  and API.md updated in the same PR).
-- **E1 — engine core:** package skeleton + **JS toolchain and CI lane**
-  (§11.0), queue + schema (§4), state machine + failure classes (§5.2/§5.3),
-  single signed PUT with the §6 integrity check, **versioning rules and
-  unknown-version refusal** (§9), retention/prune (§8), unit tests, bundle-size
-  report. PR against this repo.
-- **E2 — sync triggers + resilience:** Background Sync + fallbacks and the SW
-  wake rule (§7.1), backoff/`Retry-After`/drain policy, multi-tab + per-item
-  claims, the quota/identity blocked states, integration tests vs a real
-  instance.
-- **E3 — hardening + docs:** protocol/queue **migrations**, README +
-  integration guide for hosts, API.md cross-reference, final bundle report.
+- **M1.x (only if OQ-3 = (i)) — DELIVERED (PR #24):** the authorize `doc_id`
+  + 409-payload delta of §0. Precedes E1; small, reviewed like any API change
+  (DESIGN.md §2.4/§4.1 and API.md updated in the same PR). For §0(d) the
+  delta PR took the skip-the-reserve arm: an own-key re-authorize (live or
+  soft-deleted row) is lease-free, with stale-lease renewal by upsert — so a
+  reconcile authorize succeeds even at a full quota.
+- **E1 — engine core — DELIVERED (PR #28):** package skeleton + **JS
+  toolchain and CI lane** (§11.0), queue + schema (§4), state machine +
+  failure classes (§5.2/§5.3), single signed PUT with the §6 integrity
+  check, **versioning rules and unknown-version refusal** (§9), retention/
+  prune (§8), unit tests, bundle-size report. PR against this repo.
+- **E2 — sync triggers + resilience — DELIVERED (PR #30):** Background Sync +
+  fallbacks and the SW wake rule (§7.1), backoff/`Retry-After`/drain policy,
+  multi-tab + per-item claims, the quota/identity blocked states, integration
+  tests vs a real instance.
+- **E3 — hardening + docs — DELIVERED (this PR):** protocol/queue
+  **migrations** (§9 mechanism shipped; the registry is empty by fact — no
+  schema change has ever shipped), README + integration guide for hosts
+  (`clients/offline/README.md`, incl. the multi-queue-per-origin rules),
+  API.md cross-reference (API.md §11), final bundle report.
 
-Each milestone is its own PR, thermos-reviewed like every lane. **E1 is gated
-on OQ-2 and OQ-3** (both change the schema and the upload protocol); E1 can
-otherwise start as soon as M1 merges; RumaQ integration waits for the cutover
-(M1 → owner deploy steps → M2 drill → T8/#503 → embed).
+Each milestone is its own PR, thermos-reviewed like every lane. OQ-2 and
+OQ-3 were decided before E1 started (OQ-3 = option (i), delivered by PR #24;
+OQ-2 = option (b), hold + fail-closed — the engine's `ownerKey` discipline,
+§7.2). RumaQ integration waits for the cutover (M1 → owner deploy steps →
+M2 drill → T8/#503 → embed).
 
 **Follow-up outside this repo (owner-gate, unchanged by this PR):** DESIGN.md
 has no component (§2.1) or milestone row (§8) for this engine — only §6's

@@ -863,3 +863,54 @@ deltas:
 - **`prefix` list filter** (§6) — deferred until a consumer needs it.
 - **Node targeting + per-node hostnames** (§2.4/§4.1) — M3 multi-node; M1
   always mints for the serving node.
+
+---
+
+## 11. Offline sync engine (`clients/offline`) — contract cross-reference
+
+The offline sync engine ([`clients/offline/`](../clients/offline/README.md),
+spec [OFFLINE-SYNC.md](OFFLINE-SYNC.md)) is this repo's reference browser
+consumer of the byte path. It is a **host-agnostic transport**: the host app
+implements the `Authorizer` (the engine never calls
+[`POST /v1/authorize`](#41-post-v1authorize--mint-a-signed-url) itself and
+never holds the app token), and the engine performs exactly three kinds of
+server contact:
+
+| Engine contact | Endpoint | Consumed how |
+| --- | --- | --- |
+| Mint (via the HOST's backend only) | [`POST /v1/authorize`](#41-post-v1authorize--mint-a-signed-url) | The host backend authenticates its user, checks `ownerKey` against the subject (fail closed), then calls authorize with the app token and forwards `{url, doc_id}` to the browser. `put` intents carry the optional client `doc_id` — the engine's queue id, a lowercase UUID v4 (the server's canonical UUID form; ULIDs normalize to uppercase). A re-authorize for a key this app already holds is **lease-free** (§2.3 A7 own-key exclusion), which is what makes the reconcile re-authorize cheap. |
+| Bytes | [`PUT /v1/o/{doc_id}`](#33-put-v1odoc_id--receive-bytes) | One fresh signed URL per attempt (TTL ≤ 300 s — it is never persisted or reused); headers are exactly `content-type` + `content-disposition`, fetch options pinned (`credentials: 'omit'`, `mode: 'cors'`, `redirect: 'error'`, `referrerPolicy: 'no-referrer'`); the URL must be same-origin with the configured base URL or the engine refuses to send. |
+| Reachability probe | [`GET /v1/healthz`](#51-get-v1healthz) | One no-CORS, credential-free request as a **reachability hint only** (its opaque response cannot distinguish 200 from 503); the upload attempt itself is always the authoritative verdict. |
+
+Never consumed by the engine: `GET`/`HEAD /v1/o` (a `get` signature is
+host-side), the [`/v1/documents`](#4-app-token-endpoints) CRUD family
+(app-token surface — the host's metadata record is its own), and the admin
+surface.
+
+**Signed-PUT status → engine classification** (OFFLINE-SYNC.md §5.3; the
+[§3.3 enforcement order](#33-put-v1odoc_id--receive-bytes) and the
+[§6 envelope](#7-error-envelope) are the server side):
+
+| Server response | Engine classification | Engine behavior |
+| --- | --- | --- |
+| `201` + body `sha256` == the item digest | success | → `uploaded`; body `doc_id` must equal the URL's target or the response is refused |
+| `201` + `sha256` differs | permanent | corruption/engine bug — never re-uploaded |
+| `409` **same-app** with `error.existing {doc_id, size, sha256, mime}` | reconcile | digest **equal** → already-synced: advance as if the `201` had arrived (the OQ-3(i) exactly-once reconcile for a lost response); digest **different** → permanent conflict — same key, different bytes are never overwritten |
+| `409` **bare** (no `existing`) | permanent conflict | cross-app replay (the payload never crosses apps, §2.3) — the key is taken forever; discard and re-capture with a new id |
+| `404` ([uniform](#13-the-fail-closed-404-discipline)) | **ambiguous** | it is also the expired/tampered-signature answer — one fresh authorize + one immediate retry, then retryable(network); never permanent, never read as "the doc is gone" |
+| `400` | permanent | step 14 digest mismatch / empty body — retrying cannot change the answer |
+| `413` | blocked(quota) | phase discriminator: the per-object cap was checked locally at enqueue, so an upload-phase 413 is [aggregate quota](#41-post-v1authorize--mint-a-signed-url) (§2.3 A7) — recoverable, never permanent |
+| `415` | permanent | signed `z`/`t` mismatch, unlisted mime, sniff mismatch — the descriptor cannot be satisfied by retrying |
+| `429` + `Retry-After` | retryable(rate-limited) | `Retry-After` (seconds, ≥ 1) is honoured verbatim and wins over the backoff curve ([§6](#6-rate-limits-57)) |
+| `5xx` / `503` | retryable | disk watermark, fail-closed audit write — transient |
+| `fetch` throws / opaque response | retryable(network) | a thrown fetch is **not** proof of offline (includes the missing-`allowed_origins` preflight failure — register the browser origin, §5.3) |
+
+**Reconcile summary.** The engine persists the authorize response's `doc_id`
+verbatim (`serverDocId`, never assumed equal to the queue id) and re-derives
+the same document on every retry because the client-chosen `doc_id` is
+stable. A `409` with a digest match is the "already-synced" signal; a digest
+mismatch or a bare cross-app 409 is permanent; a second consecutive 404 is
+retryable. The `2^122` keyspace makes cross-app collisions non-enumerable
+(OFFLINE-SYNC.md §0(c) sanctions the bare-409 shape). A drain serializes one
+item at a time precisely because the [per-app authorize bucket](#6-rate-limits-57)
+is 60/min and the per-subject upload bucket is 20/min.
