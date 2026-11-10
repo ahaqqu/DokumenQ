@@ -1,29 +1,44 @@
 // Bundle-size report (OFFLINE-SYNC.md §3 budgets, §12): bundles the engine
-// with esbuild and reports raw + gzip size. E1 measured the core (≤ 25 KB gz,
-// informational); E2 owns the ≤ 45 KB gz FULL-SURFACE budget — this script
-// FAILS (exit 1) when the full surface is over budget, so the CI report is a
-// gate, not a note. Zero runtime dependencies — devDependencies never enter
-// the bundle.
-import { build } from 'esbuild';
-import { gzipSync } from 'node:zlib';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+// with the Vite+ toolchain (Vite/Rolldown) and reports raw + gzip size. E1
+// measured the core (≤ 25 KB gz, informational); E2 owns the ≤ 45 KB gz
+// FULL-SURFACE budget — this script FAILS (exit 1) when the full surface is
+// over budget, so the CI report is a gate, not a note. Zero runtime
+// dependencies — devDependencies never enter the bundle.
+//
+// The bundler is the toolchain's own (no separate esbuild devDependency):
+// same config the package would build with, so the number tracks what a host
+// actually ships.
+import { build } from "vite-plus";
+import { gzipSync } from "node:zlib";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { readFile, rm } from "node:fs/promises";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const outDir = join(root, "dist/size");
 
-const result = await build({
-  entryPoints: [join(root, 'src/index.ts')],
-  bundle: true,
-  minify: true,
-  format: 'esm',
-  platform: 'browser',
-  target: 'es2022',
-  write: false,
-  legalComments: 'none',
-  logLevel: 'silent',
+await rm(outDir, { recursive: true, force: true });
+
+await build({
+  root,
+  configFile: false,
+  logLevel: "silent",
+  build: {
+    outDir,
+    emptyOutDir: true,
+    minify: true,
+    target: "es2022",
+    reportCompressedSize: false,
+    lib: {
+      entry: join(root, "src/index.ts"),
+      formats: ["es"],
+      fileName: () => "index.js",
+    },
+    rollupOptions: { external: [] },
+  },
 });
 
-const js = result.outputFiles[0].contents;
+const js = await readFile(join(outDir, "index.js"));
 const rawBytes = js.byteLength;
 const gzipBytes = gzipSync(js, { level: 9 }).byteLength;
 
@@ -44,8 +59,8 @@ const report = {
 
 console.log(JSON.stringify(report, null, 2));
 console.log(
-  `bundle-size: ${report.gzipKiB} KiB gz — full surface (45 KiB budget, E2 gate): ${report.underFullBudget ? 'OK' : 'OVER'}` +
-    ` · core reference (25 KiB, E1): ${report.underCoreBudget ? 'under' : 'over (informational)'}`,
+  `bundle-size: ${report.gzipKiB} KiB gz — full surface (45 KiB budget, E2 gate): ${report.underFullBudget ? "OK" : "OVER"}` +
+    ` · core reference (25 KiB, E1): ${report.underCoreBudget ? "under" : "over (informational)"}`,
 );
 if (!report.underFullBudget) {
   process.exitCode = 1;

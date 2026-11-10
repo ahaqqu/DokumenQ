@@ -12,8 +12,15 @@
 //! never rewritten by an older engine), and malformed payloads were already
 //! rejected by the provider's parse (multitab.ts).
 
-import type { BroadcastProvider, Clock, MirrorMessage, QueueItem, QueueItemView, StateChange } from './types.ts';
-import { isKnownVersion } from './version.ts';
+import type {
+  BroadcastProvider,
+  Clock,
+  MirrorMessage,
+  QueueItem,
+  QueueItemView,
+  StateChange,
+} from "./types.ts";
+import { isKnownVersion } from "./version.ts";
 
 /** What the mirror needs from the engine to apply a message (narrow seam). */
 export interface MirrorSink {
@@ -34,9 +41,9 @@ export interface MirrorSink {
 
 function isDue(item: QueueItem, now: number): boolean {
   const drainable =
-    item.state === 'queued' ||
-    item.state === 'uploaded' ||
-    (item.state === 'failed' && item.failure?.class === 'retryable');
+    item.state === "queued" ||
+    item.state === "uploaded" ||
+    (item.state === "failed" && item.failure?.class === "retryable");
   return drainable && item.nextAttemptAt <= now;
 }
 
@@ -47,22 +54,22 @@ function isDue(item: QueueItem, now: number): boolean {
 export function applyMirrorMessage(message: MirrorMessage, sink: MirrorSink): boolean {
   if (sink.isDisposed()) return false;
   switch (message.type) {
-    case 'record': {
+    case "record": {
       if (!isKnownVersion(message.item)) return false; // §9 — never adopt/rewrite unknown versions
       const known = sink.adopt(message.item);
-      sink.emit({ type: known ? 'transition' : 'enqueue', item: viewOf(message.item) });
+      sink.emit({ type: known ? "transition" : "enqueue", item: viewOf(message.item) });
       // A mirrored due record must reach the drain even when our armed
       // wakeup is further out (the other tab's retry cleared backoff).
       if (isDue(message.item, sink.clock.now())) sink.kickIfDue(message.item);
       return true;
     }
-    case 'discarded': {
+    case "discarded": {
       const view = sink.drop(message.id);
       if (view === null) return false;
-      sink.emit({ type: 'discarded', item: { ...view, state: 'discarded', hasBlob: false } });
+      sink.emit({ type: "discarded", item: { ...view, state: "discarded", hasBlob: false } });
       return true;
     }
-    case 'cleared': {
+    case "cleared": {
       // Another tab's clear() (§7.2 logout): drop the in-memory copies;
       // storage is already empty on the other side, and the next pass
       // reload would converge anyway.
@@ -79,13 +86,17 @@ function viewOf(item: QueueItem): QueueItemView {
 }
 
 /** Post one engine-side state change to the mirror (full record for adoption). */
-export function postChangeToMirror(broadcast: BroadcastProvider, change: StateChange, records: ReadonlyMap<string, QueueItem>): void {
-  if (change.type === 'discarded') {
-    broadcast.post({ v: 1, type: 'discarded', id: change.item.id });
+export function postChangeToMirror(
+  broadcast: BroadcastProvider,
+  change: StateChange,
+  records: ReadonlyMap<string, QueueItem>,
+): void {
+  if (change.type === "discarded") {
+    broadcast.post({ v: 1, type: "discarded", id: change.item.id });
     return;
   }
   const record = records.get(change.item.id);
   if (record !== undefined) {
-    broadcast.post({ v: 1, type: 'record', item: record });
+    broadcast.post({ v: 1, type: "record", item: record });
   }
 }

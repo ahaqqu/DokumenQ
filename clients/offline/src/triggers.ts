@@ -32,20 +32,20 @@ import type {
   Logger,
   OfflineQueue,
   VisibilityProvider,
-} from './types.ts';
+} from "./types.ts";
 
 /** §7.1 — the message the host's service-worker glue posts to wake a client. */
-export const SW_WAKE_MESSAGE_TYPE = 'dokumenq-offline-wake';
+export const SW_WAKE_MESSAGE_TYPE = "dokumenq-offline-wake";
 
 /** §7.1 — the Background Sync tag the engine registers (one-shot; repeated registrations coalesce). */
-export const BACKGROUND_SYNC_TAG = 'dokumenq-offline-sync';
+export const BACKGROUND_SYNC_TAG = "dokumenq-offline-sync";
 
 /** Feature-detect Background Sync (§5.4): registration is behind detection, never assumed. */
 export function backgroundSyncSupported(): boolean {
-  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return false;
-  if (typeof ServiceWorkerRegistration === 'undefined') return false;
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return false;
+  if (typeof ServiceWorkerRegistration === "undefined") return false;
   // The canonical detection: the `sync` manager on the registration prototype.
-  return 'sync' in ServiceWorkerRegistration.prototype;
+  return "sync" in ServiceWorkerRegistration.prototype;
 }
 
 /** The `sync` manager shape (SyncManager is not in the DOM lib yet). */
@@ -61,23 +61,34 @@ interface SyncManagerLike {
  * guarantee. `navigator.serviceWorker.ready` is raced against a short
  * timeout so a page without a registered SW does not hang the trigger.
  */
-export function createDefaultBackgroundSyncProvider(clock: Clock, logger: Logger): BackgroundSyncProvider | null {
+export function createDefaultBackgroundSyncProvider(
+  clock: Clock,
+  logger: Logger,
+): BackgroundSyncProvider | null {
   if (!backgroundSyncSupported()) return null;
-  const ready = (globalThis as { navigator?: { serviceWorker?: { ready: Promise<ServiceWorkerRegistration> } } })
-    .navigator?.serviceWorker?.ready;
+  const ready = (
+    globalThis as { navigator?: { serviceWorker?: { ready: Promise<ServiceWorkerRegistration> } } }
+  ).navigator?.serviceWorker?.ready;
   if (!ready) return null;
   return {
     async register(tag) {
       try {
-        const timeout = new Promise<null>((resolve) => clock.setTimeout(() => resolve(null), 3_000));
+        const timeout = new Promise<null>((resolve) =>
+          clock.setTimeout(() => resolve(null), 3_000),
+        );
         const registration = await Promise.race([ready, timeout]);
-        const sync = registration === null ? undefined : (registration as unknown as { sync?: SyncManagerLike }).sync;
-        if (sync === undefined || typeof sync.register !== 'function') return false;
+        const sync =
+          registration === null
+            ? undefined
+            : (registration as unknown as { sync?: SyncManagerLike }).sync;
+        if (sync === undefined || typeof sync.register !== "function") return false;
         await sync.register(tag);
-        logger.debug('trigger.bg-sync-registered', { tag });
+        logger.debug("trigger.bg-sync-registered", { tag });
         return true;
       } catch (err) {
-        logger.debug('trigger.bg-sync-unavailable', { error: err instanceof Error ? err.message : String(err) });
+        logger.debug("trigger.bg-sync-unavailable", {
+          error: err instanceof Error ? err.message : String(err),
+        });
         return false;
       }
     },
@@ -90,7 +101,7 @@ export function createDefaultConnectivityProvider(
   clock: Clock,
   logger: Logger,
 ): ConnectivityProvider | null {
-  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return null;
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return null;
   return {
     onReachable(cb) {
       let probing = false;
@@ -105,13 +116,13 @@ export function createDefaultConnectivityProvider(
           const controller = new AbortController();
           const timer = clock.setTimeout(() => controller.abort(), 4_000);
           try {
-            await fetch(new URL('/v1/healthz', baseUrl).toString(), {
-              method: 'GET',
-              mode: 'no-cors',
-              cache: 'no-store',
-              credentials: 'omit',
-              redirect: 'error',
-              referrerPolicy: 'no-referrer',
+            await fetch(new URL("/v1/healthz", baseUrl).toString(), {
+              method: "GET",
+              mode: "no-cors",
+              cache: "no-store",
+              credentials: "omit",
+              redirect: "error",
+              referrerPolicy: "no-referrer",
               signal: controller.signal,
             });
             cb(); // opaque success — the network stack answered; the attempt decides the rest
@@ -125,27 +136,28 @@ export function createDefaultConnectivityProvider(
         }
       };
       const onOnline = (): void => {
-        logger.debug('trigger.online', {});
+        logger.debug("trigger.online", {});
         void probe();
       };
-      window.addEventListener('online', onOnline);
-      return () => window.removeEventListener('online', onOnline);
+      window.addEventListener("online", onOnline);
+      return () => window.removeEventListener("online", onOnline);
     },
   };
 }
 
 /** E2 (§5.5) — visibility-change surface. The cooldown is applied by `createVisibilityTrigger`. */
 export function createDefaultVisibilityProvider(logger: Logger): VisibilityProvider | null {
-  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return null;
+  if (typeof document === "undefined" || typeof document.addEventListener !== "function")
+    return null;
   return {
     onVisible(cb) {
       const listener = (): void => {
-        if (document.visibilityState !== 'visible') return;
-        logger.debug('trigger.visible', {});
+        if (document.visibilityState !== "visible") return;
+        logger.debug("trigger.visible", {});
         cb();
       };
-      document.addEventListener('visibilitychange', listener);
-      return () => document.removeEventListener('visibilitychange', listener);
+      document.addEventListener("visibilitychange", listener);
+      return () => document.removeEventListener("visibilitychange", listener);
     },
   };
 }
@@ -171,13 +183,14 @@ export function createVisibilityTrigger(
 
 /** The subset of `navigator.serviceWorker` the wake intake needs. */
 export interface ServiceWorkerWakeSource {
-  addEventListener(type: 'message', listener: (event: { data?: unknown }) => void): void;
-  removeEventListener(type: 'message', listener: (event: { data?: unknown }) => void): void;
+  addEventListener(type: "message", listener: (event: { data?: unknown }) => void): void;
+  removeEventListener(type: "message", listener: (event: { data?: unknown }) => void): void;
 }
 
 function defaultWakeSource(): ServiceWorkerWakeSource | null {
-  const sw = (globalThis as { navigator?: { serviceWorker?: ServiceWorkerWakeSource } }).navigator?.serviceWorker;
-  return sw && typeof sw.addEventListener === 'function' ? sw : null;
+  const sw = (globalThis as { navigator?: { serviceWorker?: ServiceWorkerWakeSource } }).navigator
+    ?.serviceWorker;
+  return sw && typeof sw.addEventListener === "function" ? sw : null;
 }
 
 /**
@@ -190,20 +203,23 @@ function defaultWakeSource(): ServiceWorkerWakeSource | null {
  * passes `providers.serviceWorkerWake: null`; a host with its own message
  * channel may also call `queue.sync()` directly instead.
  */
-export function attachServiceWorkerWake(queue: OfflineQueue, source?: ServiceWorkerWakeSource | null): () => void {
+export function attachServiceWorkerWake(
+  queue: OfflineQueue,
+  source?: ServiceWorkerWakeSource | null,
+): () => void {
   const target = source === undefined ? defaultWakeSource() : source;
   if (target === null) return () => {};
   const listener = (event: { data?: unknown }): void => {
     if (
       event?.data !== null &&
-      typeof event?.data === 'object' &&
-      (event.data as Record<string, unknown>)['type'] === SW_WAKE_MESSAGE_TYPE
+      typeof event?.data === "object" &&
+      (event.data as Record<string, unknown>)["type"] === SW_WAKE_MESSAGE_TYPE
     ) {
       void queue.sync();
     }
   };
-  target.addEventListener('message', listener);
-  return () => target.removeEventListener('message', listener);
+  target.addEventListener("message", listener);
+  return () => target.removeEventListener("message", listener);
 }
 
 // ------------------------------------------------------------- BG Sync wiring
@@ -221,7 +237,7 @@ export function createBackgroundSyncTrigger(
   if (provider === null) return () => {};
   return () => {
     void provider.register(BACKGROUND_SYNC_TAG).then((registered) => {
-      if (!registered) logger.debug('trigger.bg-sync-not-registered', {});
+      if (!registered) logger.debug("trigger.bg-sync-not-registered", {});
     });
   };
 }

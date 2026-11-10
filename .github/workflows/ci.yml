@@ -31,26 +31,30 @@ jobs:
       - run: cargo deny check advisories
 
   # docs/OFFLINE-SYNC.md §11.0 — the JS lane for clients/offline (E1). Runs
-  # ALONGSIDE the Rust gates above; neither replaces the other. The
-  # bundle-size step reports the measured gz size per §3 and — since E2 —
+  # ALONGSIDE the Rust gates above; neither replaces the other. Toolchain:
+  # Bun is the package manager (`bun.lock`, `packageManager`), Vite+ is the
+  # toolchain (`vp check` = oxfmt + oxlint + tsgo type-check, `vp test` =
+  # Vitest 5) on the pinned Node LTS the package targets — Bun installs,
+  # Node runs. The bundle-size step reports the measured gz size per §3 and
   # GATES the 45 KB full-surface budget (non-zero exit on overflow).
   clients-offline:
-    name: "JS gates (clients/offline: typecheck, unit tests, bundle-size)"
+    name: "JS gates (clients/offline: check, unit tests, bundle-size)"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/offline/.nvmrc
-          cache: npm
-          cache-dependency-path: clients/offline/package-lock.json
-      - run: npm ci
+      - run: bun install --frozen-lockfile
         working-directory: clients/offline
-      - run: npm run check
+      - run: bun run check
         working-directory: clients/offline
-      - run: npm test
+      - run: bun run test
         working-directory: clients/offline
-      - run: npm run size
+      - run: bun run size
         working-directory: clients/offline
 
   # docs/OFFLINE-SYNC.md §11.2 — integration vs a REAL instance (E2): boots
@@ -65,17 +69,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/offline/.nvmrc
-          cache: npm
-          cache-dependency-path: clients/offline/package-lock.json
-      - run: npm ci
+      - run: bun install --frozen-lockfile
         working-directory: clients/offline
-      - run: npm run check
+      - run: bun run check
         working-directory: clients/offline
       # Build once (repo root), then hand the binary to the harness
       # (DOKUMENQ_TEST_SERVER_BIN).
       - run: cargo build --quiet
-      - run: DOKUMENQ_TEST_SERVER_BIN=${{ github.workspace }}/target/debug/dokumenq npm run test:integration
+      - run: DOKUMENQ_TEST_SERVER_BIN=${{ github.workspace }}/target/debug/dokumenq bun run test:integration
         working-directory: clients/offline
