@@ -590,7 +590,10 @@ the app never sees topology; `/v1/authorize` is the only routing API.
 
 Single systemd unit per node (`dokumenq.service`), dedicated unprivileged `dokumenq` user,
 graceful SIGTERM drain, and restart limits that page instead of spin (`Restart=on-failure`,
-`RestartSec=5`, `StartLimitBurst=5`).
+`RestartSec=5`, plus the explicit guardrail pair `StartLimitIntervalSec=60` + `StartLimitBurst=5`
+in the `[Unit]` section: five failures inside 60 s put the unit in the failed state and monitoring
+pages — without the explicit interval, the default 10 s window can never trip a burst of 5 at
+5 s spacing (at most 2 starts fit in 10 s), so a crash loop would restart every 5 s forever, V33-C2).
 
 The original hardening list was a floor; amendment 1 pins the unit:
 

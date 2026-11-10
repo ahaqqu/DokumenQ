@@ -16,6 +16,14 @@ Description=DokumenQ — self-hosted file/attachment service (apps authorize, Do
 Documentation=https://github.com/ahaqqu/DokumenQ
 After=network-online.target
 Wants=network-online.target
+# Restart-limit guardrails (§7.1: page instead of spin). The interval MUST be
+# explicit and sized against RestartSec=5: five failures inside 60 s trip the
+# burst and the unit enters the failed state (monitoring pages) instead of
+# restarting every 5 s forever — the default 10 s window can never trip a
+# burst of 5 (at most 2 starts fit in 10 s), which would spin indefinitely.
+# Per systemd.unit(5) these are [Unit] settings.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -24,10 +32,10 @@ Group=dokumenq
 EnvironmentFile=/etc/dokumenq/dokumenq.env
 ExecStart=/usr/local/bin/dokumenq
 
-# Graceful drain on SIGTERM (§7.1); restarts page instead of spin.
+# Graceful drain on SIGTERM (§7.1); the StartLimit pair above pages when a
+# crash loop outlives the window.
 Restart=on-failure
 RestartSec=5
-StartLimitBurst=5
 
 # --- Hardening floor (§7.1 amendment 1) ---
 NoNewPrivileges=yes
