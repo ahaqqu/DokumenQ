@@ -167,10 +167,26 @@ const COORD_DB_NAME = "dokumenq-offline-coord";
 const COORD_STORE_NAME = "claims";
 
 /**
+ * R531-B4 — the coordination database name for a storage identity (absent →
+ * shared 'default' scope). Mirrors `mirrorChannelFor` (E2-B3): same-origin
+ * queues over DIFFERENT storages never share a writer claim row, so neither
+ * can stand the other down (epoch starvation). `createOfflineQueue` wires the
+ * auto-created coordination store with this name; constructing
+ * `createIndexedDbCoordinationStorage` DIRECTLY defaults to the legacy shared
+ * name `dokumenq-offline-coord` — the explicit-override path for a
+ * deliberately shared multi-queue claim (README §7).
+ */
+export function coordinationDbNameFor(storageId?: string): string {
+  return `${COORD_DB_NAME}:${storageId ?? "default"}`;
+}
+
+/**
  * Default coordination backend for the no-Web-Locks fallback: a dedicated
  * IndexedDB database holding the `writerEpoch` claim. Opened without a
  * version argument (§9 discipline). Every operation is one transaction, so
- * the CAS is atomic per origin.
+ * the CAS is atomic per origin. The `dbName` default is the legacy SHARED
+ * name — the engine's auto-created default instead scopes per storage
+ * identity via `coordinationDbNameFor` (R531-B4).
  */
 export function createIndexedDbCoordinationStorage(
   dbName: string = COORD_DB_NAME,
