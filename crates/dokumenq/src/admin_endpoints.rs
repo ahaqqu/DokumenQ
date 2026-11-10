@@ -476,9 +476,12 @@ pub(crate) async fn revoke_app(
 
 fn random_secret() -> String {
     use base64::Engine as _;
-    use rand::TryRngCore;
+    // rand 0.10 renamed the OS source: OsRng -> SysRng, TryRngCore -> TryRng.
+    // Deliberately the OS entropy source, not a PRNG: this is a 256-bit app
+    // secret shown once (§6), so it must come from the kernel CSPRNG.
+    use rand::TryRng;
     let mut buf = [0u8; 32];
-    rand::rngs::OsRng
+    rand::rngs::SysRng
         .try_fill_bytes(&mut buf)
         .expect("OS entropy source failed");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
