@@ -38,6 +38,7 @@ import {
 } from "./triggers.ts";
 import type { ServiceWorkerWakeSource } from "./triggers.ts";
 import {
+  coordinationDbNameFor,
   createDefaultBroadcastProvider,
   createDefaultLockProvider,
   createIndexedDbCoordinationStorage,
@@ -110,6 +111,7 @@ export type { MigrationStep } from "./version.ts";
 export { QueueDisposedError, IdentityMismatchError };
 export { createIndexedDbStorage, createMemoryStorage, createIndexedDbCoordinationStorage };
 export {
+  coordinationDbNameFor,
   createDefaultLockProvider,
   createDefaultBroadcastProvider,
   mirrorChannelFor,
@@ -135,7 +137,14 @@ export interface OfflineQueueProviders {
   locks?: LockProvider | null;
   /** §7.1 — the state mirror. Default: `BroadcastChannel('dokumenq-offline')` when available. */
   broadcast?: BroadcastProvider | null;
-  /** §7.1 fallback — writerEpoch claim storage. Default: a dedicated IndexedDB database (only when Web Locks are unavailable). */
+  /**
+   * §7.1 fallback — writerEpoch claim storage. Default (when auto-created,
+   * i.e. Web Locks are unavailable): a dedicated IndexedDB database scoped to
+   * the queue's storage identity — `coordinationDbNameFor(storage.storageId)`
+   * (R531-B4) — so same-origin queues over different storages never share a
+   * writer claim. Inject `createIndexedDbCoordinationStorage('dokumenq-offline-coord')`
+   * for the legacy deliberately-shared claim (README §7).
+   */
   coordination?: CoordinationStorage | null;
   /** §5.4 — Background Sync registration. Default: feature-detected `navigator.serviceWorker`. */
   backgroundSync?: BackgroundSyncProvider | null;
@@ -215,7 +224,13 @@ export async function createOfflineQueue(
   const coordination =
     providers.coordination === undefined
       ? locks === null
-        ? createIndexedDbCoordinationStorage()
+        ? // R531-B4 — the auto-created coordination store is scoped to the
+          // storage identity (mirroring the mirror channel, E2-B3): two
+          // same-origin queues over different storages never share a writer
+          // claim row, so neither starves the other. A deliberately shared
+          // claim stays reachable by injecting
+          // `createIndexedDbCoordinationStorage('dokumenq-offline-coord')`.
+          createIndexedDbCoordinationStorage(coordinationDbNameFor(storage.storageId))
         : null
       : providers.coordination;
   // E2-B3 — the default mirror channel is scoped to the storage identity, so

@@ -10,7 +10,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  coordinationDbNameFor,
   createDefaultLockProvider,
+  createIndexedDbCoordinationStorage,
   SYNC_LOCK_NAME,
   itemLockName,
   resolveMultiTabCoordinator,
@@ -856,6 +858,125 @@ describe("default mirror channel scoping (E2-B3)", () => {
     expect((await b.queue.items()).find((i) => i.id === view.id)).toBeUndefined(); // scoped away
     expect((await a.queue.items())[0]!.state).toBe("done"); // A drains its own queue regardless
     expect(b.fetch.callCount()).toBe(0); // and B never acted on A's record
+  });
+});
+
+describe("default coordination DB scoping (R531-B4 — claims scoped by storage identity)", () => {
+  /** One epoch-mode tab over the DEFAULT wiring (`locks: null`, coordination auto-created). */
+  async function defaultEpochTab(opts: {
+    storage: QueueStorage;
+    clock: FakeClock;
+    fetchHandler?: (input: URL, init: RequestInit) => Response | Promise<Response>;
+  }): Promise<{ queue: OfflineQueue; authorizer: StubAuthorizer; fetch: FetchMock }> {
+    const authorizer = new StubAuthorizer();
+    const fetch = new FetchMock(opts.fetchHandler ?? success201());
+    const queue = await createOfflineQueue({
+      authorizer,
+      ownerKey: "household:42",
+      storage: opts.storage,
+      clock: opts.clock,
+      logger: new RecordingLogger(),
+      fetchImpl: fetch.impl,
+      config: { baseUrl: BASE, maxUploadBytes: 10_000, triggers: NO_TRIGGERS },
+      providers: { locks: null }, // coordination + broadcast auto-created, scoped by storageId
+    });
+    return { queue, authorizer, fetch };
+  }
+
+  it("coordinationDbNameFor scopes by storage identity (absent → shared default)", () => {
+    expect(coordinationDbNameFor("dokumenq-offline-app")).toBe(
+      "dokumenq-offline-coord:dokumenq-offline-app",
+    );
+    expect(coordinationDbNameFor()).toBe("dokumenq-offline-coord:default");
+  });
+
+  it("two queues over DIFFERENT storages, default providers: each owns its claim — the second queue drains while the first's claim is held", async () => {
+    const clock = new FakeClock();
+    // A: failing network → its item ends in backoff and its claim stays held
+    // (§7 drain-vs-idle) in ITS scoped coordination DB.
+    const a = await defaultEpochTab({
+      storage: createMemoryStorage(),
+      clock,
+      fetchHandler: async () => {
+        throw new TypeError("offline");
+      },
+    });
+    // B: a DIFFERENT storage → a DIFFERENT scoped coordination DB.
+    const b = await defaultEpochTab({ storage: createMemoryStorage(), clock });
+    expect(a.queue.status().multiTab.mode).toBe("epoch"); // default coordination auto-created and usable
+    expect(b.queue.status().multiTab.mode).toBe("epoch");
+
+    await a.queue.enqueue({ kind: "document", file: makeBlob("one"), mime: "text/plain" });
+    await settle();
+    expect((await a.queue.items())[0]!.state).toBe("failed"); // backoff pending → claim held
+
+    // The pre-fix failure this pins (R531-B4): one shared claim row, B reads
+    // A's fresh claim and stands down for as long as A holds it (epoch
+    // starvation). With scoped claims, B claims its own row and drains.
+    await b.queue.enqueue({ kind: "document", file: makeBlob("two"), mime: "text/plain" });
+    await settle();
+    expect(b.authorizer.calls.length).toBe(1); // B acted — never starved
+    expect((await b.queue.items())[0]!.state).toBe("done");
+    expect(a.authorizer.calls.length).toBe(1); // A's own attempt only — no cross-action
+  });
+
+  it("two queues over the SAME storage, default providers: one shared claim row — the follower stands down and the leader drains both", async () => {
+    const gate = gated201();
+    const clock = new FakeClock();
+    const storage = createMemoryStorage();
+    const a = await defaultEpochTab({ storage, clock, fetchHandler: gate.handler });
+    const b = await defaultEpochTab({ storage, clock });
+
+    await a.queue.enqueue({ kind: "document", file: makeBlob("one"), mime: "text/plain" });
+    await settle();
+    expect(a.fetch.callCount()).toBe(1); // A mid-pass, claim held in the shared scoped DB
+
+    await b.queue.enqueue({ kind: "document", file: makeBlob("two"), mime: "text/plain" });
+    await settle();
+    expect(b.authorizer.calls.length).toBe(0); // B stood down — same storage IS one queue scope
+
+    gate.openDrain();
+    await settle();
+    await settle();
+    expect(a.authorizer.calls.length).toBe(2); // A drained both (B's mirrored record adopted)
+    expect((await b.queue.items()).map((i) => i.state)).toEqual(["done", "done"]);
+  });
+
+  it("the legacy shared claim stays reachable via the explicit override (transition path)", async () => {
+    const clock = new FakeClock();
+    const shared = createIndexedDbCoordinationStorage(); // legacy default: 'dokumenq-offline-coord'
+    const make = async (
+      fetchHandler: (input: URL, init: RequestInit) => Response | Promise<Response>,
+    ): Promise<{ queue: OfflineQueue; authorizer: StubAuthorizer; fetch: FetchMock }> => {
+      const authorizer = new StubAuthorizer();
+      const fetch = new FetchMock(fetchHandler);
+      const queue = await createOfflineQueue({
+        authorizer,
+        ownerKey: "household:42",
+        storage: createMemoryStorage(), // deliberately DIFFERENT storages + one shared claim DB
+        clock,
+        logger: new RecordingLogger(),
+        fetchImpl: fetch.impl,
+        config: { baseUrl: BASE, maxUploadBytes: 10_000, triggers: NO_TRIGGERS },
+        providers: { locks: null, coordination: shared, broadcast: null },
+      });
+      return { queue, authorizer, fetch };
+    };
+    const a = await make(async () => {
+      throw new TypeError("offline");
+    });
+    const b = await make(success201());
+
+    await a.queue.enqueue({ kind: "document", file: makeBlob("one"), mime: "text/plain" });
+    await settle();
+    expect((await a.queue.items())[0]!.state).toBe("failed"); // claim held
+
+    // Deliberately shared (README §7): B reads A's fresh claim and stands
+    // down — the multi-queue trap, now opt-in only.
+    await b.queue.enqueue({ kind: "document", file: makeBlob("two"), mime: "text/plain" });
+    await settle();
+    expect(b.authorizer.calls.length).toBe(0);
+    expect(b.fetch.callCount()).toBe(0);
   });
 });
 

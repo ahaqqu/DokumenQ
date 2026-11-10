@@ -433,7 +433,10 @@ Transport failures are classified by *this* table, never by
   the wrong moment (the user photographing a receipt in a shop). "IndexedDB
   writes guarded by the same lock" is explicitly **rejected**.
 - **No Web Locks (`navigator.locks` missing):** fall back to a
-  compare-and-set `writerEpoch` + heartbeat claim in IndexedDB; if the heartbeat
+  compare-and-set `writerEpoch` + heartbeat claim in IndexedDB (its own small
+  database, scoped to the queue's `storageId` — `dokumenq-offline-coord:<storageId>`
+  — so same-origin queues over different storages never share one writer claim,
+  R531-B4); if the heartbeat
   cannot be established either, **multi-tab sync is disabled** and surfaced
   (single-tab mode) rather than letting every tab upload.
 - **Service worker contexts:** Background Sync fires a `sync` event in the SW,
