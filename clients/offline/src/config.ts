@@ -7,7 +7,7 @@
 //! are rejected rather than ignored, so a host cannot sneak
 //! `appToken`/`authorization` past validation and hope the engine ignores it.
 
-import type { Clock, Logger } from './types.ts';
+import type { Clock, Logger } from "./types.ts";
 
 /** §3 — `config: { baseUrl, maxUploadBytes, maxAttempts?, backoff?, concurrency? }`. */
 export interface OfflineQueueConfig {
@@ -77,16 +77,16 @@ const DEFAULT_UPLOAD_TIMEOUT_MS = 300_000; // = DOKUMENQ_SIGNED_URL_TTL_MAX (API
 const DEFAULT_VISIBILITY_COOLDOWN_MS = 5_000; // §5.5 — per-origin visibility cooldown
 
 const KNOWN_KEYS: ReadonlySet<string> = new Set([
-  'baseUrl',
-  'maxUploadBytes',
-  'maxAttempts',
-  'backoff',
-  'concurrency',
-  'commitTimeoutMs',
-  'doneSettleMs',
-  'uploadTimeoutMs',
-  'triggers',
-  'random',
+  "baseUrl",
+  "maxUploadBytes",
+  "maxAttempts",
+  "backoff",
+  "concurrency",
+  "commitTimeoutMs",
+  "doneSettleMs",
+  "uploadTimeoutMs",
+  "triggers",
+  "random",
 ]);
 
 /**
@@ -100,13 +100,13 @@ const CREDENTIAL_KEY_PATTERN =
 export class ConfigError extends TypeError {
   constructor(message: string) {
     super(message);
-    this.name = 'ConfigError';
+    this.name = "ConfigError";
   }
 }
 
 function assertPlainObject(value: unknown): asserts value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new ConfigError('config must be a plain object');
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError("config must be a plain object");
   }
 }
 
@@ -115,7 +115,7 @@ function rejectCredentialKeys(keys: string[]): void {
   const offenders = keys.filter((k) => CREDENTIAL_KEY_PATTERN.test(k));
   if (offenders.length > 0) {
     throw new ConfigError(
-      `config contains credential-shaped key(s) [${offenders.join(', ')}]: the engine never holds tokens, ` +
+      `config contains credential-shaped key(s) [${offenders.join(", ")}]: the engine never holds tokens, ` +
         `credentials, or pre-signed URLs (docs/OFFLINE-SYNC.md §2). Authorization belongs to the injected ` +
         `Authorizer, implemented host-side.`,
     );
@@ -124,7 +124,10 @@ function rejectCredentialKeys(keys: string[]): void {
 
 function rejectCredentialValues(config: Record<string, unknown>): void {
   for (const [key, value] of Object.entries(config)) {
-    if (typeof value === 'string' && /bearer\s+[A-Za-z0-9+/_-]{8,}|hmac|sha256=[A-Za-z0-9]+|mac=[A-Za-z0-9_-]+/i.test(value)) {
+    if (
+      typeof value === "string" &&
+      /bearer\s+[A-Za-z0-9+/_-]{8,}|hmac|sha256=[A-Za-z0-9]+|mac=[A-Za-z0-9_-]+/i.test(value)
+    ) {
       throw new ConfigError(
         `config.${key} carries credential-looking content: the engine never holds tokens, credentials, ` +
           `or pre-signed URLs (docs/OFFLINE-SYNC.md §2).`,
@@ -135,7 +138,7 @@ function rejectCredentialValues(config: Record<string, unknown>): void {
 
 function requireNumber(config: Record<string, unknown>, key: string): number {
   const value = config[key];
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new ConfigError(`config.${key} must be a finite number`);
   }
   return value;
@@ -152,16 +155,16 @@ export function resolveConfig(raw: unknown): ResolvedConfig {
   const unknownKeys = keys.filter((k) => !KNOWN_KEYS.has(k));
   if (unknownKeys.length > 0) {
     throw new ConfigError(
-      `unknown config key(s) [${unknownKeys.join(', ')}]: the config shape is closed ` +
-        '(docs/OFFLINE-SYNC.md §3). If the engine ignored extra keys, a host could smuggle credentials past the §2 boundary.',
+      `unknown config key(s) [${unknownKeys.join(", ")}]: the config shape is closed ` +
+        "(docs/OFFLINE-SYNC.md §3). If the engine ignored extra keys, a host could smuggle credentials past the §2 boundary.",
     );
   }
 
   // baseUrl: http(s), no credentials/userinfo — it anchors the same-origin
   // check on every signed URL (§2.1).
-  const baseUrlRaw = raw['baseUrl'];
-  if (typeof baseUrlRaw !== 'string' || baseUrlRaw.length === 0) {
-    throw new ConfigError('config.baseUrl must be a non-empty string');
+  const baseUrlRaw = raw["baseUrl"];
+  if (typeof baseUrlRaw !== "string" || baseUrlRaw.length === 0) {
+    throw new ConfigError("config.baseUrl must be a non-empty string");
   }
   let baseUrl: URL;
   try {
@@ -169,104 +172,116 @@ export function resolveConfig(raw: unknown): ResolvedConfig {
   } catch {
     throw new ConfigError(`config.baseUrl is not a valid URL: ${baseUrlRaw.length} chars given`);
   }
-  if (baseUrl.protocol !== 'https:' && baseUrl.protocol !== 'http:') {
-    throw new ConfigError('config.baseUrl must be http(s)');
+  if (baseUrl.protocol !== "https:" && baseUrl.protocol !== "http:") {
+    throw new ConfigError("config.baseUrl must be http(s)");
   }
-  if (baseUrl.username !== '' || baseUrl.password !== '') {
-    throw new ConfigError('config.baseUrl must not carry credentials (userinfo)');
+  if (baseUrl.username !== "" || baseUrl.password !== "") {
+    throw new ConfigError("config.baseUrl must not carry credentials (userinfo)");
   }
 
-  const maxUploadBytes = requireNumber(raw, 'maxUploadBytes');
+  const maxUploadBytes = requireNumber(raw, "maxUploadBytes");
   if (!(maxUploadBytes > 0)) {
-    throw new ConfigError('config.maxUploadBytes must be > 0 (§5.6: the cap is host config)');
+    throw new ConfigError("config.maxUploadBytes must be > 0 (§5.6: the cap is host config)");
   }
 
-  const maxAttempts = raw['maxAttempts'] === undefined ? DEFAULT_MAX_ATTEMPTS : requireNumber(raw, 'maxAttempts');
+  const maxAttempts =
+    raw["maxAttempts"] === undefined ? DEFAULT_MAX_ATTEMPTS : requireNumber(raw, "maxAttempts");
   if (!(maxAttempts >= 1)) {
-    throw new ConfigError('config.maxAttempts must be >= 1');
+    throw new ConfigError("config.maxAttempts must be >= 1");
   }
 
-  const concurrency = raw['concurrency'] === undefined ? 1 : requireNumber(raw, 'concurrency');
+  const concurrency = raw["concurrency"] === undefined ? 1 : requireNumber(raw, "concurrency");
   if (concurrency !== 1) {
     throw new ConfigError(
-      'config.concurrency must be 1 in v1 (§5.5: one item in flight — /v1/authorize is 60/min per app, ' +
-        'the signed PUT 20/min per subject; multi-tab concurrency is E2 scope)',
+      "config.concurrency must be 1 in v1 (§5.5: one item in flight — /v1/authorize is 60/min per app, " +
+        "the signed PUT 20/min per subject; multi-tab concurrency is E2 scope)",
     );
   }
 
-  const backoffRaw = raw['backoff'];
+  const backoffRaw = raw["backoff"];
   let backoffBaseMs = DEFAULT_BACKOFF_BASE_MS;
   let backoffMaxMs = DEFAULT_BACKOFF_MAX_MS;
   if (backoffRaw !== undefined) {
     assertPlainObject(backoffRaw);
     const backoffKeys = Object.keys(backoffRaw);
-    const badBackoffKeys = backoffKeys.filter((k) => k !== 'baseMs' && k !== 'maxMs');
+    const badBackoffKeys = backoffKeys.filter((k) => k !== "baseMs" && k !== "maxMs");
     if (badBackoffKeys.length > 0) {
-      throw new ConfigError(`unknown config.backoff key(s) [${badBackoffKeys.join(', ')}]`);
+      throw new ConfigError(`unknown config.backoff key(s) [${badBackoffKeys.join(", ")}]`);
     }
-    if (backoffRaw['baseMs'] !== undefined) {
-      const v = backoffRaw['baseMs'];
-      if (typeof v !== 'number' || !(v > 0)) {
-        throw new ConfigError('config.backoff.baseMs must be > 0');
+    if (backoffRaw["baseMs"] !== undefined) {
+      const v = backoffRaw["baseMs"];
+      if (typeof v !== "number" || !(v > 0)) {
+        throw new ConfigError("config.backoff.baseMs must be > 0");
       }
       backoffBaseMs = v;
     }
-    if (backoffRaw['maxMs'] !== undefined) {
-      const v = backoffRaw['maxMs'];
-      if (typeof v !== 'number' || !(v > 0)) {
-        throw new ConfigError('config.backoff.maxMs must be > 0');
+    if (backoffRaw["maxMs"] !== undefined) {
+      const v = backoffRaw["maxMs"];
+      if (typeof v !== "number" || !(v > 0)) {
+        throw new ConfigError("config.backoff.maxMs must be > 0");
       }
       backoffMaxMs = v;
     }
     if (backoffMaxMs < backoffBaseMs) {
-      throw new ConfigError('config.backoff.maxMs must be >= baseMs (§5.5: capped curve)');
+      throw new ConfigError("config.backoff.maxMs must be >= baseMs (§5.5: capped curve)");
     }
   }
 
   const commitTimeoutMs =
-    raw['commitTimeoutMs'] === undefined ? DEFAULT_COMMIT_TIMEOUT_MS : requireNumber(raw, 'commitTimeoutMs');
-  if (!(commitTimeoutMs > 0)) throw new ConfigError('config.commitTimeoutMs must be > 0');
+    raw["commitTimeoutMs"] === undefined
+      ? DEFAULT_COMMIT_TIMEOUT_MS
+      : requireNumber(raw, "commitTimeoutMs");
+  if (!(commitTimeoutMs > 0)) throw new ConfigError("config.commitTimeoutMs must be > 0");
 
-  const doneSettleMs = raw['doneSettleMs'] === undefined ? 0 : requireNumber(raw, 'doneSettleMs');
-  if (!(doneSettleMs >= 0)) throw new ConfigError('config.doneSettleMs must be >= 0 (§8: default 0)');
+  const doneSettleMs = raw["doneSettleMs"] === undefined ? 0 : requireNumber(raw, "doneSettleMs");
+  if (!(doneSettleMs >= 0))
+    throw new ConfigError("config.doneSettleMs must be >= 0 (§8: default 0)");
 
   const uploadTimeoutMs =
-    raw['uploadTimeoutMs'] === undefined ? DEFAULT_UPLOAD_TIMEOUT_MS : requireNumber(raw, 'uploadTimeoutMs');
-  if (!(uploadTimeoutMs > 0)) throw new ConfigError('config.uploadTimeoutMs must be > 0');
+    raw["uploadTimeoutMs"] === undefined
+      ? DEFAULT_UPLOAD_TIMEOUT_MS
+      : requireNumber(raw, "uploadTimeoutMs");
+  if (!(uploadTimeoutMs > 0)) throw new ConfigError("config.uploadTimeoutMs must be > 0");
 
   // E2 (§5.4/§5.5) — trigger tuning; closed key set like every config surface.
-  const triggersRaw = raw['triggers'];
+  const triggersRaw = raw["triggers"];
   let syncOnOpen = true;
   let syncOnReconnect = true;
   let visibilityCooldownMs = DEFAULT_VISIBILITY_COOLDOWN_MS;
   if (triggersRaw !== undefined) {
     assertPlainObject(triggersRaw);
     const triggerKeys = Object.keys(triggersRaw);
-    const badTriggerKeys = triggerKeys.filter((k) => k !== 'syncOnOpen' && k !== 'syncOnReconnect' && k !== 'visibilityCooldownMs');
+    const badTriggerKeys = triggerKeys.filter(
+      (k) => k !== "syncOnOpen" && k !== "syncOnReconnect" && k !== "visibilityCooldownMs",
+    );
     if (badTriggerKeys.length > 0) {
-      throw new ConfigError(`unknown config.triggers key(s) [${badTriggerKeys.join(', ')}]`);
+      throw new ConfigError(`unknown config.triggers key(s) [${badTriggerKeys.join(", ")}]`);
     }
-    if (triggersRaw['syncOnOpen'] !== undefined) {
-      const v = triggersRaw['syncOnOpen'];
-      if (typeof v !== 'boolean') throw new ConfigError('config.triggers.syncOnOpen must be a boolean');
+    if (triggersRaw["syncOnOpen"] !== undefined) {
+      const v = triggersRaw["syncOnOpen"];
+      if (typeof v !== "boolean")
+        throw new ConfigError("config.triggers.syncOnOpen must be a boolean");
       syncOnOpen = v;
     }
-    if (triggersRaw['syncOnReconnect'] !== undefined) {
-      const v = triggersRaw['syncOnReconnect'];
-      if (typeof v !== 'boolean') throw new ConfigError('config.triggers.syncOnReconnect must be a boolean');
+    if (triggersRaw["syncOnReconnect"] !== undefined) {
+      const v = triggersRaw["syncOnReconnect"];
+      if (typeof v !== "boolean")
+        throw new ConfigError("config.triggers.syncOnReconnect must be a boolean");
       syncOnReconnect = v;
     }
-    if (triggersRaw['visibilityCooldownMs'] !== undefined) {
-      const v = triggersRaw['visibilityCooldownMs'];
-      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
-        throw new ConfigError('config.triggers.visibilityCooldownMs must be a finite number >= 0 (0 disables the trigger)');
+    if (triggersRaw["visibilityCooldownMs"] !== undefined) {
+      const v = triggersRaw["visibilityCooldownMs"];
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+        throw new ConfigError(
+          "config.triggers.visibilityCooldownMs must be a finite number >= 0 (0 disables the trigger)",
+        );
       }
       visibilityCooldownMs = v;
     }
   }
 
-  const random = raw['random'] === undefined ? Math.random : (raw['random'] as () => number);
-  if (typeof random !== 'function') throw new ConfigError('config.random must be a function');
+  const random = raw["random"] === undefined ? Math.random : (raw["random"] as () => number);
+  if (typeof random !== "function") throw new ConfigError("config.random must be a function");
 
   return {
     baseUrl,

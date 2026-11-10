@@ -16,13 +16,13 @@ import type {
   OfflineQueueHooks,
   QueueStorage,
   StateChange,
-} from '../src/types.ts';
-import { createOfflineQueue } from '../src/index.ts';
-import type { OfflineQueueProviders } from '../src/index.ts';
-import type { MigrationStep } from '../src/version.ts';
-import { createMemoryStorage } from '../src/queue.ts';
+} from "../src/types.ts";
+import { createOfflineQueue } from "../src/index.ts";
+import type { OfflineQueueProviders } from "../src/index.ts";
+import type { MigrationStep } from "../src/version.ts";
+import { createMemoryStorage } from "../src/queue.ts";
 
-export const BASE = 'https://dokumenq.example.test';
+export const BASE = "https://dokumenq.example.test";
 
 /** Deterministic clock with a manual timer queue (§3 injectable clock). */
 export class FakeClock implements Clock {
@@ -69,16 +69,16 @@ export class FakeClock implements Clock {
 export class RecordingLogger implements Logger {
   readonly calls: Array<{ level: string; message: string; fields: Record<string, unknown> }> = [];
   debug(message: string, fields: Record<string, unknown> = {}): void {
-    this.calls.push({ level: 'debug', message, fields });
+    this.calls.push({ level: "debug", message, fields });
   }
   info(message: string, fields: Record<string, unknown> = {}): void {
-    this.calls.push({ level: 'info', message, fields });
+    this.calls.push({ level: "info", message, fields });
   }
   warn(message: string, fields: Record<string, unknown> = {}): void {
-    this.calls.push({ level: 'warn', message, fields });
+    this.calls.push({ level: "warn", message, fields });
   }
   error(message: string, fields: Record<string, unknown> = {}): void {
-    this.calls.push({ level: 'error', message, fields });
+    this.calls.push({ level: "error", message, fields });
   }
 }
 
@@ -90,7 +90,10 @@ export function signedPutUrl(docId: string): string {
 export class StubAuthorizer implements Authorizer {
   readonly calls: AuthorizeOp[] = [];
   respond?:
-    | ((op: AuthorizeOp, callIndex: number) => Promise<{ url: string; docId: string }> | { url: string; docId: string })
+    | ((
+        op: AuthorizeOp,
+        callIndex: number,
+      ) => Promise<{ url: string; docId: string }> | { url: string; docId: string })
     | null;
 
   constructor(respond?: typeof StubAuthorizer.prototype.respond) {
@@ -111,14 +114,29 @@ export interface RecordedFetchCall {
   init: RequestInit;
 }
 
+/**
+ * The fetch contract's first argument is `URL | RequestInfo`, and `Request`
+ * stringifies to "[object Request]" — normalize explicitly so a recorded URL
+ * is always the real one (no Object#toString guessing).
+ */
+export function requestUrl(input: URL | RequestInfo): string {
+  if (input instanceof URL) return input.href;
+  if (input instanceof Request) return input.url;
+  return input;
+}
+
 export class FetchMock {
   readonly calls: RecordedFetchCall[] = [];
   constructor(
-    private readonly handler: (input: URL, init: RequestInit, callIndex: number) => Response | Promise<Response>,
+    private readonly handler: (
+      input: URL,
+      init: RequestInit,
+      callIndex: number,
+    ) => Response | Promise<Response>,
   ) {}
 
   readonly impl = async (input: URL | RequestInfo, init?: RequestInit): Promise<Response> => {
-    this.calls.push({ url: String(input), init: init ?? {} });
+    this.calls.push({ url: requestUrl(input), init: init ?? {} });
     return await this.handler(input as URL, init ?? {}, this.calls.length - 1);
   };
 
@@ -133,10 +151,14 @@ export class FetchMock {
   }
 }
 
-export function jsonResponse(status: number, payload: unknown, headers: Record<string, string> = {}): Response {
+export function jsonResponse(
+  status: number,
+  payload: unknown,
+  headers: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: { "content-type": "application/json", ...headers },
   });
 }
 
@@ -144,9 +166,9 @@ export function jsonResponse(status: number, payload: unknown, headers: Record<s
 export function opaqueResponse(): Response {
   return {
     status: 0,
-    type: 'opaque',
+    type: "opaque",
     headers: new Headers(),
-    text: async () => '',
+    text: async () => "",
   } as unknown as Response;
 }
 
@@ -164,7 +186,7 @@ export async function settle(rounds = 40): Promise<void> {
 }
 
 export function makeBlob(content: string | Uint8Array): Blob {
-  return new Blob([content as BlobPart], { type: 'application/octet-stream' });
+  return new Blob([content as BlobPart], { type: "application/octet-stream" });
 }
 
 // ---------------------------------------------------------------------------
@@ -230,6 +252,8 @@ export class FakeBroadcastProvider implements BroadcastProvider {
     // win the election race before adopters react.
     for (const provider of this.bus) {
       if (provider === this) continue; // the poster never receives its own message
+      // Handlers may unsubscribe themselves while we dispatch — snapshot first.
+      // oxlint-disable-next-line unicorn/no-useless-spread
       for (const handler of [...provider.handlers]) {
         queueMicrotask(() => handler(message));
       }
@@ -254,7 +278,11 @@ export class FakeCoordinationStorage implements CoordinationStorage {
   async get(_key: string): Promise<ClaimRecord | null> {
     return this.record === null ? null : { ...this.record };
   }
-  async compareAndSet(_key: string, expectedEpoch: number | null, next: ClaimRecord): Promise<boolean> {
+  async compareAndSet(
+    _key: string,
+    expectedEpoch: number | null,
+    next: ClaimRecord,
+  ): Promise<boolean> {
     this.casAttempts++;
     const current = this.record === null ? null : this.record.epoch;
     if (current !== expectedEpoch) return false;
@@ -304,7 +332,11 @@ export interface TestQueueOptions {
     doneSettleMs: number;
     uploadTimeoutMs: number;
     random: () => number;
-    triggers: Partial<{ syncOnOpen: boolean; syncOnReconnect: boolean; visibilityCooldownMs: number }>;
+    triggers: Partial<{
+      syncOnOpen: boolean;
+      syncOnReconnect: boolean;
+      visibilityCooldownMs: number;
+    }>;
   }>;
 }
 
@@ -355,7 +387,7 @@ export async function testQueue(options: TestQueueOptions = {}): Promise<TestQue
   const { locks, broadcast } = testProviders();
   const queue = await createOfflineQueue({
     authorizer,
-    ownerKey: options.ownerKey ?? 'household:42',
+    ownerKey: options.ownerKey ?? "household:42",
     storage,
     clock,
     logger,
@@ -385,7 +417,7 @@ export async function testQueue(options: TestQueueOptions = {}): Promise<TestQue
  * coordination (the E2 multi-tab suites build shared fakes explicitly).
  */
 export async function reopenQueue(
-  t: Pick<TestQueue, 'storage' | 'clock' | 'logger' | 'authorizer' | 'fetch'>,
+  t: Pick<TestQueue, "storage" | "clock" | "logger" | "authorizer" | "fetch">,
   options: Partial<TestQueueOptions> = {},
 ): Promise<OfflineQueue> {
   const authorizer = options.authorizer ?? t.authorizer;
@@ -393,7 +425,7 @@ export async function reopenQueue(
   const { locks, broadcast } = testProviders();
   return createOfflineQueue({
     authorizer,
-    ownerKey: options.ownerKey ?? 'household:42',
+    ownerKey: options.ownerKey ?? "household:42",
     storage: options.storage ?? t.storage,
     clock: options.clock ?? t.clock,
     logger: t.logger,
@@ -414,17 +446,20 @@ export async function reopenQueue(
 }
 
 /** Default success handler: 201 with the CORRECT sha256 for the uploaded body. */
-export function success201(overrides?: Partial<{ docId: string; sha256: string; size: number; mime: string }>) {
+export function success201(
+  overrides?: Partial<{ docId: string; sha256: string; size: number; mime: string }>,
+) {
   return async (input: URL, init: RequestInit): Promise<Response> => {
     const body = init.body instanceof ArrayBuffer ? new Uint8Array(init.body) : new Uint8Array(0);
-    const { sha256Hex } = await import('../src/upload.ts');
+    const { sha256Hex } = await import("../src/upload.ts");
     const digest = overrides?.sha256 ?? (await sha256Hex(body.buffer as ArrayBuffer));
     // API.md §3.3 — the 201 body's doc_id is THE ULID FROM THE URL PATH.
     return jsonResponse(201, {
-      doc_id: overrides?.docId ?? decodeURIComponent(new URL(input).pathname.split('/').pop() ?? ''),
+      doc_id:
+        overrides?.docId ?? decodeURIComponent(new URL(input).pathname.split("/").pop() ?? ""),
       sha256: digest,
       size: overrides?.size ?? body.byteLength,
-      mime: overrides?.mime ?? 'application/pdf',
+      mime: overrides?.mime ?? "application/pdf",
     });
   };
 }

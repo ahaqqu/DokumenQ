@@ -57,29 +57,43 @@ import type {
   RetryResult,
   StateChange,
   WakeupScheduler,
-} from './types.ts';
-import { QueueDisposedError } from './types.ts';
-import { isAllowedMime, normalizeMime, safeErrorMessage, sanitizeFilename, executeUploadAttempt, sha256Hex } from './upload.ts';
-import type { ResolvedConfig } from './config.ts';
-import { isKnownVersion, mayWriteRecord, MIGRATIONS, migrateRecord, PROTOCOL_VERSION, unsupportedVersionFailure } from './version.ts';
-import type { MigrationStep } from './version.ts';
-import { applyMirrorMessage, postChangeToMirror } from './mirror.ts';
-import type { MirrorSink } from './mirror.ts';
-import { computeQueueStatus } from './status.ts';
-import { runLeaderPass } from './drain.ts';
-import type { DrainHost } from './drain.ts';
+} from "./types.ts";
+import { QueueDisposedError } from "./types.ts";
+import {
+  isAllowedMime,
+  normalizeMime,
+  safeErrorMessage,
+  sanitizeFilename,
+  executeUploadAttempt,
+  sha256Hex,
+} from "./upload.ts";
+import type { ResolvedConfig } from "./config.ts";
+import {
+  isKnownVersion,
+  mayWriteRecord,
+  MIGRATIONS,
+  migrateRecord,
+  PROTOCOL_VERSION,
+  unsupportedVersionFailure,
+} from "./version.ts";
+import type { MigrationStep } from "./version.ts";
+import { applyMirrorMessage, postChangeToMirror } from "./mirror.ts";
+import type { MirrorSink } from "./mirror.ts";
+import { computeQueueStatus } from "./status.ts";
+import { runLeaderPass } from "./drain.ts";
+import type { DrainHost } from "./drain.ts";
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
-export { newQueueId, isUuidV4 } from './id.ts';
-import { newQueueId } from './id.ts';
+export { newQueueId, isUuidV4 } from "./id.ts";
+import { newQueueId } from "./id.ts";
 
 function isBlobLike(value: unknown): value is Blob {
   return (
     value !== null &&
-    typeof value === 'object' &&
-    typeof (value as Blob).arrayBuffer === 'function' &&
-    typeof (value as Blob).size === 'number'
+    typeof value === "object" &&
+    typeof (value as Blob).arrayBuffer === "function" &&
+    typeof (value as Blob).size === "number"
   );
 }
 
@@ -90,7 +104,7 @@ export function toView(item: QueueItem): QueueItemView {
 
 /** View of an unknown-version item (§9): blocked in MEMORY only, record untouched. */
 function toForeignView(item: QueueItem): QueueItemView {
-  return { ...toView(item), state: 'failed', failure: unsupportedVersionFailure(item) };
+  return { ...toView(item), state: "failed", failure: unsupportedVersionFailure(item) };
 }
 
 export interface EngineDeps {
@@ -114,12 +128,12 @@ export interface EngineDeps {
    * is versioned with the engine that owns the steps).
    */
   migrations?: Readonly<Record<number, MigrationStep>>;
-  emit(change: StateChange): void;
+  emit: (change: StateChange) => void;
 }
 
 export class OfflineEngine {
   private readonly config: ResolvedConfig;
-  private readonly authorizer: EngineDeps['authorizer'];
+  private readonly authorizer: EngineDeps["authorizer"];
   private readonly ownerKey: string;
   private readonly storage: QueueStorage;
   private readonly clock: Clock;
@@ -200,9 +214,9 @@ export class OfflineEngine {
       },
       onItemError: (item) =>
         this.applyFailure(item, {
-          class: 'retryable',
-          code: 'server',
-          message: 'internal engine error during attempt; retrying with backoff',
+          class: "retryable",
+          code: "server",
+          message: "internal engine error during attempt; retrying with backoff",
         }),
       isSuspended: () => this.suspended,
       isDisposed: () => this.disposed,
@@ -239,7 +253,9 @@ export class OfflineEngine {
               this.applyMirror(message);
             } catch (err) {
               // A malformed or hostile mirror must never break the state machine.
-              this.logger.warn('mirror.apply-error', { error: err instanceof Error ? err.message : String(err) });
+              this.logger.warn("mirror.apply-error", {
+                error: err instanceof Error ? err.message : String(err),
+              });
             }
           });
   }
@@ -247,7 +263,7 @@ export class OfflineEngine {
   /** Open storage, load records, apply §9 migration + refusal and crash recovery. */
   async load(): Promise<void> {
     await this.storage.open();
-    await this.absorb(await this.storage.loadAll(), 'open');
+    await this.absorb(await this.storage.loadAll(), "open");
   }
 
   /**
@@ -257,7 +273,7 @@ export class OfflineEngine {
    * storage is the truth at handover — this closes the E1 caveat that two
    * instances over one storage both act on the shared commit backlog).
    */
-  private async absorb(loaded: QueueItem[], source: 'open' | 'pass'): Promise<void> {
+  private async absorb(loaded: QueueItem[], source: "open" | "pass"): Promise<void> {
     const records = new Map<string, QueueItem>();
     const foreign = new Map<string, QueueItem>();
     const migrated: Array<{ item: QueueItem; from: number }> = [];
@@ -277,7 +293,10 @@ export class OfflineEngine {
         // §9 — unknown-NEWER item: never rewrite, never delete; blocked
         // overlay in memory only.
         foreign.set(item.id, item);
-        this.logger.warn('item.unknown-version', { itemId: item.id, protocolVersion: item.protocolVersion });
+        this.logger.warn("item.unknown-version", {
+          itemId: item.id,
+          protocolVersion: item.protocolVersion,
+        });
         continue;
       }
       if (!Number.isInteger(item.protocolVersion)) {
@@ -288,7 +307,10 @@ export class OfflineEngine {
         // EVERY open). Refuse it as foreign: never rewrite, never delete;
         // blocked overlay only.
         foreign.set(item.id, item);
-        this.logger.warn('item.corrupt-version', { itemId: item.id, protocolVersion: item.protocolVersion });
+        this.logger.warn("item.corrupt-version", {
+          itemId: item.id,
+          protocolVersion: item.protocolVersion,
+        });
         continue;
       }
       // §9 (E3) — record OLDER than this engine: migrate stepwise to the
@@ -297,7 +319,10 @@ export class OfflineEngine {
       const migratedItem = migrateRecord(item, this.migrations);
       if (migratedItem === null) {
         foreign.set(item.id, item);
-        this.logger.warn('item.unmigratable-version', { itemId: item.id, protocolVersion: item.protocolVersion });
+        this.logger.warn("item.unmigratable-version", {
+          itemId: item.id,
+          protocolVersion: item.protocolVersion,
+        });
         continue;
       }
       migrated.push({ item: migratedItem, from: item.protocolVersion });
@@ -313,27 +338,31 @@ export class OfflineEngine {
       // migration entirely), and the version stamp gates every step, so the
       // rewrite is idempotent (§9).
       await this.persist(item);
-      this.logger.info('item.migrated', { itemId: item.id, from, to: PROTOCOL_VERSION });
+      this.logger.info("item.migrated", { itemId: item.id, from, to: PROTOCOL_VERSION });
     }
     for (const item of this.records.values()) {
       // Crash recovery: an item stuck mid-flight from a crashed run goes
       // back to queued and re-runs the attempt — safe under OQ-3(i) because
       // the re-PUT reconciles through the 409 payload (§5.1).
-      if (item.state === 'preparing' || item.state === 'uploading') {
-        item.state = 'queued';
+      if (item.state === "preparing" || item.state === "uploading") {
+        item.state = "queued";
         item.failure = null;
         item.nextAttemptAt = 0;
         await this.persist(item);
-        this.logger.info('item.recovered', { itemId: item.id, from: 'mid-flight' });
-      } else if (item.state === 'failed' && item.failure === null) {
-        item.failure = { class: 'retryable', code: 'network', message: 'recovered without failure detail' };
+        this.logger.info("item.recovered", { itemId: item.id, from: "mid-flight" });
+      } else if (item.state === "failed" && item.failure === null) {
+        item.failure = {
+          class: "retryable",
+          code: "network",
+          message: "recovered without failure detail",
+        };
         await this.persist(item);
       }
     }
-    this.logger.info(source === 'open' ? 'queue.loaded' : 'queue.reloaded', {
+    this.logger.info(source === "open" ? "queue.loaded" : "queue.reloaded", {
       items: this.records.size,
       foreignItems: this.foreign.size,
-      store: 'dokumenq-offline-v1',
+      store: "dokumenq-offline-v1",
     });
   }
 
@@ -348,23 +377,23 @@ export class OfflineEngine {
     hashBytes?: unknown;
     metadata?: unknown;
   }): Promise<QueueItemView> {
-    if (this.disposed) throw new QueueDisposedError('enqueue');
-    if (typeof input.kind !== 'string' || input.kind.trim().length === 0) {
-      throw new TypeError('enqueue: kind must be a non-empty string');
+    if (this.disposed) throw new QueueDisposedError("enqueue");
+    if (typeof input.kind !== "string" || input.kind.trim().length === 0) {
+      throw new TypeError("enqueue: kind must be a non-empty string");
     }
     if (!isBlobLike(input.file)) {
-      throw new TypeError('enqueue: file must be a Blob');
+      throw new TypeError("enqueue: file must be a Blob");
     }
-    if (typeof input.mime !== 'string' || input.mime.trim().length === 0) {
-      throw new TypeError('enqueue: mime must be a non-empty string');
+    if (typeof input.mime !== "string" || input.mime.trim().length === 0) {
+      throw new TypeError("enqueue: mime must be a non-empty string");
     }
-    if (input.filename !== undefined && typeof input.filename !== 'string') {
-      throw new TypeError('enqueue: filename must be a string when present');
+    if (input.filename !== undefined && typeof input.filename !== "string") {
+      throw new TypeError("enqueue: filename must be a string when present");
     }
     let providedSha: string | null = null;
     if (input.hashBytes !== undefined) {
-      if (typeof input.hashBytes !== 'string' || !SHA256_HEX.test(input.hashBytes)) {
-        throw new TypeError('enqueue: hashBytes must be a 64-hex lowercase sha256 when present');
+      if (typeof input.hashBytes !== "string" || !SHA256_HEX.test(input.hashBytes)) {
+        throw new TypeError("enqueue: hashBytes must be a 64-hex lowercase sha256 when present");
       }
       providedSha = input.hashBytes.toLowerCase();
     }
@@ -382,7 +411,7 @@ export class OfflineEngine {
       sha256: null,
       bytes: input.file.size,
       metadata: input.metadata,
-      state: 'queued',
+      state: "queued",
       failure: null,
       attempts: 0,
       nextAttemptAt: 0,
@@ -399,17 +428,17 @@ export class OfflineEngine {
       // §5.6 — oversize fails at enqueue, BEFORE the blob is stored, with the
       // limit surfaced. Not hashed (§6 memory bound) — no bytes are kept.
       item.blob = null;
-      item.state = 'failed';
+      item.state = "failed";
       item.failure = {
-        class: 'permanent',
-        code: 'oversize',
+        class: "permanent",
+        code: "oversize",
         message: `file is ${input.file.size} bytes, over config.maxUploadBytes (${this.config.maxUploadBytes})`,
       };
       await this.persist(item);
       if (!this.active(item)) return toView(item); // cleared during enqueue — never surfaced
       const view = toView(item); // snapshot BEFORE the detached drain can mutate the record
-      this.emit({ type: 'enqueue', item: view });
-      this.logger.info('item.enqueued', { itemId: item.id, failed: 'oversize' });
+      this.emit({ type: "enqueue", item: view });
+      this.logger.info("item.enqueued", { itemId: item.id, failed: "oversize" });
       void this.kick();
       return view;
     }
@@ -421,8 +450,8 @@ export class OfflineEngine {
     await this.persist(item);
     if (!this.active(item)) return toView(item); // cleared during hashing — never surfaced
     const view = toView(item); // snapshot BEFORE the detached drain can mutate the record
-    this.emit({ type: 'enqueue', item: view });
-    this.logger.info('item.enqueued', { itemId: item.id, bytes: item.bytes });
+    this.emit({ type: "enqueue", item: view });
+    this.logger.info("item.enqueued", { itemId: item.id, bytes: item.bytes });
     void this.kick(); // enqueue schedules a drain (§5.5); triggers re-enter via sync().
     return view;
   }
@@ -433,30 +462,39 @@ export class OfflineEngine {
       ...[...this.records.values()].map(toView),
       ...[...this.foreign.values()].map(toForeignView),
     ];
-    views.sort((a, b) => (a.createdAt - b.createdAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    views.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     return views;
   }
 
   /** §5.2 — retry(id). Clears backoff for retryable/blocked; no-op for permanent unless force. */
   async retry(id: string, options?: { force?: boolean }): Promise<RetryResult> {
-    if (this.disposed) throw new QueueDisposedError('retry');
+    if (this.disposed) throw new QueueDisposedError("retry");
     const item = this.records.get(id);
     if (item === undefined) {
       // Unknown-version items are also refused: never rewritten, never deleted (§9).
-      return { accepted: false, reason: { code: 'not-found', message: `no retriable item with id ${id}` } };
-    }
-    if (item.state !== 'failed') {
       return {
         accepted: false,
-        reason: { code: 'not-retriable', message: `item is ${item.state}; only failed items can be retried` },
+        reason: { code: "not-found", message: `no retriable item with id ${id}` },
+      };
+    }
+    if (item.state !== "failed") {
+      return {
+        accepted: false,
+        reason: {
+          code: "not-retriable",
+          message: `item is ${item.state}; only failed items can be retried`,
+        },
       };
     }
     const failure = item.failure;
     if (failure === null) {
-      return { accepted: false, reason: { code: 'not-retriable', message: 'item has no failure recorded' } };
+      return {
+        accepted: false,
+        reason: { code: "not-retriable", message: "item has no failure recorded" },
+      };
     }
 
-    if (failure.class === 'permanent') {
+    if (failure.class === "permanent") {
       if (options?.force !== true) {
         // §5.2 — a permanent cause is only re-evaluated by retry(id, {force}).
         return { accepted: false, reason: failure };
@@ -467,15 +505,15 @@ export class OfflineEngine {
     // retryable + blocked: clear backoff and re-queue. Blocked items re-derive
     // their state on the next attempt (the host re-checks identity; a still-
     // full quota answers 413 again), so fail-closed is preserved (§7.2).
-    const attempts = failure.code === 'retry-exhausted' ? 0 : item.attempts;
-    item.state = 'queued';
+    const attempts = failure.code === "retry-exhausted" ? 0 : item.attempts;
+    item.state = "queued";
     item.failure = null;
     item.attempts = attempts;
     item.nextAttemptAt = 0;
     await this.persist(item);
     if (!this.active(item)) return { accepted: true }; // discarded mid-write — the record stays deleted
-    this.emit({ type: 'transition', item: toView(item) });
-    this.logger.info('item.retried', { itemId: item.id, wasCode: failure.code });
+    this.emit({ type: "transition", item: toView(item) });
+    this.logger.info("item.retried", { itemId: item.id, wasCode: failure.code });
     void this.kick();
     return { accepted: true };
   }
@@ -484,22 +522,22 @@ export class OfflineEngine {
   private async forceRetry(item: QueueItem): Promise<RetryResult> {
     const checks: QueueFailure | null = this.reRunEnqueueChecks(item);
     if (checks !== null) {
-      item.state = 'failed';
+      item.state = "failed";
       item.failure = checks;
       item.nextAttemptAt = 0;
       await this.persist(item);
       if (!this.active(item)) return { accepted: false, reason: checks };
-      this.emit({ type: 'transition', item: toView(item) });
+      this.emit({ type: "transition", item: toView(item) });
       return { accepted: false, reason: checks };
     }
-    item.state = 'queued';
+    item.state = "queued";
     item.failure = null;
     item.attempts = 0; // reserved for host-configuration changes: a fresh batch (§5.5 curve restarts)
     item.nextAttemptAt = 0;
     await this.persist(item);
     if (!this.active(item)) return { accepted: true }; // discarded mid-write — the record stays deleted
-    this.emit({ type: 'transition', item: toView(item) });
-    this.logger.info('item.retried', { itemId: item.id, wasCode: 'force' });
+    this.emit({ type: "transition", item: toView(item) });
+    this.logger.info("item.retried", { itemId: item.id, wasCode: "force" });
     void this.kick();
     return { accepted: true };
   }
@@ -509,16 +547,16 @@ export class OfflineEngine {
     const size = item.blob !== null ? item.blob.size : item.bytes;
     if (size > this.config.maxUploadBytes) {
       return {
-        class: 'permanent',
-        code: 'oversize',
+        class: "permanent",
+        code: "oversize",
         message: `file is ${size} bytes, over config.maxUploadBytes (${this.config.maxUploadBytes})`,
       };
     }
     // §5.2/§12 — mime re-check against the CURRENT allowlist (a new allowlist may unblock).
     if (!isAllowedMime(item.mime)) {
       return {
-        class: 'permanent',
-        code: 'schema',
+        class: "permanent",
+        code: "schema",
         message: `mime ${item.mime} is not on the server allowlist (docs/OFFLINE-SYNC.md §12)`,
       };
     }
@@ -532,7 +570,7 @@ export class OfflineEngine {
 
   /** §5.2/§8 — user action: deletes blob + record for any state. */
   async discard(id: string): Promise<boolean> {
-    if (this.disposed) throw new QueueDisposedError('discard');
+    if (this.disposed) throw new QueueDisposedError("discard");
     if (this.foreign.has(id)) {
       // §9 — unknown-version items are never deleted by an older engine.
       return false;
@@ -541,16 +579,19 @@ export class OfflineEngine {
     if (item === undefined) return false;
     this.records.delete(id);
     await this.storage.delete(id);
-    this.emit({ type: 'discarded', item: { ...toView(item), state: 'discarded', hasBlob: false } });
-    this.logger.info('item.discarded', { itemId: id, wasState: item.state });
+    this.emit({ type: "discarded", item: { ...toView(item), state: "discarded", hasBlob: false } });
+    this.logger.info("item.discarded", { itemId: id, wasState: item.state });
     return true;
   }
 
   /** §8 — enforces the retention table; the only writer of deletions besides discard/clear. */
   async prune(): Promise<PruneResult> {
-    if (this.disposed) throw new QueueDisposedError('prune');
+    if (this.disposed) throw new QueueDisposedError("prune");
     const now = this.clock.now();
     let blobsDeleted = 0;
+    // Snapshot the records: the sweep below nulls blobs and deletes records,
+    // so iterating the live Map would mutate what we are walking.
+    // oxlint-disable-next-line unicorn/no-useless-spread
     for (const item of [...this.records.values()]) {
       if (item.blob === null) continue;
       // §8 uploaded — "delete after commit … immediately after 201"; sweeps
@@ -558,9 +599,9 @@ export class OfflineEngine {
       // §8 done — delete after a settle window (default 0: the 201 is
       // authoritative); record kept for display (§8).
       const eligibleAt =
-        item.state === 'uploaded'
+        item.state === "uploaded"
           ? 0
-          : item.state === 'done'
+          : item.state === "done"
             ? (item.syncedAt ?? item.committedAt ?? item.createdAt) + this.config.doneSettleMs
             : null;
       if (eligibleAt === null || now < eligibleAt) continue;
@@ -568,15 +609,15 @@ export class OfflineEngine {
       await this.persist(item);
       blobsDeleted++;
       if (!this.active(item)) continue; // cleared mid-sweep — no phantom event
-      this.emit({ type: 'transition', item: toView(item) });
-      this.logger.info('item.pruned-blob', { itemId: item.id, state: item.state });
+      this.emit({ type: "transition", item: toView(item) });
+      this.logger.info("item.pruned-blob", { itemId: item.id, state: item.state });
     }
     return { blobsDeleted };
   }
 
   /** §7.2 (OQ-2) — logout policy support: deletes every known record + blob. Unknown-version records survive (§9). */
   async clear(): Promise<void> {
-    if (this.disposed) throw new QueueDisposedError('clear');
+    if (this.disposed) throw new QueueDisposedError("clear");
     const ids = [...this.records.keys()];
     for (const id of ids) {
       this.records.delete(id);
@@ -585,9 +626,9 @@ export class OfflineEngine {
     // E2 (§7.1) — clear is destructive against the shared origin store: the
     // mirror tells other tabs to drop their in-memory copies too.
     if (this.broadcast !== null && !this.applyingMirror && !this.disposed) {
-      this.broadcast.post({ v: 1, type: 'cleared' });
+      this.broadcast.post({ v: 1, type: "cleared" });
     }
-    this.logger.info('queue.cleared', { items: ids.length, foreignKept: this.foreign.size });
+    this.logger.info("queue.cleared", { items: ids.length, foreignKept: this.foreign.size });
   }
 
   /** §7.2 — freeze syncing (no user signed in). Enqueue still works. */
@@ -601,14 +642,14 @@ export class OfflineEngine {
     // every resumed follower out. Release when idle (immediate takeover); a
     // MID-PASS suspension releases via drain.ts's pass-end predicate.
     if (!this.draining) void this.coordination.release().catch(() => {});
-    this.logger.info('queue.suspended', {});
+    this.logger.info("queue.suspended", {});
   }
 
   resume(): void {
     if (this.disposed) return;
     this.suspended = false;
     this.suspendReason = null;
-    this.logger.info('queue.resumed', {});
+    this.logger.info("queue.resumed", {});
     void this.kick();
   }
 
@@ -624,7 +665,7 @@ export class OfflineEngine {
   async sync(): Promise<void> {
     if (this.disposed) return;
     if (this.suspended) {
-      this.logger.debug('sync.skipped', { reason: 'suspended' });
+      this.logger.debug("sync.skipped", { reason: "suspended" });
       return;
     }
     if (this.draining) return; // concurrency 1 per instance (§5.5); the pass drains everything due
@@ -645,7 +686,7 @@ export class OfflineEngine {
   }
 
   private async reloadForPass(): Promise<void> {
-    await this.absorb(await this.storage.loadAll(), 'pass');
+    await this.absorb(await this.storage.loadAll(), "pass");
   }
 
   /** Drainable = queued, failed{retryable}, or uploaded (commit pending); due by nextAttemptAt; oldest-first. */
@@ -655,12 +696,16 @@ export class OfflineEngine {
     for (const item of this.records.values()) {
       if (visited?.has(item.id)) continue;
       const drainable =
-        item.state === 'queued' ||
-        item.state === 'uploaded' ||
-        (item.state === 'failed' && item.failure?.class === 'retryable');
+        item.state === "queued" ||
+        item.state === "uploaded" ||
+        (item.state === "failed" && item.failure?.class === "retryable");
       if (!drainable) continue;
       if (item.nextAttemptAt > now) continue;
-      if (best === undefined || item.createdAt < best.createdAt || (item.createdAt === best.createdAt && item.id < best.id)) {
+      if (
+        best === undefined ||
+        item.createdAt < best.createdAt ||
+        (item.createdAt === best.createdAt && item.id < best.id)
+      ) {
         best = item;
       }
     }
@@ -673,9 +718,9 @@ export class OfflineEngine {
     let earliest = Number.POSITIVE_INFINITY;
     for (const item of this.records.values()) {
       const drainable =
-        item.state === 'queued' ||
-        item.state === 'uploaded' ||
-        (item.state === 'failed' && item.failure?.class === 'retryable');
+        item.state === "queued" ||
+        item.state === "uploaded" ||
+        (item.state === "failed" && item.failure?.class === "retryable");
       if (!drainable) continue;
       const delay = Math.max(0, item.nextAttemptAt - now);
       if (delay < earliest) earliest = delay;
@@ -715,24 +760,24 @@ export class OfflineEngine {
     // retry(id), not silent discard.
     if (item.attempts >= this.config.maxAttempts) {
       await this.applyFailure(item, {
-        class: 'blocked',
-        code: 'retry-exhausted',
+        class: "blocked",
+        code: "retry-exhausted",
         message: `attempt cap (${this.config.maxAttempts}) reached; retry(id) starts a fresh batch`,
       });
       return;
     }
 
-    item.state = 'preparing';
+    item.state = "preparing";
     item.failure = null;
     await this.persist(item);
     if (!this.active(item)) return; // cleared mid-write — never surfaced
-    this.emit({ type: 'transition', item: toView(item) });
+    this.emit({ type: "transition", item: toView(item) });
 
     // §5.2 preparing → failed{permanent: schema | blob-missing}.
     if (!isAllowedMime(item.mime)) {
       await this.applyFailure(item, {
-        class: 'permanent',
-        code: 'schema',
+        class: "permanent",
+        code: "schema",
         message: `mime ${item.mime} is not on the server allowlist (docs/OFFLINE-SYNC.md §12)`,
       });
       return;
@@ -740,9 +785,9 @@ export class OfflineEngine {
     if (item.blob === null || item.blob.size === 0 || item.blob.size !== item.bytes) {
       // §8 — eviction is a first-class failure, not a retry.
       await this.applyFailure(item, {
-        class: 'permanent',
-        code: 'blob-missing',
-        message: 'blob is unreadable, zero-length, or of the wrong size; re-capture the file (§8)',
+        class: "permanent",
+        code: "blob-missing",
+        message: "blob is unreadable, zero-length, or of the wrong size; re-capture the file (§8)",
       });
       return;
     }
@@ -751,17 +796,17 @@ export class OfflineEngine {
       bytes = await item.blob.arrayBuffer();
     } catch {
       await this.applyFailure(item, {
-        class: 'permanent',
-        code: 'blob-missing',
-        message: 'blob could not be read (evicted or corrupt); re-capture the file (§8)',
+        class: "permanent",
+        code: "blob-missing",
+        message: "blob could not be read (evicted or corrupt); re-capture the file (§8)",
       });
       return;
     }
     if (item.sha256 === null) {
       await this.applyFailure(item, {
-        class: 'permanent',
-        code: 'schema',
-        message: 'item has no recorded sha256',
+        class: "permanent",
+        code: "schema",
+        message: "item has no recorded sha256",
       });
       return;
     }
@@ -772,9 +817,9 @@ export class OfflineEngine {
       const actual = await sha256Hex(bytes);
       if (actual !== item.sha256) {
         await this.applyFailure(item, {
-          class: 'permanent',
-          code: 'blob-missing',
-          message: 'blob content does not match the recorded digest; re-capture the file (§6/§8)',
+          class: "permanent",
+          code: "blob-missing",
+          message: "blob content does not match the recorded digest; re-capture the file (§6/§8)",
         });
         return;
       }
@@ -797,24 +842,24 @@ export class OfflineEngine {
         // recorded verbatim, never assumed to equal the queue id (§5.1).
         // preparing → uploading fires when authorize() returned a URL (§5.2).
         item.serverDocId = docId;
-        item.state = 'uploading';
+        item.state = "uploading";
         await this.persist(item);
         if (!this.active(item)) return; // cleared mid-write — never surfaced
-        this.emit({ type: 'transition', item: toView(item) });
+        this.emit({ type: "transition", item: toView(item) });
       },
     });
 
-    if (outcome.kind === 'committed') {
+    if (outcome.kind === "committed") {
       // E1-A1 — clear()/discard(id) may have landed while the PUT was in
       // flight: an abandoned outcome writes nothing back, emits nothing, and
       // never reaches onCommitted. §5.2 pins discard as "deletes record +
       // blob"; resurrection would defeat it and re-upload against user intent.
       if (!this.active(item)) {
-        this.logger.info('attempt.abandoned-after-commit', { itemId: item.id, via: outcome.via });
+        this.logger.info("attempt.abandoned-after-commit", { itemId: item.id, via: outcome.via });
         return;
       }
       // §5.2 uploading → uploaded: bytes are safely in DokumenQ.
-      item.state = 'uploaded';
+      item.state = "uploaded";
       item.committedAt = this.clock.now();
       item.failure = null;
       // §8 — blob deleted immediately after commit; the record keeps
@@ -822,13 +867,17 @@ export class OfflineEngine {
       item.blob = null;
       await this.persist(item);
       if (!this.active(item)) return; // cleared mid-write — no phantom event
-      this.emit({ type: 'transition', item: toView(item) });
-      this.logger.info('attempt.committed', { itemId: item.id, via: outcome.via, serverDocId: outcome.serverDocId });
+      this.emit({ type: "transition", item: toView(item) });
+      this.logger.info("attempt.committed", {
+        itemId: item.id,
+        via: outcome.via,
+        serverDocId: outcome.serverDocId,
+      });
       await this.deliverCommit(item);
       return;
     }
 
-    if (outcome.failure.class === 'blocked') {
+    if (outcome.failure.class === "blocked") {
       // E1-B1 — a blocked outcome consumes no attempt budget: §5.3 scopes the
       // cap to "attempts exhausted" of the automatic retryable drain curve,
       // and a blocked item is not failing to retry (it is not retryable by
@@ -845,18 +894,18 @@ export class OfflineEngine {
     // E1-A1 — a discard/clear between pickNext (or the committed branch) and
     // this call leaves the item orphaned; deliver nothing.
     if (!this.active(item)) {
-      this.logger.info('commit.abandoned', { itemId: item.id });
+      this.logger.info("commit.abandoned", { itemId: item.id });
       return;
     }
     const view = toView(item);
     if (this.hooks?.onCommitted === undefined) {
       // No host record to create: the commit is acknowledged trivially.
-      item.state = 'done';
+      item.state = "done";
       item.syncedAt = this.clock.now();
       item.failure = null;
       await this.persist(item);
       if (!this.active(item)) return; // cleared mid-write — no phantom event
-      this.emit({ type: 'transition', item: toView(item) });
+      this.emit({ type: "transition", item: toView(item) });
       return;
     }
     try {
@@ -866,24 +915,24 @@ export class OfflineEngine {
       // deleted id: re-check ownership after the await, before any
       // write-back or emit (persist() already skips the write-back).
       if (!this.active(item)) {
-        this.logger.info('commit.abandoned', { itemId: item.id });
+        this.logger.info("commit.abandoned", { itemId: item.id });
         return;
       }
       // §5.2 uploaded → done: the host's create-if-absent succeeded.
-      item.state = 'done';
+      item.state = "done";
       item.syncedAt = this.clock.now();
       item.failure = null;
       await this.persist(item);
       if (!this.active(item)) return; // cleared mid-write — no phantom event
-      this.emit({ type: 'transition', item: toView(item) });
-      this.logger.info('item.done', { itemId: item.id });
+      this.emit({ type: "transition", item: toView(item) });
+      this.logger.info("item.done", { itemId: item.id });
     } catch (err) {
       // §5.2 uploaded → failed{retryable}: retried on the next open with
       // backoff; at-least-once across opens; NEVER silently done. Commit
       // deliveries are uncapped — the bytes are already safe; the user has discard.
       await this.applyFailure(item, {
-        class: 'retryable',
-        code: 'commit-failed',
+        class: "retryable",
+        code: "commit-failed",
         message: `host onCommitted rejected or timed out: ${safeErrorMessage(err)}`,
       });
     }
@@ -895,7 +944,7 @@ export class OfflineEngine {
       return await Promise.race([
         promise,
         new Promise<never>((_, reject) => {
-          timer = this.clock.setTimeout(() => reject(new Error('onCommitted timed out')), ms);
+          timer = this.clock.setTimeout(() => reject(new Error("onCommitted timed out")), ms);
         }),
       ]);
     } finally {
@@ -909,20 +958,23 @@ export class OfflineEngine {
     // ran (the drain holds the item reference across awaits): an abandoned
     // failure must not resurrect it in memory or storage.
     if (!this.active(item)) {
-      this.logger.info('attempt.failure-abandoned', { itemId: item.id, code: failure.code });
+      this.logger.info("attempt.failure-abandoned", { itemId: item.id, code: failure.code });
       return;
     }
-    item.state = 'failed';
+    item.state = "failed";
     item.failure = failure;
     const now = this.clock.now();
-    if (failure.class === 'retryable') {
-      if (failure.code === 'rate-limited' && failure.retryAfter !== undefined) {
+    if (failure.class === "retryable") {
+      if (failure.code === "rate-limited" && failure.retryAfter !== undefined) {
         // §5.3/§5.5 — Retry-After must be honoured (≥ 1 s) and wins over the curve.
         item.nextAttemptAt = now + Math.max(1, failure.retryAfter) * 1000;
       } else {
         // Exponential with full jitter, capped; reset on success only (§5.5).
         const cap = this.config.backoffMaxMs;
-        const ceiling = Math.min(cap, this.config.backoffBaseMs * Math.pow(2, Math.max(0, item.attempts - 1)));
+        const ceiling = Math.min(
+          cap,
+          this.config.backoffBaseMs * Math.pow(2, Math.max(0, item.attempts - 1)),
+        );
         item.nextAttemptAt = now + Math.floor(this.config.random() * ceiling);
       }
     } else {
@@ -930,8 +982,8 @@ export class OfflineEngine {
     }
     await this.persist(item);
     if (!this.active(item)) return; // cleared mid-write — no phantom event
-    this.emit({ type: 'transition', item: toView(item) });
-    this.logger.info('attempt.failed', {
+    this.emit({ type: "transition", item: toView(item) });
+    this.logger.info("attempt.failed", {
       itemId: item.id,
       class: failure.class,
       code: failure.code,
@@ -961,13 +1013,15 @@ export class OfflineEngine {
   private async persist(item: QueueItem): Promise<void> {
     if (!mayWriteRecord(item)) {
       // Unreachable: foreign items never enter this.records.
-      throw new Error(`refusing to write record ${item.id} with unknown protocolVersion ${item.protocolVersion} (§9)`);
+      throw new Error(
+        `refusing to write record ${item.id} with unknown protocolVersion ${item.protocolVersion} (§9)`,
+      );
     }
     if (!this.active(item)) {
       // Abandoned mid-attempt (clear()/discard(id) raced the drain, or the
       // engine was disposed): the deleted record stays deleted — skip the
       // write-back silently.
-      this.logger.debug('persist.skipped-abandoned', { itemId: item.id, state: item.state });
+      this.logger.debug("persist.skipped-abandoned", { itemId: item.id, state: item.state });
       return;
     }
     await this.storage.put(item);
@@ -998,7 +1052,7 @@ export class OfflineEngine {
     const pass = this.currentPass;
     if (pass !== null) await pass; // drain-idle signal
     await this.storage.close();
-    this.logger.info('queue.disposed', {});
+    this.logger.info("queue.disposed", {});
   }
 
   /**
@@ -1040,5 +1094,4 @@ export class OfflineEngine {
     if (this.broadcast === null || this.applyingMirror || this.disposed) return;
     postChangeToMirror(this.broadcast, change, this.records);
   }
-
 }

@@ -25,9 +25,9 @@
 //! E3 (§9/§13) adds the load-time migration registry (version.ts), the host
 //! integration guide (README.md), and the API.md contract cross-reference.
 
-import { OfflineEngine, toView } from './engine.ts';
-import { defaultClock, defaultLogger, resolveConfig } from './config.ts';
-import { createIndexedDbStorage, createMemoryStorage } from './queue.ts';
+import { OfflineEngine, toView } from "./engine.ts";
+import { defaultClock, defaultLogger, resolveConfig } from "./config.ts";
+import { createIndexedDbStorage, createMemoryStorage } from "./queue.ts";
 import {
   attachServiceWorkerWake,
   createBackgroundSyncTrigger,
@@ -35,8 +35,8 @@ import {
   createDefaultConnectivityProvider,
   createDefaultVisibilityProvider,
   createVisibilityTrigger,
-} from './triggers.ts';
-import type { ServiceWorkerWakeSource } from './triggers.ts';
+} from "./triggers.ts";
+import type { ServiceWorkerWakeSource } from "./triggers.ts";
 import {
   createDefaultBroadcastProvider,
   createDefaultLockProvider,
@@ -46,11 +46,17 @@ import {
   resolveMultiTabCoordinator,
   MIRROR_CHANNEL_PREFIX,
   SYNC_LOCK_NAME,
-} from './multitab.ts';
-import { isAllowedMime, MEDIA_ALLOWLIST, normalizeMime, sanitizeFilename } from './upload.ts';
-import { IDB_DB_NAME, IDB_STORE_NAME, MIGRATIONS, PROTOCOL_VERSION, migrateRecord } from './version.ts';
-import type { MigrationStep } from './version.ts';
-import { QueueDisposedError, IdentityMismatchError } from './types.ts';
+} from "./multitab.ts";
+import { isAllowedMime, MEDIA_ALLOWLIST, normalizeMime, sanitizeFilename } from "./upload.ts";
+import {
+  IDB_DB_NAME,
+  IDB_STORE_NAME,
+  MIGRATIONS,
+  PROTOCOL_VERSION,
+  migrateRecord,
+} from "./version.ts";
+import type { MigrationStep } from "./version.ts";
+import { QueueDisposedError, IdentityMismatchError } from "./types.ts";
 import type {
   Authorizer,
   BackgroundSyncProvider,
@@ -67,8 +73,8 @@ import type {
   StateChange,
   VisibilityProvider,
   WakeupScheduler,
-} from './types.ts';
-import type { OfflineQueueConfig } from './config.ts';
+} from "./types.ts";
+import type { OfflineQueueConfig } from "./config.ts";
 
 export type {
   Authorizer,
@@ -96,10 +102,10 @@ export type {
   StateChange,
   VisibilityProvider,
   WakeupScheduler,
-} from './types.ts';
-export type { OfflineQueueConfig } from './config.ts';
-export type { ServiceWorkerWakeSource } from './triggers.ts';
-export type { MigrationStep } from './version.ts';
+} from "./types.ts";
+export type { OfflineQueueConfig } from "./config.ts";
+export type { ServiceWorkerWakeSource } from "./triggers.ts";
+export type { MigrationStep } from "./version.ts";
 
 export { QueueDisposedError, IdentityMismatchError };
 export { createIndexedDbStorage, createMemoryStorage, createIndexedDbCoordinationStorage };
@@ -182,12 +188,20 @@ export interface CreateOfflineQueueOptions {
  * The sync-on-open trigger fires a detached drain — creation never blocks
  * on the network (§5.4). `dispose()` (§7) removes every trigger.
  */
-export async function createOfflineQueue(options: CreateOfflineQueueOptions): Promise<OfflineQueue> {
-  if (typeof options.authorizer !== 'function' && (options.authorizer?.authorize ?? null) === null) {
-    throw new TypeError('createOfflineQueue: authorizer is required (§2.1)');
+export async function createOfflineQueue(
+  options: CreateOfflineQueueOptions,
+): Promise<OfflineQueue> {
+  if (
+    typeof options.authorizer !== "function" &&
+    // Existence check only: nothing is invoked here, so no `this` is ever lost
+    // — the engine always calls `authorizer.authorize(op)` through the object.
+    // oxlint-disable-next-line typescript/unbound-method
+    (options.authorizer?.authorize ?? null) === null
+  ) {
+    throw new TypeError("createOfflineQueue: authorizer is required (§2.1)");
   }
-  if (typeof options.ownerKey !== 'string' || options.ownerKey.trim().length === 0) {
-    throw new TypeError('createOfflineQueue: ownerKey must be a non-empty string (§7.2, OQ-2)');
+  if (typeof options.ownerKey !== "string" || options.ownerKey.trim().length === 0) {
+    throw new TypeError("createOfflineQueue: ownerKey must be a non-empty string (§7.2, OQ-2)");
   }
   const config = resolveConfig(options.config);
   const storage = options.storage ?? createIndexedDbStorage();
@@ -207,7 +221,9 @@ export async function createOfflineQueue(options: CreateOfflineQueueOptions): Pr
   // E2-B3 — the default mirror channel is scoped to the storage identity, so
   // same-origin queues over different storages never cross-adopt records.
   const broadcast =
-    providers.broadcast === undefined ? createDefaultBroadcastProvider(mirrorChannelFor(storage.storageId)) : providers.broadcast;
+    providers.broadcast === undefined
+      ? createDefaultBroadcastProvider(mirrorChannelFor(storage.storageId))
+      : providers.broadcast;
   const coordinator = await resolveMultiTabCoordinator(locks, coordination, clock, logger);
 
   const listeners = new Set<(change: StateChange) => void>();
@@ -287,7 +303,9 @@ export async function createOfflineQueue(options: CreateOfflineQueueOptions): Pr
   // E2 (§5.4) — trigger installation. Every trigger only re-enters sync();
   // the §7.1 leader gate decides who acts. All are removed by dispose().
   const scheduleBackgroundSync = createBackgroundSyncTrigger(
-    providers.backgroundSync === undefined ? createDefaultBackgroundSyncProvider(clock, logger) : providers.backgroundSync,
+    providers.backgroundSync === undefined
+      ? createDefaultBackgroundSyncProvider(clock, logger)
+      : providers.backgroundSync,
     logger,
   );
 
@@ -306,10 +324,17 @@ export async function createOfflineQueue(options: CreateOfflineQueueOptions): Pr
     }
   }
   if (config.triggers.visibilityCooldownMs > 0) {
-    const visibility = providers.visibility === undefined ? createDefaultVisibilityProvider(logger) : providers.visibility;
+    const visibility =
+      providers.visibility === undefined
+        ? createDefaultVisibilityProvider(logger)
+        : providers.visibility;
     if (visibility !== null) {
       // §5.5 — no thundering herd on visibility change: per-origin cooldown.
-      const onVisible = createVisibilityTrigger(visibility, config.triggers.visibilityCooldownMs, clock);
+      const onVisible = createVisibilityTrigger(
+        visibility,
+        config.triggers.visibilityCooldownMs,
+        clock,
+      );
       triggerDisposers.push(onVisible(() => void queue.sync()));
     }
   }

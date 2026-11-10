@@ -13,7 +13,8 @@ its §3 "package shape"). Server contract: [`docs/API.md`](../../docs/API.md)
 for the endpoint-by-endpoint mapping. Architecture: `docs/DESIGN.md`.
 
 Delivered: E1 core (PR #28), E2 triggers + resilience (PR #30), E3 hardening
-+ docs (this package's migrations + this guide).
+
+- docs (this package's migrations + this guide).
 
 ---
 
@@ -32,7 +33,7 @@ is no registry, OFFLINE-SYNC.md §3). Either mechanism works:
 Zero runtime dependencies; TypeScript sources are the export target
 (`exports: "." → ./src/index.ts`) — the host's bundler compiles them.
 **Lazy-load it** — the engine is a chunk, not a startup dependency (measured
-size is CI-gated: ≤ 45 KiB gz full surface; currently 12.3 KiB gz).
+size is CI-gated: ≤ 45 KiB gz full surface; currently 13.5 KiB gz).
 
 ## 2. The boundary — the hard rule
 
@@ -62,19 +63,19 @@ household session server-side, then mints):
 
 ```ts
 // ---- HOST BROWSER CODE ----------------------------------------------------
-import { createOfflineQueue, IdentityMismatchError } from '@dokumenq/offline';
+import { createOfflineQueue, IdentityMismatchError } from "@dokumenq/offline";
 
 const queue = await createOfflineQueue({
-  ownerKey,                       // opaque host identity captured at login (§7.2)
-  config: { baseUrl: 'https://dokumenq.example.com', maxUploadBytes: 10 * 1024 * 1024 },
-  hooks: { onCommitted: createReceiptRecord },   // host metadata hand-off (§5.2)
+  ownerKey, // opaque host identity captured at login (§7.2)
+  config: { baseUrl: "https://dokumenq.example.com", maxUploadBytes: 10 * 1024 * 1024 },
+  hooks: { onCommitted: createReceiptRecord }, // host metadata hand-off (§5.2)
   authorizer: {
     // Called by the engine immediately before EVERY upload attempt.
     async authorize(op) {
-      const res = await fetch('/api/dokumenq/authorize', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' }, // session cookie rides here — NOT in the engine
-        body: JSON.stringify(op),        // { method:'PUT', docId, ownerKey, size, mime, sha256 }
+      const res = await fetch("/api/dokumenq/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/json" }, // session cookie rides here — NOT in the engine
+        body: JSON.stringify(op), // { method:'PUT', docId, ownerKey, size, mime, sha256 }
       });
       if (res.status === 403) throw new IdentityMismatchError(); // ownerKey ≠ signed-in subject → fail closed (§7.2)
       if (!res.ok) throw new Error(`authorize failed: ${res.status}`);
@@ -104,21 +105,23 @@ to DokumenQ for anything but the byte PUT (plus the unauthenticated
 ```ts
 const queue = await createOfflineQueue({
   ownerKey,
-  config: { baseUrl: 'https://dokumenq.example.com', maxUploadBytes: 10 * 1024 * 1024 },
+  config: { baseUrl: "https://dokumenq.example.com", maxUploadBytes: 10 * 1024 * 1024 },
   hooks: {
     // Delivered AT-LEAST-ONCE until it resolves; make it an idempotent
     // create-if-absent keyed by item.id (NOT the server doc_id, §12).
-    onCommitted: async (item) => { await db.receipts.upsert(item.id, item.metadata); },
+    onCommitted: async (item) => {
+      await db.receipts.upsert(item.id, item.metadata);
+    },
   },
   authorizer, // §2 above
 });
 
 const item = await queue.enqueue({
-  kind: 'receipt',
-  file: fileBlob,                 // ≤ config.maxUploadBytes, checked before storage (§5.6)
-  mime: 'image/jpeg',             // must be on the server allowlist (see §5 below); HEIC is NOT
-  filename: 'receipt-2026-11.jpg',// ASCII-sanitized for Content-Disposition; display name goes in metadata
-  metadata: { total: 42000 },     // host-opaque JSON, stored plaintext on the device (§10)
+  kind: "receipt",
+  file: fileBlob, // ≤ config.maxUploadBytes, checked before storage (§5.6)
+  mime: "image/jpeg", // must be on the server allowlist (see §5 below); HEIC is NOT
+  filename: "receipt-2026-11.jpg", // ASCII-sanitized for Content-Disposition; display name goes in metadata
+  metadata: { total: 42000 }, // host-opaque JSON, stored plaintext on the device (§10)
 });
 
 queue.onStateChange((change) => render(change.item)); // enqueue | transition | discarded
@@ -143,29 +146,31 @@ Every browser-API touchpoint enters through an injectable provider seam
 (`providers` option): `undefined` = feature-detected default, an explicit
 implementation, or `null` = disabled.
 
-| Capability | Default | Required? | Notes |
-| --- | --- | --- | --- |
-| **Storage** (`storage`) | IndexedDB database `dokumenq-offline`, store `dokumenq-offline-v1` | no | Implement `QueueStorage` to wrap your own durable store. Records are full `QueueItem`s; the layer has no opinion on state. `localStorage` is never used. |
-| **Locks** (`providers.locks`) | `navigator.locks` (Web Locks) | no | Leader election. Without Web Locks the engine falls back to a compare-and-set `writerEpoch` + heartbeat claim in IndexedDB, and degrades to surfaced single-tab mode if even that fails (`status().multiTab.mode`). |
-| **Broadcast** (`providers.broadcast`) | `BroadcastChannel('dokumenq-offline:<storageId>')` | no | State mirror to other tabs (mirroring only — it never elects). |
-| **Network** | `fetch` + `config.baseUrl` | **yes** | The server's CORS allowlist MUST contain your browser origin at app registration (`allowed_origins`, API.md §5.3). Missing it makes every upload die at preflight as a `TypeError` — indistinguishable from offline — so items loop retryable forever. This is an **operator-visible prerequisite**, not a silent one. |
-| **Authorizer** | — | **yes** | §2 above. The closed contract: `authorize(op) → { url, docId }`. |
-| **Background Sync** (`providers.backgroundSync`) | `navigator.serviceWorker` sync, feature-detected | no | Optimization only; the open/reconnect fallbacks are the guarantee (iOS Safari has none). |
-| **Connectivity / visibility** (`providers.connectivity`, `providers.visibility`) | `window online` / `document.visibilitychange` | no | Hints only — transport failures are classified by the §5.3 table, never by `navigator.onLine`. |
-| **Clock / logger / wakeup** (`clock`, `logger`, `providers.wakeup`) | `Date`/`setTimeout`, silent logger | no | Injectable for tests; bridge wakeups to other scheduling primitives if you host one. |
+| Capability                                                                       | Default                                                            | Required? | Notes                                                                                                                                                                                                                                                                                                                  |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------ | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Storage** (`storage`)                                                          | IndexedDB database `dokumenq-offline`, store `dokumenq-offline-v1` | no        | Implement `QueueStorage` to wrap your own durable store. Records are full `QueueItem`s; the layer has no opinion on state. `localStorage` is never used.                                                                                                                                                               |
+| **Locks** (`providers.locks`)                                                    | `navigator.locks` (Web Locks)                                      | no        | Leader election. Without Web Locks the engine falls back to a compare-and-set `writerEpoch` + heartbeat claim in IndexedDB, and degrades to surfaced single-tab mode if even that fails (`status().multiTab.mode`).                                                                                                    |
+| **Broadcast** (`providers.broadcast`)                                            | `BroadcastChannel('dokumenq-offline:<storageId>')`                 | no        | State mirror to other tabs (mirroring only — it never elects).                                                                                                                                                                                                                                                         |
+| **Network**                                                                      | `fetch` + `config.baseUrl`                                         | **yes**   | The server's CORS allowlist MUST contain your browser origin at app registration (`allowed_origins`, API.md §5.3). Missing it makes every upload die at preflight as a `TypeError` — indistinguishable from offline — so items loop retryable forever. This is an **operator-visible prerequisite**, not a silent one. |
+| **Authorizer**                                                                   | —                                                                  | **yes**   | §2 above. The closed contract: `authorize(op) → { url, docId }`.                                                                                                                                                                                                                                                       |
+| **Background Sync** (`providers.backgroundSync`)                                 | `navigator.serviceWorker` sync, feature-detected                   | no        | Optimization only; the open/reconnect fallbacks are the guarantee (iOS Safari has none).                                                                                                                                                                                                                               |
+| **Connectivity / visibility** (`providers.connectivity`, `providers.visibility`) | `window online` / `document.visibilitychange`                      | no        | Hints only — transport failures are classified by the §5.3 table, never by `navigator.onLine`.                                                                                                                                                                                                                         |
+| **Clock / logger / wakeup** (`clock`, `logger`, `providers.wakeup`)              | `Date`/`setTimeout`, silent logger                                 | no        | Injectable for tests; bridge wakeups to other scheduling primitives if you host one.                                                                                                                                                                                                                                   |
 
 **Service-worker glue (host-implemented, §7.1):** Background Sync fires in
 the SW — a second IndexedDB client that must not race a tab. The v1 rule is
-*the SW wakes a client; the leader does the work*. In your SW's `sync`
+_the SW wakes a client; the leader does the work_. In your SW's `sync`
 handler:
 
 ```js
-self.addEventListener('sync', (event) => {
-  if (event.tag !== 'dokumenq-offline-sync') return; // the engine's tag
-  event.waitUntil((async () => {
-    const clients = await self.clients.matchAll({ type: 'window' });
-    if (clients.length > 0) clients[0].postMessage({ type: 'dokumenq-offline-wake' });
-  })());
+self.addEventListener("sync", (event) => {
+  if (event.tag !== "dokumenq-offline-sync") return; // the engine's tag
+  event.waitUntil(
+    (async () => {
+      const clients = await self.clients.matchAll({ type: "window" });
+      if (clients.length > 0) clients[0].postMessage({ type: "dokumenq-offline-wake" });
+    })(),
+  );
 });
 ```
 
@@ -238,13 +243,13 @@ apps embedded in one SPA, per-account splits) are only safe with **explicit
 coordination isolation** — the engine's per-origin surfaces are keyed by
 identity, and two queues that share one scope will fight or starve:
 
-| Surface | Scope key | Multi-queue requirement |
-| --- | --- | --- |
-| Mirror channel | `dokumenq-offline:<storageId>` (from `QueueStorage.storageId`) | Each queue needs a DISTINCT `storageId` — give each queue its own IndexedDB database name (`createIndexedDbStorage('dokumenq-offline-<app>')`) and the channel separates automatically. Same-origin queues over different storages then never cross-adopt records. |
-| Web Locks sync lock | `dokumenq-offline-sync` (fixed per origin) | Shared by default: browser-enforced, so queues never drain concurrently — they serialize. That matches §5.5's one-uploader-per-origin posture (per-app authorize is 60/min, per-subject PUT 20/min). If you need independent concurrency, inject per-queue `LockProvider`s with queue-distinct names and accept the rate-limit budget hit. |
-| Web Locks item claim | `dokumenq-offline-item-<id>` | Ids are UUIDs — collision-free across queues. Nothing to do. |
-| Epoch-fallback claim | coordination DB `dokumenq-offline-coord`, claim key `writer` | **Hard requirement:** without Web Locks, inject a DISTINCT `CoordinationStorage` per queue (`createIndexedDbCoordinationStorage('dokumenq-offline-coord-<app>')`). Two queues sharing one claim row treat each other as "another tab of the same queue" — one starves the other arbitrarily. |
-| Broadcast when `storageId` is absent | `dokumenq-offline:default` (shared) | A host with custom unnamed backends MUST pass an explicit, distinct `providers.broadcast` per queue — otherwise the queues cross-adopt each other's records. |
+| Surface                              | Scope key                                                      | Multi-queue requirement                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Mirror channel                       | `dokumenq-offline:<storageId>` (from `QueueStorage.storageId`) | Each queue needs a DISTINCT `storageId` — give each queue its own IndexedDB database name (`createIndexedDbStorage('dokumenq-offline-<app>')`) and the channel separates automatically. Same-origin queues over different storages then never cross-adopt records.                                                                         |
+| Web Locks sync lock                  | `dokumenq-offline-sync` (fixed per origin)                     | Shared by default: browser-enforced, so queues never drain concurrently — they serialize. That matches §5.5's one-uploader-per-origin posture (per-app authorize is 60/min, per-subject PUT 20/min). If you need independent concurrency, inject per-queue `LockProvider`s with queue-distinct names and accept the rate-limit budget hit. |
+| Web Locks item claim                 | `dokumenq-offline-item-<id>`                                   | Ids are UUIDs — collision-free across queues. Nothing to do.                                                                                                                                                                                                                                                                               |
+| Epoch-fallback claim                 | coordination DB `dokumenq-offline-coord`, claim key `writer`   | **Hard requirement:** without Web Locks, inject a DISTINCT `CoordinationStorage` per queue (`createIndexedDbCoordinationStorage('dokumenq-offline-coord-<app>')`). Two queues sharing one claim row treat each other as "another tab of the same queue" — one starves the other arbitrarily.                                               |
+| Broadcast when `storageId` is absent | `dokumenq-offline:default` (shared)                            | A host with custom unnamed backends MUST pass an explicit, distinct `providers.broadcast` per queue — otherwise the queues cross-adopt each other's records.                                                                                                                                                                               |
 
 Also per queue: its own `ownerKey` discipline (each queue maps to its own
 DokumenQ app registration and authorizer route), and its own UI surface.
@@ -274,13 +279,31 @@ DokumenQ app registration and authorizer route), and its own UI surface.
 
 ## 9. Development
 
+The lane is **Bun + Vite+** (OFFLINE-SYNC.md §11.0): Bun is the package
+manager, Vite+ (`vp`) is the toolchain. Node LTS stays the _runtime_ — Bun
+installs, Node runs the CLIs — so no global `vp` install is needed; `bun run`
+resolves the local one.
+
 ```sh
 cd clients/offline
-npm ci
-npm run check        # tsc --noEmit
-npm test             # vitest unit suite (fake-indexeddb)
-npm run size         # bundle gate (esbuild, gzip; fails over 45 KiB)
-npm run test:integration   # vs a REAL server: DOKUMENQ_TEST_SERVER_BIN=<bin> or cargo build
+bun install                # package manager (bun.lock); add --frozen-lockfile in CI
+bun run check              # vp check: oxfmt + oxlint + tsgo type-check (--deny-warnings)
+bun run test               # vp test: Vitest 5 unit suite (fake-indexeddb)
+bun run size               # §3 bundle gate (Rolldown + gzip; fails over 45 KiB)
+bun run test:integration   # vs a REAL server: DOKUMENQ_TEST_SERVER_BIN=<bin> or cargo build
 ```
 
-Consumption is source-level; there is no build step in this package.
+`vp check` is the whole static gate: formatting (oxfmt), lint rules (oxlint)
+and types (tsgolint / TypeScript Go) in one pass — it replaces the old
+`tsc --noEmit` + ad-hoc formatting. `bunx vp check --fix` applies the safe
+fixes.
+
+`typescript` is a devDependency pinned to **7.0.2**, the same pin RumaQ
+carries: the type-checking engine inside `vp check` is TypeScript Go 7.0
+(`oxlint-tsgolint`), so the explicit pin keeps your editor, `bunx tsc --noEmit`
+and CI on one compiler generation instead of drifting with whatever a
+transitive dependency hoists. `bunx tsc --noEmit` is the direct check if you
+want the compiler's own output.
+
+Consumption is source-level; there is no build step in this package (the size
+report builds only to measure).

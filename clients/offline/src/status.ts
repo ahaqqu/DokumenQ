@@ -3,13 +3,8 @@
 //! surfacing (§7.1: "single-tab mode … surfaced"). Pure derivation from the
 //! engine's in-memory records — no I/O, no storage reads.
 
-import type {
-  Clock,
-  QueueFailure,
-  QueueItem,
-  QueueStatus,
-} from './types.ts';
-import { unsupportedVersionFailure } from './version.ts';
+import type { Clock, QueueFailure, QueueItem, QueueStatus } from "./types.ts";
+import { unsupportedVersionFailure } from "./version.ts";
 
 export interface StatusInputs {
   records: ReadonlyMap<string, QueueItem>;
@@ -18,21 +13,21 @@ export interface StatusInputs {
   suspended: boolean;
   suspendedReason: string | null;
   disposed: boolean;
-  multiTab: { mode: QueueStatus['multiTab']['mode']; leading: boolean };
+  multiTab: { mode: QueueStatus["multiTab"]["mode"]; leading: boolean };
   clock: Clock;
 }
 
 function isDrainable(item: QueueItem): boolean {
   return (
-    item.state === 'queued' ||
-    item.state === 'uploaded' ||
-    (item.state === 'failed' && item.failure?.class === 'retryable')
+    item.state === "queued" ||
+    item.state === "uploaded" ||
+    (item.state === "failed" && item.failure?.class === "retryable")
   );
 }
 
 /** Derive the §5.2/§7 status snapshot (synchronous; engine-memory only). */
 export function computeQueueStatus(inputs: StatusInputs): QueueStatus {
-  const byState: QueueStatus['byState'] = {
+  const byState: QueueStatus["byState"] = {
     queued: 0,
     preparing: 0,
     uploading: 0,
@@ -46,7 +41,7 @@ export function computeQueueStatus(inputs: StatusInputs): QueueStatus {
   const now = inputs.clock.now();
   for (const item of inputs.records.values()) {
     byState[item.state] += 1;
-    if (item.failure !== null && item.failure.class === 'blocked') {
+    if (item.failure !== null && item.failure.class === "blocked") {
       blocked.push({ id: item.id, failure: { ...item.failure } });
     }
     if (isDrainable(item) && (nextAttemptAt === null || item.nextAttemptAt < nextAttemptAt)) {

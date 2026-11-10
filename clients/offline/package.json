@@ -2,11 +2,8 @@
   "name": "@dokumenq/offline",
   "version": "0.1.0",
   "private": true,
-  "description": "DokumenQ offline sync engine (E1 core + E2 triggers/resilience + E3 hardening: migrations, host integration guide, API cross-reference) \u2014 host-agnostic client package (docs/OFFLINE-SYNC.md \u00a73/\u00a713)",
+  "description": "DokumenQ offline sync engine (E1 core + E2 sync triggers + resilience) — host-agnostic client package (docs/OFFLINE-SYNC.md §3)",
   "type": "module",
-  "engines": {
-    "node": ">=24"
-  },
   "exports": {
     ".": {
       "types": "./src/index.ts",
@@ -14,17 +11,21 @@
     }
   },
   "scripts": {
-    "check": "tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "check": "vp check --deny-warnings",
+    "test": "vp test",
+    "test:watch": "vp test watch",
     "size": "node scripts/size-report.mjs",
-    "test:integration": "vitest run --config vitest.integration.config.ts"
+    "test:integration": "vp test --config vite.integration.config.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "esbuild": "^0.25.0",
     "fake-indexeddb": "^6.0.0",
-    "typescript": "^5.6.0",
-    "vitest": "^3.0.0"
-  }
+    "typescript": "7.0.2",
+    "vite-plus": "^1.5.1"
+  },
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
+  },
+  "packageManager": "bun@1.4.0"
 }

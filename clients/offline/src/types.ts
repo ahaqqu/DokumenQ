@@ -54,13 +54,7 @@ export interface QueueItem {
 }
 
 /** §5.2 state machine — the persisted states. */
-export type ItemState =
-  | 'queued'
-  | 'preparing'
-  | 'uploading'
-  | 'uploaded'
-  | 'done'
-  | 'failed';
+export type ItemState = "queued" | "preparing" | "uploading" | "uploaded" | "done" | "failed";
 
 /** §4/§5.3 — `failure = { class, code, message, retryAfter? }`. */
 export interface QueueFailure {
@@ -75,7 +69,7 @@ export interface QueueFailure {
   retryAfter?: number;
 }
 
-export type FailureClass = 'retryable' | 'permanent' | 'blocked';
+export type FailureClass = "retryable" | "permanent" | "blocked";
 
 /**
  * Closed failure-code taxonomy. Codes prefixed with a server status row come
@@ -95,26 +89,26 @@ export type FailureClass = 'retryable' | 'permanent' | 'blocked';
  *   docId changed between attempts), `unsupported-version` (§9).
  */
 export type FailureCode =
-  | 'network'
-  | 'server'
-  | 'rate-limited'
-  | 'commit-failed'
-  | 'oversize'
-  | 'schema'
-  | 'blob-missing'
-  | 'sha256-mismatch'
-  | 'conflict'
-  | 'bad-request'
-  | 'unsupported-media-type'
-  | 'origin-mismatch'
-  | 'identity'
-  | 'quota'
-  | 'retry-exhausted'
-  | 'reconcile-required'
-  | 'unsupported-version';
+  | "network"
+  | "server"
+  | "rate-limited"
+  | "commit-failed"
+  | "oversize"
+  | "schema"
+  | "blob-missing"
+  | "sha256-mismatch"
+  | "conflict"
+  | "bad-request"
+  | "unsupported-media-type"
+  | "origin-mismatch"
+  | "identity"
+  | "quota"
+  | "retry-exhausted"
+  | "reconcile-required"
+  | "unsupported-version";
 
 /** Host display view of an item — the blob is never handed back out (memory hygiene; §4 keeps `bytes`). */
-export type QueueItemView = Omit<QueueItem, 'blob'> & { hasBlob: boolean };
+export type QueueItemView = Omit<QueueItem, "blob"> & { hasBlob: boolean };
 
 /** §2.1 — the closed Authorizer contract. The host implements this; the engine never calls `POST /v1/authorize` itself. */
 export interface Authorizer {
@@ -122,7 +116,7 @@ export interface Authorizer {
 }
 
 export interface AuthorizeOp {
-  method: 'PUT';
+  method: "PUT";
   /** Option (i) only: the client UUID to bind (always the queue item's `id`). */
   docId: string;
   /** §7.2 opaque host identity — the host fails closed on mismatch. */
@@ -141,9 +135,9 @@ export interface AuthorizeOp {
  * `failed{blocked: identity}` and never uploads it.
  */
 export class IdentityMismatchError extends Error {
-  override readonly name = 'IdentityMismatchError';
+  override readonly name = "IdentityMismatchError";
 
-  constructor(message = 'ownerKey does not match the authenticated subject') {
+  constructor(message = "ownerKey does not match the authenticated subject") {
     super(message);
   }
 }
@@ -194,11 +188,11 @@ export interface OfflineQueueHooks {
 }
 
 /** `discarded` events carry a transient view — the record is already deleted, so the state is never persisted. */
-export type DiscardedItemView = Omit<QueueItemView, 'state'> & { state: 'discarded' };
+export type DiscardedItemView = Omit<QueueItemView, "state"> & { state: "discarded" };
 
 export type StateChange =
-  | { item: QueueItemView; type: 'enqueue' | 'transition' }
-  | { item: DiscardedItemView; type: 'discarded' };
+  | { item: QueueItemView; type: "enqueue" | "transition" }
+  | { item: DiscardedItemView; type: "discarded" };
 
 export interface OfflineQueue {
   /** §3 — engine-generated id, returned to the host. */
@@ -244,7 +238,7 @@ export interface OfflineQueue {
  * TypeError so a host that ignores it fails loudly in dev, not silently.
  */
 export class QueueDisposedError extends TypeError {
-  override readonly name = 'QueueDisposedError';
+  override readonly name = "QueueDisposedError";
 
   constructor(method: string) {
     super(`queue is disposed: ${method}() after dispose() is a no-op (docs/OFFLINE-SYNC.md §7)`);
@@ -254,11 +248,11 @@ export class QueueDisposedError extends TypeError {
 /** §7.1 — how multi-tab coordination resolved for this instance. */
 export type MultiTabMode =
   /** navigator.locks available — browser-enforced exclusivity (§7.1). */
-  | 'web-locks'
+  | "web-locks"
   /** §7.1 fallback — compare-and-set writerEpoch + heartbeat claim (IndexedDB). */
-  | 'epoch'
+  | "epoch"
   /** §7.1 last resort — coordination could not be established; surfaced, not silent. */
-  | 'single-tab';
+  | "single-tab";
 
 /** E2 (§5.2/§7) — synchronous state snapshot for host UIs. */
 export interface QueueStatus {
@@ -357,9 +351,9 @@ export interface BroadcastProvider {
  * display and a later leadership handover (reload from storage) stay exact.
  */
 export type MirrorMessage =
-  | { v: 1; type: 'record'; item: QueueItem }
-  | { v: 1; type: 'discarded'; id: string }
-  | { v: 1; type: 'cleared' };
+  | { v: 1; type: "record"; item: QueueItem }
+  | { v: 1; type: "discarded"; id: string }
+  | { v: 1; type: "cleared" };
 
 /**
  * E2 (§7.1 no-Web-Locks fallback) — coordination meta storage for the
@@ -436,7 +430,7 @@ export interface EnqueueInput {
 export interface RetryResult {
   accepted: boolean;
   /** Set when not accepted: why the retry was refused (the failure itself for permanent items). */
-  reason?: QueueFailure | { code: 'not-found' | 'not-retriable'; message: string };
+  reason?: QueueFailure | { code: "not-found" | "not-retriable"; message: string };
 }
 
 export interface PruneResult {

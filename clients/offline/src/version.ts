@@ -24,16 +24,16 @@
 //!   `protocolVersion` 1), so records move across those milestones without
 //!   any rewrite.
 
-import type { QueueItem } from './types.ts';
+import type { QueueItem } from "./types.ts";
 
 /** Current item schema version (§4/§9). Bumping is a one-way door: the bump registers its migration step(s) in `MIGRATIONS`, same PR. */
 export const PROTOCOL_VERSION = 1;
 
 /** §4 — IndexedDB object store name. */
-export const IDB_STORE_NAME = 'dokumenq-offline-v1';
+export const IDB_STORE_NAME = "dokumenq-offline-v1";
 
 /** IndexedDB database name (per origin; two hosts never share one, §7.2). */
-export const IDB_DB_NAME = 'dokumenq-offline';
+export const IDB_DB_NAME = "dokumenq-offline";
 
 /**
  * §9 (E3) — one migration step: rewrite a record from `protocolVersion V` to
@@ -97,7 +97,7 @@ export function migrateRecord(
 }
 
 /** True when this engine knows how to process the item's schema version. */
-export function isKnownVersion(item: Pick<QueueItem, 'protocolVersion'>): boolean {
+export function isKnownVersion(item: Pick<QueueItem, "protocolVersion">): boolean {
   return item.protocolVersion === PROTOCOL_VERSION;
 }
 
@@ -110,36 +110,36 @@ export function isKnownVersion(item: Pick<QueueItem, 'protocolVersion'>): boolea
  * engine carrying the step runs), and a non-integer `protocolVersion` (a
  * corrupt stamp no classifier accepts).
  */
-export function unsupportedVersionFailure(item: Pick<QueueItem, 'protocolVersion'>): {
-  class: 'blocked';
-  code: 'unsupported-version';
+export function unsupportedVersionFailure(item: Pick<QueueItem, "protocolVersion">): {
+  class: "blocked";
+  code: "unsupported-version";
   message: string;
 } {
   if (item.protocolVersion > PROTOCOL_VERSION) {
     return {
-      class: 'blocked',
-      code: 'unsupported-version',
+      class: "blocked",
+      code: "unsupported-version",
       message:
         `item protocolVersion ${item.protocolVersion} is newer than this engine (${PROTOCOL_VERSION}); ` +
-        'update the app (docs/OFFLINE-SYNC.md §9). The record was not rewritten or deleted.',
+        "update the app (docs/OFFLINE-SYNC.md §9). The record was not rewritten or deleted.",
     };
   }
   if (!Number.isInteger(item.protocolVersion)) {
     return {
-      class: 'blocked',
-      code: 'unsupported-version',
+      class: "blocked",
+      code: "unsupported-version",
       message:
         `item protocolVersion ${item.protocolVersion} is not an integer schema version this engine can ` +
-        'interpret; the record was not rewritten or deleted (docs/OFFLINE-SYNC.md §9).',
+        "interpret; the record was not rewritten or deleted (docs/OFFLINE-SYNC.md §9).",
     };
   }
   return {
-    class: 'blocked',
-    code: 'unsupported-version',
+    class: "blocked",
+    code: "unsupported-version",
     message:
       `item protocolVersion ${item.protocolVersion} predates this engine (${PROTOCOL_VERSION}) and no ` +
-      'migration step is registered for the gap; the record was not rewritten or deleted ' +
-      '(docs/OFFLINE-SYNC.md §9).',
+      "migration step is registered for the gap; the record was not rewritten or deleted " +
+      "(docs/OFFLINE-SYNC.md §9).",
   };
 }
 
@@ -148,6 +148,6 @@ export function unsupportedVersionFailure(item: Pick<QueueItem, 'protocolVersion
  * versions are read-only forever (§9: never downgrade-write); migrated
  * records carry the current stamp and are writable again.
  */
-export function mayWriteRecord(item: Pick<QueueItem, 'protocolVersion'>): boolean {
+export function mayWriteRecord(item: Pick<QueueItem, "protocolVersion">): boolean {
   return isKnownVersion(item);
 }

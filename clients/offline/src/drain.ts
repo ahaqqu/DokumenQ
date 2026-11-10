@@ -5,7 +5,7 @@
 //! idle (§7 drain-vs-idle). The engine owns the state machine; this module
 //! owns the pass STRUCTURE through the narrow `DrainHost` seam.
 
-import type { Logger, MultiTabCoordinator, MultiTabMode, QueueItem } from './types.ts';
+import type { Logger, MultiTabCoordinator, MultiTabMode, QueueItem } from "./types.ts";
 
 export interface DrainHost {
   /** Reload records from storage (§7.1: storage is the truth at handover). */
@@ -34,7 +34,10 @@ export interface DrainHost {
  * leads (the §7.1 follower stand-down) and swallows start-up errors so a
  * detached trigger can never surface an unhandled rejection.
  */
-export async function runLeaderPass(host: DrainHost, coordination: MultiTabCoordinator): Promise<void> {
+export async function runLeaderPass(
+  host: DrainHost,
+  coordination: MultiTabCoordinator,
+): Promise<void> {
   try {
     const leading = await coordination.runExclusively(async () => {
       await host.reloadForPass();
@@ -53,13 +56,15 @@ export async function runLeaderPass(host: DrainHost, coordination: MultiTabCoord
     if (!leading) {
       // §7.1 follower stand-down — the leader's pass (which reloads
       // storage) picks this work up; our wakeup re-tries later.
-      host.logger.debug('sync.stood-down', { mode: host.coordinationMode });
+      host.logger.debug("sync.stood-down", { mode: host.coordinationMode });
     }
   } catch (err) {
     // A pass that cannot even start (storage hiccup, lock provider error)
     // must never surface as an unhandled rejection from a detached trigger;
     // the wakeup re-enters.
-    host.logger.error('sync.pass-error', { error: err instanceof Error ? err.message : String(err) });
+    host.logger.error("sync.pass-error", {
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 
@@ -81,17 +86,20 @@ export async function drainItems(host: DrainHost): Promise<void> {
         // §7.1 — the per-item claim is held elsewhere (a foreign SW context,
         // or a claim lost between items): skip the item this pass; the next
         // pass (or the other holder) re-tries it.
-        host.logger.debug('attempt.claim-contended', { itemId: item.id });
+        host.logger.debug("attempt.claim-contended", { itemId: item.id });
       }
     } catch (err) {
       // Defensive: an engine bug (or a closed storage under a detached
       // drain / late wakeup) must not wedge the drain or surface as an
       // unhandled rejection — the failure record is best-effort here.
-      host.logger.error('attempt.internal-error', { itemId: item.id, error: err instanceof Error ? err.message : String(err) });
+      host.logger.error("attempt.internal-error", {
+        itemId: item.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
       try {
         await host.onItemError(item, err);
       } catch (persistErr) {
-        host.logger.error('attempt.failure-persist-error', {
+        host.logger.error("attempt.failure-persist-error", {
           itemId: item.id,
           error: persistErr instanceof Error ? persistErr.message : String(persistErr),
         });

@@ -45,10 +45,10 @@ import type {
   MultiTabCoordinator,
   MultiTabMode,
   QueueItem,
-} from './types.ts';
+} from "./types.ts";
 
 /** §7.1 — the per-origin sync lock / coordination key name. */
-export const SYNC_LOCK_NAME = 'dokumenq-offline-sync';
+export const SYNC_LOCK_NAME = "dokumenq-offline-sync";
 
 /** §7.1 — the short per-item claim lock name pattern. */
 export function itemLockName(id: string): string {
@@ -60,11 +60,11 @@ export function itemLockName(id: string): string {
  * channel is scoped to the queue's storage identity (E2-B3): same-origin
  * queues over DIFFERENT storages never cross-adopt each other's records.
  */
-export const MIRROR_CHANNEL_PREFIX = 'dokumenq-offline';
+export const MIRROR_CHANNEL_PREFIX = "dokumenq-offline";
 
 /** E2-B3 — the mirror channel for a storage identity (absent → shared 'default' scope). */
 export function mirrorChannelFor(storageId?: string): string {
-  return `${MIRROR_CHANNEL_PREFIX}:${storageId ?? 'default'}`;
+  return `${MIRROR_CHANNEL_PREFIX}:${storageId ?? "default"}`;
 }
 
 // --------------------------------------------------------------- Web Locks
@@ -77,21 +77,17 @@ export function mirrorChannelFor(storageId?: string): string {
  */
 export function createDefaultLockProvider(): LockProvider | null {
   const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
-  if (!locks || typeof locks.request !== 'function') return null;
+  if (!locks || typeof locks.request !== "function") return null;
   return {
     tryRun(name, body) {
       return new Promise<boolean>((resolve, reject) => {
         let granted = false;
         void locks
-          .request(
-            name,
-            { mode: 'exclusive', ifAvailable: true },
-            async (lock) => {
-              if (lock === null) return; // held elsewhere — stand down
-              granted = true;
-              await body();
-            },
-          )
+          .request(name, { mode: "exclusive", ifAvailable: true }, async (lock) => {
+            if (lock === null) return; // held elsewhere — stand down
+            granted = true;
+            await body();
+          })
           .then(
             () => resolve(granted),
             (cause) => reject(cause instanceof Error ? cause : new Error(String(cause))),
@@ -105,27 +101,33 @@ export function createDefaultLockProvider(): LockProvider | null {
 
 /** Validate an incoming structured-clone payload before it may touch state. */
 export function parseMirrorMessage(data: unknown): MirrorMessage | null {
-  if (data === null || typeof data !== 'object') return null;
+  if (data === null || typeof data !== "object") return null;
   const msg = data as Record<string, unknown>;
-  if (msg['v'] !== 1) return null;
-  const item = msg['item'];
-  switch (msg['type']) {
-    case 'record':
+  if (msg["v"] !== 1) return null;
+  const item = msg["item"];
+  switch (msg["type"]) {
+    case "record":
       if (!isRecordLike(item)) return null;
-      return { v: 1, type: 'record', item: item as QueueItem };
-    case 'discarded':
-      return typeof msg['id'] === 'string' && msg['id'].length > 0 ? { v: 1, type: 'discarded', id: msg['id'] } : null;
-    case 'cleared':
-      return { v: 1, type: 'cleared' };
+      return { v: 1, type: "record", item: item as QueueItem };
+    case "discarded":
+      return typeof msg["id"] === "string" && msg["id"].length > 0
+        ? { v: 1, type: "discarded", id: msg["id"] }
+        : null;
+    case "cleared":
+      return { v: 1, type: "cleared" };
     default:
       return null;
   }
 }
 
 function isRecordLike(value: unknown): boolean {
-  if (value === null || typeof value !== 'object') return false;
+  if (value === null || typeof value !== "object") return false;
   const item = value as Record<string, unknown>;
-  return typeof item['id'] === 'string' && typeof item['state'] === 'string' && typeof item['protocolVersion'] === 'number';
+  return (
+    typeof item["id"] === "string" &&
+    typeof item["state"] === "string" &&
+    typeof item["protocolVersion"] === "number"
+  );
 }
 
 /**
@@ -133,8 +135,10 @@ function isRecordLike(value: unknown): boolean {
  * mirroring only — the poster never receives its own message (platform
  * guarantee), which is what keeps mirror application from looping.
  */
-export function createDefaultBroadcastProvider(channelName: string = mirrorChannelFor()): BroadcastProvider | null {
-  if (typeof BroadcastChannel !== 'function') return null;
+export function createDefaultBroadcastProvider(
+  channelName: string = mirrorChannelFor(),
+): BroadcastProvider | null {
+  if (typeof BroadcastChannel !== "function") return null;
   const channel = new BroadcastChannel(channelName);
   return {
     post(message) {
@@ -150,8 +154,8 @@ export function createDefaultBroadcastProvider(channelName: string = mirrorChann
         const parsed = parseMirrorMessage(event.data);
         if (parsed !== null) handler(parsed);
       };
-      channel.addEventListener('message', listener);
-      return () => channel.removeEventListener('message', listener);
+      channel.addEventListener("message", listener);
+      return () => channel.removeEventListener("message", listener);
     },
   };
 }
@@ -159,8 +163,8 @@ export function createDefaultBroadcastProvider(channelName: string = mirrorChann
 // ------------------------------------------------- Coordination storage (§7.1 fallback)
 
 /** Coordination database (own DB — the item store's schema is untouchable, §9). */
-const COORD_DB_NAME = 'dokumenq-offline-coord';
-const COORD_STORE_NAME = 'claims';
+const COORD_DB_NAME = "dokumenq-offline-coord";
+const COORD_STORE_NAME = "claims";
 
 /**
  * Default coordination backend for the no-Web-Locks fallback: a dedicated
@@ -168,26 +172,30 @@ const COORD_STORE_NAME = 'claims';
  * version argument (§9 discipline). Every operation is one transaction, so
  * the CAS is atomic per origin.
  */
-export function createIndexedDbCoordinationStorage(dbName: string = COORD_DB_NAME): CoordinationStorage {
+export function createIndexedDbCoordinationStorage(
+  dbName: string = COORD_DB_NAME,
+): CoordinationStorage {
   let db: IDBDatabase | null = null;
 
   function tx(mode: IDBTransactionMode): IDBObjectStore {
-    if (!db) throw new Error('coordination storage not open');
+    if (!db) throw new Error("coordination storage not open");
     return db.transaction(COORD_STORE_NAME, mode).objectStore(COORD_STORE_NAME);
   }
 
   function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error ?? new Error('coordination request failed'));
+      request.onerror = () => reject(request.error ?? new Error("coordination request failed"));
     });
   }
 
   function transactionDone(transaction: IDBTransaction): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       transaction.oncomplete = () => resolve();
-      transaction.onabort = () => reject(transaction.error ?? new Error('coordination transaction aborted'));
-      transaction.onerror = () => reject(transaction.error ?? new Error('coordination transaction failed'));
+      transaction.onabort = () =>
+        reject(transaction.error ?? new Error("coordination transaction aborted"));
+      transaction.onerror = () =>
+        reject(transaction.error ?? new Error("coordination transaction failed"));
     });
   }
 
@@ -196,23 +204,30 @@ export function createIndexedDbCoordinationStorage(dbName: string = COORD_DB_NAM
       if (db) return;
       const request = indexedDB.open(dbName);
       request.onupgradeneeded = () => {
-        request.result.createObjectStore(COORD_STORE_NAME, { keyPath: 'key' });
+        request.result.createObjectStore(COORD_STORE_NAME, { keyPath: "key" });
       };
       db = await new Promise<IDBDatabase>((resolve, reject) => {
         request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error ?? new Error('failed to open coordination db'));
-        request.onblocked = () => reject(new Error('coordination db open blocked'));
+        request.onerror = () =>
+          reject(request.error ?? new Error("failed to open coordination db"));
+        request.onblocked = () => reject(new Error("coordination db open blocked"));
       });
     },
     async get(key): Promise<ClaimRecord | null> {
-      const store = tx('readonly');
-      const row = await requestToPromise(store.get(key) as IDBRequest<{ key: string } & ClaimRecord | undefined>);
+      const store = tx("readonly");
+      const row = await requestToPromise(
+        store.get(key) as IDBRequest<({ key: string } & ClaimRecord) | undefined>,
+      );
       await transactionDone(store.transaction!);
-      return row === undefined ? null : { epoch: row.epoch, holder: row.holder, heartbeatAt: row.heartbeatAt };
+      return row === undefined
+        ? null
+        : { epoch: row.epoch, holder: row.holder, heartbeatAt: row.heartbeatAt };
     },
     async compareAndSet(key, expectedEpoch, next): Promise<boolean> {
-      const store = tx('readwrite');
-      const current = await requestToPromise(store.get(key) as IDBRequest<{ key: string } & ClaimRecord | undefined>);
+      const store = tx("readwrite");
+      const current = await requestToPromise(
+        store.get(key) as IDBRequest<({ key: string } & ClaimRecord) | undefined>,
+      );
       const currentEpoch = current === undefined ? null : current.epoch;
       if (currentEpoch !== expectedEpoch) {
         await transactionDone(store.transaction!);
@@ -223,8 +238,10 @@ export function createIndexedDbCoordinationStorage(dbName: string = COORD_DB_NAM
       return true;
     },
     async removeIfHolder(key, holder): Promise<void> {
-      const store = tx('readwrite');
-      const current = await requestToPromise(store.get(key) as IDBRequest<{ key: string } & ClaimRecord | undefined>);
+      const store = tx("readwrite");
+      const current = await requestToPromise(
+        store.get(key) as IDBRequest<({ key: string } & ClaimRecord) | undefined>,
+      );
       if (current !== undefined && current.holder === holder) {
         store.delete(key);
       }
@@ -239,22 +256,22 @@ export function createIndexedDbCoordinationStorage(dbName: string = COORD_DB_NAM
 
 // ------------------------------------------------------------- Coordinator
 
-const CLAIM_KEY = 'writer';
+const CLAIM_KEY = "writer";
 /** Heartbeat cadence for the epoch claim (well under the staleness window). */
 const HEARTBEAT_MS = 5_000;
 /** A claim older than this lapses and may be claimed by another tab. */
 const STALE_MS = 20_000;
 
 export function instanceId(): string {
-  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
   const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** §7.1 primary path: the browser enforces exclusivity, so leadership is exactly "holding the sync lock for this pass". */
 export function createLocksCoordinator(locks: LockProvider): MultiTabCoordinator {
   return {
-    mode: 'web-locks',
+    mode: "web-locks",
     runExclusively(body) {
       return locks.tryRun(SYNC_LOCK_NAME, body);
     },
@@ -281,7 +298,7 @@ export function createLocksCoordinator(locks: LockProvider): MultiTabCoordinator
  * the next claimant's CAS.
  */
 export class EpochCoordinator implements MultiTabCoordinator {
-  readonly mode: MultiTabMode = 'epoch';
+  readonly mode: MultiTabMode = "epoch";
   private readonly storage: CoordinationStorage;
   private readonly clock: Clock;
   private readonly logger: Logger;
@@ -347,11 +364,18 @@ export class EpochCoordinator implements MultiTabCoordinator {
     try {
       record = await this.storage.get(CLAIM_KEY);
     } catch (err) {
-      this.logger.warn('multitab.claim-unreadable', { error: err instanceof Error ? err.message : String(err) });
+      this.logger.warn("multitab.claim-unreadable", {
+        error: err instanceof Error ? err.message : String(err),
+      });
       return false;
     }
     const now = this.clock.now();
-    if (record !== null && record.holder === this.holderId && !this.isStale(record, now) && !this.lost) {
+    if (
+      record !== null &&
+      record.holder === this.holderId &&
+      !this.isStale(record, now) &&
+      !this.lost
+    ) {
       // Re-assert an existing claim of ours (e.g. after a between-passes gap).
       this.claimed = true;
       this.epoch = record.epoch;
@@ -359,12 +383,18 @@ export class EpochCoordinator implements MultiTabCoordinator {
       return true;
     }
     if (record !== null && !this.isStale(record, now)) return false; // another live leader — stand down
-    const next: ClaimRecord = { epoch: (record?.epoch ?? 0) + 1, holder: this.holderId, heartbeatAt: now };
+    const next: ClaimRecord = {
+      epoch: (record?.epoch ?? 0) + 1,
+      holder: this.holderId,
+      heartbeatAt: now,
+    };
     let won = false;
     try {
       won = await this.storage.compareAndSet(CLAIM_KEY, record?.epoch ?? null, next);
     } catch (err) {
-      this.logger.warn('multitab.claim-failed', { error: err instanceof Error ? err.message : String(err) });
+      this.logger.warn("multitab.claim-failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
       return false;
     }
     if (!won) return false;
@@ -372,7 +402,7 @@ export class EpochCoordinator implements MultiTabCoordinator {
     this.lost = false;
     this.epoch = next.epoch;
     this.armHeartbeat();
-    this.logger.debug('multitab.claimed', { mode: this.mode, epoch: next.epoch });
+    this.logger.debug("multitab.claimed", { mode: this.mode, epoch: next.epoch });
     return true;
   }
 
@@ -395,7 +425,7 @@ export class EpochCoordinator implements MultiTabCoordinator {
         // new claimant leads; we stand down at the next pass boundary.
         this.lost = true;
         this.claimed = false;
-        this.logger.info('multitab.claim-lost', { mode: this.mode });
+        this.logger.info("multitab.claim-lost", { mode: this.mode });
         return;
       }
       await this.storage.compareAndSet(CLAIM_KEY, record.epoch, {
@@ -403,7 +433,9 @@ export class EpochCoordinator implements MultiTabCoordinator {
         heartbeatAt: this.clock.now(),
       });
     } catch (err) {
-      this.logger.warn('multitab.heartbeat-failed', { error: err instanceof Error ? err.message : String(err) });
+      this.logger.warn("multitab.heartbeat-failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
     if (this.claimed && !this.lost) this.armHeartbeat();
   }
@@ -418,12 +450,13 @@ export class EpochCoordinator implements MultiTabCoordinator {
 
 /** §7.1 last resort — coordination could not be established; surfaced, not silent. */
 export function createSingleTabCoordinator(logger: Logger): MultiTabCoordinator {
-  logger.warn('multitab.single-tab', {
-    detail: 'neither navigator.locks nor a coordination store is available; multi-tab sync is disabled ' +
-      'and every tab acts on its own queue instance (docs/OFFLINE-SYNC.md §7.1)',
+  logger.warn("multitab.single-tab", {
+    detail:
+      "neither navigator.locks nor a coordination store is available; multi-tab sync is disabled " +
+      "and every tab acts on its own queue instance (docs/OFFLINE-SYNC.md §7.1)",
   });
   return {
-    mode: 'single-tab',
+    mode: "single-tab",
     async runExclusively(body) {
       await body();
       return true;
@@ -455,7 +488,7 @@ export async function resolveMultiTabCoordinator(
     try {
       await coordinator.open();
     } catch (err) {
-      logger.warn('multitab.coordination-unavailable', {
+      logger.warn("multitab.coordination-unavailable", {
         error: err instanceof Error ? err.message : String(err),
       });
       return createSingleTabCoordinator(logger);

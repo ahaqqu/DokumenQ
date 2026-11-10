@@ -10,28 +10,30 @@
 //! Both backends store full `QueueItem`s keyed by `id`. The storage layer has
 //! no opinion on the state machine; blob presence rides in the record.
 
-import { IDB_DB_NAME, IDB_STORE_NAME } from './version.ts';
-import type { QueueItem, QueueStorage } from './types.ts';
+import { IDB_DB_NAME, IDB_STORE_NAME } from "./version.ts";
+import type { QueueItem, QueueStorage } from "./types.ts";
 
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed'));
+    request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"));
   });
 }
 
 function transactionDone(transaction: IDBTransaction): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     transaction.oncomplete = () => resolve();
-    transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB transaction aborted'));
-    transaction.onerror = () => reject(transaction.error ?? new Error('IndexedDB transaction failed'));
+    transaction.onabort = () =>
+      reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
+    transaction.onerror = () =>
+      reject(transaction.error ?? new Error("IndexedDB transaction failed"));
   });
 }
 
 export class StorageOpenError extends Error {
   constructor(message: string, cause?: unknown) {
     super(message);
-    this.name = 'StorageOpenError';
+    this.name = "StorageOpenError";
     if (cause !== undefined) this.cause = cause;
   }
 }
@@ -49,17 +51,19 @@ export function createIndexedDbStorage(dbName: string = IDB_DB_NAME): QueueStora
       try {
         request = indexedDB.open(dbName);
       } catch (cause) {
-        throw new StorageOpenError('indexedDB is unavailable', cause);
+        throw new StorageOpenError("indexedDB is unavailable", cause);
       }
       request.onupgradeneeded = () => {
         // First creation only. Record-level schema lives in each item's
         // protocolVersion (§9) — the store itself is created once.
-        request.result.createObjectStore(IDB_STORE_NAME, { keyPath: 'id' });
+        request.result.createObjectStore(IDB_STORE_NAME, { keyPath: "id" });
       };
       db = await new Promise<IDBDatabase>((resolve, reject) => {
         request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(new StorageOpenError('failed to open indexedDB', request.error));
-        request.onblocked = () => reject(new StorageOpenError('indexedDB open blocked by another connection'));
+        request.onerror = () =>
+          reject(new StorageOpenError("failed to open indexedDB", request.error));
+        request.onblocked = () =>
+          reject(new StorageOpenError("indexedDB open blocked by another connection"));
       });
       if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
         db.close();
@@ -79,23 +83,25 @@ export function createIndexedDbStorage(dbName: string = IDB_DB_NAME): QueueStora
     },
 
     async loadAll(): Promise<QueueItem[]> {
-      if (!db) throw new StorageOpenError('storage not open');
-      const tx = db.transaction(IDB_STORE_NAME, 'readonly');
-      const records = await requestToPromise(tx.objectStore(IDB_STORE_NAME).getAll() as IDBRequest<QueueItem[]>);
+      if (!db) throw new StorageOpenError("storage not open");
+      const tx = db.transaction(IDB_STORE_NAME, "readonly");
+      const records = await requestToPromise(
+        tx.objectStore(IDB_STORE_NAME).getAll() as IDBRequest<QueueItem[]>,
+      );
       await transactionDone(tx);
       return records;
     },
 
     async put(item: QueueItem): Promise<void> {
-      if (!db) throw new StorageOpenError('storage not open');
-      const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+      if (!db) throw new StorageOpenError("storage not open");
+      const tx = db.transaction(IDB_STORE_NAME, "readwrite");
       tx.objectStore(IDB_STORE_NAME).put(item);
       await transactionDone(tx);
     },
 
     async delete(id: string): Promise<void> {
-      if (!db) throw new StorageOpenError('storage not open');
-      const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+      if (!db) throw new StorageOpenError("storage not open");
+      const tx = db.transaction(IDB_STORE_NAME, "readwrite");
       tx.objectStore(IDB_STORE_NAME).delete(id);
       await transactionDone(tx);
     },
@@ -123,15 +129,15 @@ export function createMemoryStorage(): QueueStorage & { size(): number } {
       opened = true;
     },
     async loadAll(): Promise<QueueItem[]> {
-      if (!opened) throw new StorageOpenError('storage not open');
+      if (!opened) throw new StorageOpenError("storage not open");
       return [...records.values()];
     },
     async put(item: QueueItem): Promise<void> {
-      if (!opened) throw new StorageOpenError('storage not open');
+      if (!opened) throw new StorageOpenError("storage not open");
       records.set(item.id, item);
     },
     async delete(id: string): Promise<void> {
-      if (!opened) throw new StorageOpenError('storage not open');
+      if (!opened) throw new StorageOpenError("storage not open");
       records.delete(id);
     },
     async close(): Promise<void> {
