@@ -191,7 +191,7 @@ clients/offline/
   src/upload.ts       — signed-PUT execution, integrity, idempotency
   src/multitab.ts     — leader election (Web Locks), BroadcastChannel mirror
   src/version.ts      — protocol/queue schema versioning
-  test/               — vitest (fake-indexeddb) + integration vs real instance
+  test/               — Vite+ `vp test` (fake-indexeddb) + integration vs real instance
 ```
 
 **Consumption mechanism is decided now, not in E1** (it is already implied by
@@ -526,13 +526,17 @@ E1**, because they constrain the schema that E1 writes:
 
 ## 11. Testing strategy
 
-0. **Toolchain (E1 scope, its own CI job).** This repo is Rust-only today —
-   no `package.json`, no JS lane, `.github/workflows/ci.yml` runs
-   `cargo fmt`/`clippy`/`test` only. E1 adds a pinned Node LTS + package
-   manager, vitest + fake-indexeddb, a `node_modules/` ignore, and a CI job
-   **alongside** (never replacing) the Rust gates, plus the §3 bundle-size
-   check. Without this, none of the rest of this section can run.
-1. **Unit (vitest + fake-indexeddb):** every transition in §5.2, every row of
+0. **Toolchain (its own CI job; E1 scope, amended after E3).**
+   `.github/workflows/ci.yml` runs the Rust gates (`cargo fmt`/`clippy`/`test`/
+   `deny`) and, **alongside them (never replacing)**, the `clients/offline`
+   lane: **Bun** as the package manager (`bun.lock`,
+   `packageManager: bun@1.4.0`, `bun install --frozen-lockfile` in CI — the
+   lockfile is the pinned surface) and **Vite+** as the toolchain — `vp check`
+   (oxfmt + oxlint + tsgo) is the type gate that replaced `tsc --noEmit`,
+   `vp test` is Vitest 5 over fake-indexeddb, and Rolldown produces the §3
+   bundle-size number. Node LTS stays the **runtime**: Bun installs, Node
+   runs. Without this lane none of the rest of this section can run.
+1. **Unit (`vp test` + fake-indexeddb):** every transition in §5.2, every row of
    §5.3 (including `409` reconcile and `429`+`Retry-After`), backoff/jitter,
    oversize-at-enqueue, quota-blocked-then-retried, eviction →
    `blob-missing`, prune, multi-tab lock behaviour, unknown-`protocolVersion`
@@ -629,5 +633,5 @@ should land with the next design-doc amendment.
 | K | Medium | no retention/cleanup → blob leak; evicted blob retried forever | §8, §5.3 row |
 | L | Medium | version/migration rules absent and deferred to E3 | §9, §13 (E1) |
 | M | Medium | packaging deferred against #504's "separately versioned"; private repo; no engine budget | §3 |
-| N | Medium | vitest/CI assumes a JS toolchain the repo does not have; no milestone owns it | §11.0, §13 (E1) |
+| N | Medium | JS toolchain the repo did not have; no milestone owned it — **resolved in E1**, re-based on Bun + Vite+ in §11.0 | §11.0, §13 (E1) |
 | O | Low | DESIGN.md has no §2.1/§8 place for the engine, so E1 has no §-link | §13 follow-up note |
