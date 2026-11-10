@@ -1007,7 +1007,7 @@ async fn count_rows(store: &Store, table: &str, doc_id: &str) -> i64 {
         "document_id"
     };
     let sql = format!("SELECT COUNT(*) AS n FROM {table} WHERE {column} = ?1");
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(doc_id)
         .fetch_one(&store.pool)
         .await

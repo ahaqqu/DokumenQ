@@ -80,12 +80,12 @@ async fn migration_0002_backfills_subject_tag_kind_on_existing_databases() {
     // row sqlx itself would have written — a subset Migrator carrying just
     // the first embedded migration.
     let full = sqlx::migrate!();
-    let pre_upgrade = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(vec![full.migrations[0].clone()]),
-        ignore_missing: false,
-        locking: true,
-        no_tx: false,
-    };
+    // sqlx 0.9: the Migrator literal gained sqlx.toml knobs (create_schemas,
+    // table_name) and the public `migrations` field is gone. Build the subset
+    // through the constructor instead — the defaults are exactly the old
+    // literal's values (locking on, ignore_missing off, one transaction/sql).
+    let first: Vec<sqlx::migrate::Migration> = full.iter().take(1).cloned().collect();
+    let pre_upgrade = sqlx::migrate::Migrator::with_migrations(first);
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(&db)
         .create_if_missing(true);
