@@ -294,8 +294,16 @@ bun run test:integration   # vs a REAL server: DOKUMENQ_TEST_SERVER_BIN=<bin> or
 ```
 
 `vp check` is the whole static gate: formatting (oxfmt), lint rules (oxlint)
-and types (tsgo) in one pass — it replaces the old `tsc --noEmit` + ad-hoc
-formatting. `bunx vp check --fix` applies the safe fixes.
+and types (tsgolint / TypeScript Go) in one pass — it replaces the old
+`tsc --noEmit` + ad-hoc formatting. `bunx vp check --fix` applies the safe
+fixes.
+
+`typescript` is a devDependency pinned to **7.0.2**, the same pin RumaQ
+carries: the type-checking engine inside `vp check` is TypeScript Go 7.0
+(`oxlint-tsgolint`), so the explicit pin keeps your editor, `bunx tsc --noEmit`
+and CI on one compiler generation instead of drifting with whatever a
+transitive dependency hoists. `bunx tsc --noEmit` is the direct check if you
+want the compiler's own output.
 
 Consumption is source-level; there is no build step in this package (the size
 report builds only to measure).

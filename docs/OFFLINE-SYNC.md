@@ -534,8 +534,11 @@ E1**, because they constrain the schema that E1 writes:
    lockfile is the pinned surface) and **Vite+** as the toolchain — `vp check`
    (oxfmt + oxlint + tsgo) is the type gate that replaced `tsc --noEmit`,
    `vp test` is Vitest 5 over fake-indexeddb, and Rolldown produces the §3
-   bundle-size number. Node LTS stays the **runtime**: Bun installs, Node
-   runs. Without this lane none of the rest of this section can run.
+   bundle-size number. TypeScript is pinned to **7.0.2** — the same pin RumaQ
+   carries — so editors, `tsc --noEmit` and the tsgolint engine `vp check`
+   uses (`oxlint-tsgolint`, TypeScript Go 7.0) stay on one compiler
+   generation. Node LTS stays the **runtime**: Bun installs, Node runs.
+   Without this lane none of the rest of this section can run.
 1. **Unit (`vp test` + fake-indexeddb):** every transition in §5.2, every row of
    §5.3 (including `409` reconcile and `429`+`Retry-After`), backoff/jitter,
    oversize-at-enqueue, quota-blocked-then-retried, eviction →

@@ -29,8 +29,8 @@ updates:
 
   # clients/offline (docs/OFFLINE-SYNC.md §3) — Bun is the package manager
   # (`bun.lock`, `packageManager`), and Vite+ ships the whole toolchain, so
-  # the tracked surface is exactly vite-plus + @types/node + fake-indexeddb.
-  # All three are devDependencies: nothing here ships in the bundle, and the
+  # the tracked surface is exactly vite-plus + typescript + @types/node +
+  # fake-indexeddb. All of them are devDependencies: nothing here ships in the
   # JS gates still prove the §12 size number and the §11.2 integration lane.
   - package-ecosystem: bun
     directory: "/clients/offline"
