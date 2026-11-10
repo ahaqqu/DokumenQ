@@ -66,7 +66,10 @@ pub async fn snapshot_manifest(store: &Store, dir: &Path) -> Result<PathBuf, Bac
     // keeps even a quoted data root restorable.
     let escaped = target.to_string_lossy().replace('\'', "''");
     let sql = format!("VACUUM INTO '{escaped}'");
-    sqlx::query(&sql)
+    // sqlx 0.9 requires `&'static str` or an explicit audit assertion for
+    // dynamic SQL. This statement is built here from operator config (§7.3),
+    // never from request input, and the path is quote-escaped above.
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(store.pool())
         .await
         .map_err(|e| BackupError::Sqlite(e.to_string()))?;
