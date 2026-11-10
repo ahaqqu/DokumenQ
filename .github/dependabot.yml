@@ -1,0 +1,59 @@
+# Dependabot — version updates. Alerts and security updates are repository
+# settings (enabled by the owner); this file only schedules version-update
+# PRs, one grouped minor/patch PR per ecosystem and one PR per major.
+#
+# Every PR lands through .github/workflows/ci.yml: `cargo fmt --check`,
+# `cargo clippy -D warnings`, `cargo test` and `cargo deny check advisories`
+# on the Rust lane (§8/§10-A10), plus the typecheck/unit/bundle-size lanes and
+# the real-instance integration lane for clients/offline (§11.0-§11.2).
+version: 2
+updates:
+  # Rust workspace at the repo root (Cargo.toml / Cargo.lock).
+  # A major bump is a decision, not a routine: sqlx 0.8 -> 0.9 stays on its
+  # own PR (tracked in #26, the dated RUSTSEC pin in deny.toml rides on it).
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Asia/Jakarta
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  # clients/offline (docs/OFFLINE-SYNC.md §3). devDependencies only — nothing
+  # here ships in the bundle, and the JS gates still prove the §12 size
+  # number and the §11.2 integration lane after any bump.
+  - package-ecosystem: npm
+    directory: "/clients/offline"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Asia/Jakarta
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      offline-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  # Actions are pinned by major tag (checkout@v4, setup-node@v4,
+  # rust-cache@v2, install-action@v2), so every bump is a major one and
+  # arrives ungrouped — one reviewable PR per action.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Asia/Jakarta
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
