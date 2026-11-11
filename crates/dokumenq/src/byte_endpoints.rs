@@ -167,14 +167,17 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
             Ok(RawQuery(query)) => query,
             Err(infallible) => match infallible {},
         };
-        let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
-            .await
-            .map_err(|_| uniform_not_found())?;
         // The audit address is the §2.5.1 resolution the ByteIpLimit gate
         // parked in the extensions (the limiter keyed on the same value);
-        // the TCP peer is the fallback, matching RequestCtx::from_parts.
-        let mut ctx = RequestCtx::from_parts(parts);
-        ctx.ip = Some(crate::client_ip::audit_ip(parts, addr.ip()));
+        // RequestCtx::from_parts reads it back — the TCP peer is the
+        // fallback. No recompute-and-overwrite here: the extension is the
+        // resolution's one channel. The ConnectInfo extraction stays as a
+        // fail-closed precondition (a request without a peer address answers
+        // the uniform 404), not an input to the audit address.
+        let ConnectInfo(_) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| uniform_not_found())?;
+        let ctx = RequestCtx::from_parts(parts);
 
         let expected = match parts.method {
             // §2.6: HEAD answers under a GET signature — the same method

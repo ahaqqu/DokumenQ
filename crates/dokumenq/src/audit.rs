@@ -28,16 +28,20 @@ pub(crate) struct RequestCtx {
 
 impl RequestCtx {
     /// Builds the context from request parts: the §2.5.1/§5.10 client
-    /// address (the per-IP gate's resolution — trusted-proxy last hop or
-    /// TCP peer — parked in the extensions as
-    /// [`crate::client_ip::ResolvedClientIp`]; surfaces the gate never saw,
-    /// the admin listener above all, audit their TCP peer, which IS the
-    /// client there) and the request id the §6 middleware inserted.
+    /// address — the per-IP gate's resolution parked in the extensions as
+    /// [`crate::client_ip::ResolvedClientIp`] is THE source when the gate
+    /// ran (the limiter keyed on the same value); surfaces the gate never
+    /// saw, the admin listener above all (§2.5.2), audit their TCP peer,
+    /// which IS the client there — plus the request id the §6 middleware
+    /// inserted.
     pub(crate) fn from_parts(parts: &Parts) -> Self {
-        let ip = parts
-            .extensions
-            .get::<ConnectInfo<std::net::SocketAddr>>()
-            .map(|ConnectInfo(addr)| crate::client_ip::audit_ip(parts, addr.ip()));
+        let ip = match parts.extensions.get::<crate::client_ip::ResolvedClientIp>() {
+            Some(crate::client_ip::ResolvedClientIp(ip)) => Some(ip.to_string()),
+            None => parts
+                .extensions
+                .get::<ConnectInfo<std::net::SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip().to_string()),
+        };
         let request_id = parts
             .extensions
             .get::<RequestId>()

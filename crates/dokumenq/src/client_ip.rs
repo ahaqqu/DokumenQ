@@ -20,7 +20,8 @@
 //!   `$proxy_add_x_forwarded_for`, whose leftmost element is
 //!   attacker-controlled), so the single element the app ever sees is the
 //!   true client; last-hop extraction also stays correct if a second trusted
-//!   hop ever appends.
+//!   hop ever appends — to the same line or as a second header line (the
+//!   resolver examines the LAST wire line, never the first).
 //! - Anything else — untrusted peer, absent or empty header, non-UTF-8
 //!   bytes, a last hop that is not a bare IP — resolves to the TCP peer.
 //!   Nothing panics and nothing attacker-shaped becomes a limiter or audit
@@ -33,7 +34,6 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName};
 
 use crate::config::{DEFAULT_CLIENT_IP_HEADER, DEFAULT_TRUSTED_PROXY_CIDRS};
@@ -212,7 +212,12 @@ impl ClientIpPolicy {
         // overwrite contract none of these can arrive from nginx — they are
         // shapes only a direct loopback caller (a local operator, trusted by
         // definition) or config drift can produce.
-        let Some(value) = headers.get(&self.client_ip_header) else {
+        //
+        // `get_all()` + back-of-iterator, not `get()`: `get` reads the FIRST
+        // wire line when a peer sends the header repeatedly, and the contract
+        // keys on the LAST hop — a second trusted hop appending its own line
+        // must win over the first line.
+        let Some(value) = headers.get_all(&self.client_ip_header).iter().next_back() else {
             return peer.ip();
         };
         let Ok(value) = value.to_str() else {
@@ -229,27 +234,15 @@ impl ClientIpPolicy {
 }
 
 /// Extension inserted by the §5.7 per-IP gate: the resolved §2.5.1 client
-/// address for this request. Downstream audit rows read it back instead of
-/// re-deriving from `ConnectInfo`, so the limiter and the audit log key on
-/// the SAME address (§2.5.1: one resolution, two consumers). Surfaces that
-/// never pass the gate — the admin listener above all (§2.5.2: never
-/// proxied) — simply don't carry it, and audit the TCP peer, which IS the
-/// client there.
+/// address for this request. It is the resolution's ONE downstream channel —
+/// audit rows read it back (§5.5, [`crate::audit::RequestCtx::from_parts`])
+/// instead of re-deriving from `ConnectInfo`, so the limiter and the audit
+/// log key on the SAME address (§2.5.1: one resolution, two consumers).
+/// Surfaces that never pass the gate — the admin listener above all (§2.5.2:
+/// never proxied) — simply don't carry it, and audit the TCP peer, which IS
+/// the client there.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResolvedClientIp(pub(crate) IpAddr);
-
-/// The audit-row address (§5.5): the per-IP gate's resolution when it ran,
-/// else the TCP peer. `peer` is the caller's already-extracted
-/// `ConnectInfo` peer — the fallback for surfaces the gate never saw (admin
-/// endpoints, background work), keeping admin audit semantics byte-identical
-/// with pre-#10 behavior.
-pub(crate) fn audit_ip(parts: &Parts, peer: IpAddr) -> String {
-    parts
-        .extensions
-        .get::<ResolvedClientIp>()
-        .map(|ResolvedClientIp(ip)| ip.to_string())
-        .unwrap_or_else(|| peer.to_string())
-}
 
 #[cfg(test)]
 mod tests {
@@ -408,6 +401,40 @@ mod tests {
         assert_eq!(
             policy.resolve(&headers, proxy),
             "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    /// Repeated header lines: a trusted peer that sends TWO XFF lines is
+    /// keyed on the LAST line's last hop (`HeaderMap::get` would read the
+    /// first line — a second trusted hop appending its own line must win,
+    /// §2.5.1 keys on the last hop, not the first).
+    #[test]
+    fn repeated_header_lines_resolve_the_last_line() {
+        let policy = ClientIpPolicy::default();
+        let proxy = peer("127.0.0.1");
+        let mut headers = HeaderMap::new();
+        for value in ["6.6.6.6", "198.51.100.9"] {
+            headers.append(
+                HeaderName::from_static("x-forwarded-for"),
+                HeaderValue::from_str(value).expect("test header value"),
+            );
+        }
+        assert_eq!(
+            policy.resolve(&headers, proxy),
+            "198.51.100.9".parse::<IpAddr>().unwrap()
+        );
+        // A garbage LAST line still falls back to the peer — the first
+        // line never rescues it (the fallback shape is unchanged).
+        let mut headers = HeaderMap::new();
+        for value in ["6.6.6.6", "not-an-ip"] {
+            headers.append(
+                HeaderName::from_static("x-forwarded-for"),
+                HeaderValue::from_str(value).expect("test header value"),
+            );
+        }
+        assert_eq!(
+            policy.resolve(&headers, proxy),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
         );
     }
 

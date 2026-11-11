@@ -324,8 +324,10 @@ impl RateLimiter {
 /// client address from the ConnectInfo peer plus the trusted-proxy
 /// forwarding header ([`crate::client_ip`]), consume that surface's §5.7
 /// per-IP bucket under it, and park the resolution in the request
-/// extensions ([`crate::client_ip::ResolvedClientIp`]) so downstream audit
-/// rows key on the SAME address the bucket did. A tripped bucket answers
+/// extensions ([`crate::client_ip::ResolvedClientIp`]). The extension is
+/// the resolution's ONE downstream channel: audit rows read it back through
+/// [`crate::audit::RequestCtx::from_parts`] and so key on the SAME address
+/// the bucket did. A tripped bucket answers
 /// the typed 429 with Retry-After and writes NO audit row (R2-A4) — this
 /// function is the one place that policy lives. The rejection rides boxed
 /// (`Response` is a large type and this is a free function, not a trait
@@ -334,7 +336,7 @@ pub(crate) async fn gate_ip(
     parts: &mut Parts,
     state: &Arc<AppState>,
     surface: Surface,
-) -> Result<String, Box<Response>> {
+) -> Result<(), Box<Response>> {
     let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
         .await
         .map_err(|_| Box::new(ApiError::Internal("missing peer address".into()).into_response()))?;
@@ -346,7 +348,7 @@ pub(crate) async fn gate_ip(
         .limiter
         .check_ip(surface, &ip.to_string(), util::unix_now())
         .map_err(|retry_after| Box::new(ApiError::TooManyRequests(retry_after).into_response()))?;
-    Ok(ip.to_string())
+    Ok(())
 }
 
 #[cfg(test)]
