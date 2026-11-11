@@ -87,10 +87,12 @@ async fn resolve_app<A: AppAction>(
     // floods are throttled before they can write any reject-audit row
     // (R2-A4: reject rows were unbounded per unauthenticated request — this
     // gate is what bounds them). A tripped bucket is a bare typed 429 with
-    // Retry-After; no audit row.
-    let ip = gate_ip(parts, state, A::SURFACE).await?;
-    let mut ctx = RequestCtx::from_parts(parts);
-    ctx.ip = Some(ip);
+    // Retry-After; no audit row. The gate parked the §2.5.1 resolution in
+    // the extensions — the one channel it travels by — and `from_parts`
+    // reads it back, so the reject rows key on the same address the bucket
+    // did (the TCP peer is the fallback).
+    gate_ip(parts, state, A::SURFACE).await?;
+    let ctx = RequestCtx::from_parts(parts);
 
     let credential = match authenticate_app(state, &parts.headers).await {
         Ok(credential) => credential,
