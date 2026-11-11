@@ -10,6 +10,7 @@ mod authorize;
 mod byte_contract;
 mod byte_endpoints;
 mod canonical;
+pub mod client_ip;
 pub mod config;
 pub mod cors;
 mod documents;

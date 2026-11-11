@@ -34,6 +34,7 @@ async fn store() -> (Store, tempfile::TempDir) {
         gc_grace_days: 30,
         log_level: "info".into(),
         rate_limits: dokumenq::config::RateLimitConfig::default(),
+        client_ip: Default::default(),
     };
     config.ensure_dirs().unwrap();
     let store = Store::open(&config.manifest_db_path(), 2).await.unwrap();

@@ -177,8 +177,10 @@ both the §5.7 guarantee and #391's "audit … IP" criterion. The contract (amen
   documents): an orange-cloud hop would replace `$remote_addr` with an edge IP and silently
   reintroduce the aggregate ceiling. If proxying is ever wanted, `real_ip_header
   CF-Connecting-IP` plus a trusted-CIDR list is a separate, reviewed change.
-- Until the vps slice lands (issue #10), the aggregate-ceiling behaviour is a **disclosed**
-  MVP risk, sized for in §7.3 and re-checked before the RumaQ cutover.
+- Landed with issue #10: the service implements this contract (the `client_ip` trust
+  policy resolves the §5.10 client address once per request for BOTH the §5.7 limiter and
+  the §5.5 audit rows), and the vps vhost ships the `X-Forwarded-For $remote_addr`
+  overwrite — the aggregate-ceiling behaviour is retired, not disclosed.
 
 #### 2.5.2 Two listeners: public and admin
 
@@ -479,10 +481,10 @@ additive later: the manifest already carries location; the registry already carr
 7. **Rate limits**: `/v1/authorize` per-app token bucket (default 60/min) plus a per-IP bucket
    checked before authentication; byte endpoints per-IP before the signature gate; signed
    PUT per-subject (default 20/min, matching RumaQ's vault). Buckets are per surface (the
-   §7.3 config owns the defaults) and bounded by an LRU cap. Per-IP keying requires §5.10;
-   until the vps slice (issue #10) lands, each per-IP bucket is an **aggregate ceiling** —
-   disclosed in §7.3 and re-checked before the RumaQ cutover. Per-app **rate** overrides
-   remain deferred to the quota slice.
+   §7.3 config owns the defaults) and bounded by an LRU cap. Per-IP keying resolves the
+   §5.10 client address (trusted-proxy last hop, TCP-peer fallback — §2.5.1, implemented
+   with issue #10), so behind nginx each client draws its own bucket instead of sharing
+   one aggregate ceiling. Per-app **rate** overrides remain deferred to the quota slice.
 8. **TLS mandatory**: real cert via vps-repo automation; no plaintext listener except
    loopback for the proxy. HSTS. The public and admin surfaces are **separate listeners**
    (§2.5.2): nginx proxies only the public one, so the "private interface" claim is enforced
@@ -671,11 +673,13 @@ migration target or captured by a restic snapshot into R2. The service reads the
 | `DOKUMENQ_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN` | Per-subject signed-PUT upload bucket (§5.7, matching RumaQ's vault; default 20) |
 | `DOKUMENQ_RATE_LIMIT_BUCKETS_MAX` | LRU cap on tracked buckets — the memory guard so a key flood (IP/app/subject churn) cannot balloon the heap (default 16384) |
 
-**Aggregate-ceiling disclosure until issue #10 lands**: with the proxy peer being loopback and
-no trusted-proxy configuration, each per-IP bucket is one shared bucket for all clients. Size
-`DOKUMENQ_RATE_LIMIT_IP_PER_MIN` for that reality on the first deploy (it is a global ceiling,
-not a per-client one) and re-read it once `DOKUMENQ_TRUSTED_PROXY_CIDRS` +
-`DOKUMENQ_CLIENT_IP_HEADER` are configured and the vps slice is merged.
+**Per-client keying (issue #10, landed)**: the per-IP buckets key on the §5.10 client
+address — the forwarding header's last hop from a `DOKUMENQ_TRUSTED_PROXY_CIDRS` peer, the
+TCP peer otherwise (§2.5.1) — so the default `DOKUMENQ_RATE_LIMIT_IP_PER_MIN` of 100/min is
+a genuine per-client budget, not the service-wide ceiling the pre-#10 aggregate keying
+made it. It deliberately stays 100/min until the quota slice (per-app rate overrides,
+issue #10's deferred point 3) revisits fairness per app; an EMPTY
+`DOKUMENQ_TRUSTED_PROXY_CIDRS` restores peer-only keying (trust nothing) if ever needed.
 
 ### 7.4 ahaqqu/vps integration
 

@@ -58,6 +58,7 @@ async fn setup() -> TestApp {
         gc_grace_days: 30,
         log_level: "info".into(),
         rate_limits: RateLimitConfig::default(),
+        client_ip: Default::default(),
     };
     config.ensure_dirs().unwrap();
 

@@ -87,6 +87,7 @@ async fn setup_full(max_upload_bytes_default: u64, rate: RateLimitConfig) -> Tes
         gc_grace_days: 30,
         log_level: "info".into(),
         rate_limits: rate,
+        client_ip: Default::default(),
     };
     config.ensure_dirs().unwrap();
 
