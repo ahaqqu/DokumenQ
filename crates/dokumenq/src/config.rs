@@ -532,6 +532,10 @@ pub enum SecretsError {
     SecretFileNotRegular(String),
     /// §5.9 fail-closed: group/world-accessible secrets are rejected — the
     /// file must be owner-only (0600), matching the provisioning contract.
+    /// The exception is the systemd credential mount (§5.9/§7.1): entries
+    /// under `$CREDENTIALS_DIRECTORY` are staged 0444 by systemd inside a
+    /// root-owned, unit-scoped, read-only directory — the exposure boundary
+    /// there is the mount itself, not the file mode.
     #[error("secret file {0} is group/world-accessible (§5.9 requires owner-only 0600)")]
     SecretFilePermissions(String),
 }
@@ -539,16 +543,34 @@ pub enum SecretsError {
 /// §5.9: "On startup the service asserts each secret path is a regular
 /// file, not group/world-accessible, and fails closed otherwise." Runs
 /// BEFORE the bytes are read, at every secret read site
-/// (`SigningKey::from_file_with`, `AdminToken::from_file`) — LoadCredential
-/// copies are regular 0600 files and pass; dev-mode paths get the same
-/// assertion, so a sloppy fixture cannot train the wrong habit.
+/// (`SigningKey::from_file_with`, `AdminToken::from_file`).
+///
+/// The hardened unit (§7.1) delivers the secrets as systemd credentials
+/// (`LoadCredential=`); the service reads `$CREDENTIALS_DIRECTORY/<name>`.
+/// Those entries are regular files, but systemd stages them 0444 inside a
+/// root-owned, unit-scoped, read-only mount, so the 0600 mode rule is
+/// waived there — the boundary is the mount, which no non-root caller and
+/// no other unit can reach. The rule still applies to every secret path
+/// OUTSIDE the credential mount (dev-mode paths, plain env-configured
+/// paths), so a sloppy fixture cannot train the wrong habit.
 ///
 /// `symlink_metadata` deliberately does NOT follow symlinks: a symlink on a
-/// secret path is rejected even when its target would satisfy the checks.
+/// secret path is rejected even when its target would satisfy the checks
+/// (systemd's LoadCredential staging presents regular files; if a future
+/// systemd presents symlinks there, that is a deliberate revisit).
 /// Stat failures fold into the existing per-file read variants via the
 /// callers' mapping (an unreadable path is a read failure either way).
 pub(crate) fn assert_secret_file(
     path: &Path,
+    stat_error: impl Fn(String, String) -> SecretsError,
+) -> Result<(), SecretsError> {
+    let credentials_dir = std::env::var_os("CREDENTIALS_DIRECTORY");
+    assert_secret_file_with(path, credentials_dir.as_deref(), stat_error)
+}
+
+fn assert_secret_file_with(
+    path: &Path,
+    credentials_dir: Option<&std::ffi::OsStr>,
     stat_error: impl Fn(String, String) -> SecretsError,
 ) -> Result<(), SecretsError> {
     let display = path.display().to_string();
@@ -560,11 +582,31 @@ pub(crate) fn assert_secret_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
+        if !under_credentials_directory(path, credentials_dir)
+            && meta.permissions().mode() & 0o077 != 0
+        {
             return Err(SecretsError::SecretFilePermissions(display));
         }
     }
     Ok(())
+}
+
+/// Component-wise prefix test against the credential directories. systemd
+/// sets `CREDENTIALS_DIRECTORY` to one or more colon-separated ABSOLUTE
+/// directories; `Path::starts_with` compares whole components, so a sibling
+/// directory (`…/dokumenq.service2`) can never pass, and a relative or empty
+/// value in the variable is refused outright rather than guessed.
+fn under_credentials_directory(path: &Path, credentials_dir: Option<&std::ffi::OsStr>) -> bool {
+    credentials_dir
+        .map(|dirs| {
+            dirs.to_string_lossy()
+                .split(':')
+                .filter(|dir| !dir.is_empty())
+                .filter_map(|dir| Path::new(dir).to_str())
+                .filter(|dir| Path::new(dir).is_absolute())
+                .any(|dir| path.starts_with(dir))
+        })
+        .unwrap_or(false)
 }
 
 fn read_trimmed(path: &Path) -> Result<Vec<u8>, (String, String)> {
@@ -1016,5 +1058,76 @@ mod tests {
         assert!(!cfg.at_rest_attested(), "missing file is not attested");
         std::fs::write(&attestation, b"attested 2026-11-07").unwrap();
         assert!(cfg.at_rest_attested());
+    }
+
+    /// §5.9/§7.1: systemd stages LoadCredential entries 0444 inside a
+    /// root-owned unit-scoped mount, so the 0600 rule is waived under
+    /// `$CREDENTIALS_DIRECTORY` — the mount is the exposure boundary. The
+    /// prod path (assert_secret_file) reads the env; these tests exercise
+    /// the dir logic directly so no test mutates process state.
+    fn cred_stat_error(what: String, detail: String) -> SecretsError {
+        SecretsError::AdminTokenRead(what, detail)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_mount_files_pass_regardless_of_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mount = tempfile::tempdir().unwrap();
+        let path = mount.path().join("signing_key");
+        std::fs::write(&path, &[0x5E; 32]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let creds = std::ffi::OsString::from(mount.path());
+        assert_secret_file_with(&path, Some(&creds), cred_stat_error)
+            .expect("0444 staged credential passes — the mount is the boundary");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_secret_file_with(&path, Some(&creds), cred_stat_error)
+            .expect("0644 staged credential passes for the same reason");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_rule_still_applies_outside_the_credential_mount() {
+        use std::os::unix::fs::PermissionsExt;
+        let plain = tempfile::tempdir().unwrap();
+        let mount = tempfile::tempdir().unwrap();
+        let outside = plain.path().join("signing_key");
+        std::fs::write(&outside, &[0x5E; 32]).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let creds = std::ffi::OsString::from(mount.path());
+        let err = assert_secret_file_with(&outside, Some(&creds), cred_stat_error)
+            .expect_err("0644 outside the mount still fails closed");
+        assert!(
+            matches!(err, SecretsError::SecretFilePermissions(_)),
+            "the error is the §5.9 mode refusal, got: {err}"
+        );
+    }
+
+    #[test]
+    fn credentials_directory_prefix_is_component_wise_and_strict() {
+        let creds = std::ffi::OsString::from("/run/credentials/dokumenq.service");
+        let inside = Path::new("/run/credentials/dokumenq.service/signing_key");
+        let sibling = Path::new("/run/credentials/dokumenq.service2/signing_key");
+        assert!(under_credentials_directory(inside, Some(&creds)));
+        assert!(
+            !under_credentials_directory(sibling, Some(&creds)),
+            "a sibling directory is not the mount (component-wise, not string prefix)"
+        );
+        assert!(
+            !under_credentials_directory(inside, None),
+            "unset CREDENTIALS_DIRECTORY waives nothing"
+        );
+        let multi = std::ffi::OsString::from(
+            "/run/credentials/a.service:/run/credentials/dokumenq.service",
+        );
+        assert!(
+            under_credentials_directory(inside, Some(&multi)),
+            "the colon-separated list form is honoured"
+        );
+        let relative = std::ffi::OsString::from("credentials/dokumenq.service");
+        assert!(
+            !under_credentials_directory(inside, Some(&relative)),
+            "a relative value is refused outright, never prefix-guessed"
+        );
     }
 }
