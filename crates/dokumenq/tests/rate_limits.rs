@@ -75,6 +75,7 @@ async fn setup_with(rate: RateLimitConfig) -> TestApp {
         gc_grace_days: 30,
         log_level: "info".into(),
         rate_limits: rate,
+        client_ip: Default::default(),
     };
     config.ensure_dirs().unwrap();
 

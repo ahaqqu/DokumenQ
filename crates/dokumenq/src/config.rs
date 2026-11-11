@@ -15,6 +15,7 @@ use tracing_subscriber::filter::LevelFilter;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::client_ip::ClientIpPolicy;
 use crate::signing::{SigningKey, TTL_MAX_HARD_CAP_SECS};
 use crate::util;
 
@@ -36,6 +37,8 @@ pub const ENV_SUBJECT_TAG_KEY_FILE: &str = "DOKUMENQ_SUBJECT_TAG_KEY_FILE";
 pub const ENV_TTL_MAX: &str = "DOKUMENQ_SIGNED_URL_TTL_MAX";
 pub const ENV_GC_GRACE_DAYS: &str = "DOKUMENQ_GC_GRACE_DAYS";
 pub const ENV_LOG_LEVEL: &str = "DOKUMENQ_LOG_LEVEL";
+pub const ENV_TRUSTED_PROXY_CIDRS: &str = "DOKUMENQ_TRUSTED_PROXY_CIDRS";
+pub const ENV_CLIENT_IP_HEADER: &str = "DOKUMENQ_CLIENT_IP_HEADER";
 pub const ENV_RATE_LIMIT_AUTHORIZE_APP_PER_MIN: &str = "DOKUMENQ_RATE_LIMIT_AUTHORIZE_APP_PER_MIN";
 pub const ENV_RATE_LIMIT_IP_PER_MIN: &str = "DOKUMENQ_RATE_LIMIT_IP_PER_MIN";
 pub const ENV_RATE_LIMIT_UPLOAD_SUBJECT_PER_MIN: &str =
@@ -48,6 +51,15 @@ pub const DEFAULT_DATA_ROOT: &str = "/srv/dokumenq";
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
 /// Admin listener (§2.5.2): internal/admin + metrics only, **never proxied**.
 pub const DEFAULT_ADMIN_LISTEN_ADDR: &str = "127.0.0.1:8081";
+/// Trusted-proxy CIDR list default (§2.5.1/§5.10): loopback only. The
+/// public listener binds loopback (the unit floor, §7.1) and nginx is its
+/// only proxy peer; the vps env template may widen this deliberately
+/// (it ships `127.0.0.0/8`) — an empty value trusts no peer at all.
+pub const DEFAULT_TRUSTED_PROXY_CIDRS: &str = "127.0.0.1/32,::1/128";
+/// Forwarding-header default (§2.5.1/§7.4): the header the vhost OVERWRITES
+/// with `$remote_addr`, so the value the app sees is the true client
+/// (never client-supplied).
+pub const DEFAULT_CLIENT_IP_HEADER: &str = "x-forwarded-for";
 /// Default per-object cap (§7.3, amendment 1 #6): 10 MiB, matching RumaQ's
 /// pinned vault policy instead of the former 100 MiB implicit default.
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
@@ -147,6 +159,13 @@ pub struct Config {
     /// Admin listener (§2.5.2): `/v1/internal/admin/*` + `/metrics` only,
     /// **never proxied** — the bind is the boundary, so it must be loopback.
     pub admin_listen_addr: SocketAddr,
+    /// §2.5.1/§5.10 client-IP trust policy: which TCP peers may carry the
+    /// forwarding header (`DOKUMENQ_TRUSTED_PROXY_CIDRS`, default loopback
+    /// only) and which header carries the client address
+    /// (`DOKUMENQ_CLIENT_IP_HEADER`, default `X-Forwarded-For`, the header
+    /// the vhost overwrites). The resolved address feeds the §5.7 limiter
+    /// and the §5.5 audit rows — never authorization.
+    pub client_ip: ClientIpPolicy,
     /// Cluster role (§4.1): M1 ships `control+data` only.
     pub role: Role,
     pub max_upload_bytes_default: u64,
@@ -226,6 +245,27 @@ impl Config {
                 "{ENV_ADMIN_LISTEN_ADDR} must be loopback (the admin listener is never proxied, §2.5.2)"
             )));
         }
+
+        // §2.5.1/§5.10: the client-IP trust policy parses fail-fast. A
+        // malformed CIDR or header name is a startup error, never a silent
+        // fallback (a typo'd trust list that parsed to "trust nothing" would
+        // silently re-collapse every client into one peer-keyed bucket).
+        let client_ip = ClientIpPolicy {
+            trusted_proxies: match lookup(ENV_TRUSTED_PROXY_CIDRS) {
+                None => Default::default(),
+                Some(raw) => crate::client_ip::TrustedProxyCidrs::parse(&raw)
+                    .map_err(|e| ConfigError::Invalid(format!("{ENV_TRUSTED_PROXY_CIDRS}: {e}")))?,
+            },
+            client_ip_header: lookup(ENV_CLIENT_IP_HEADER)
+                .unwrap_or_else(|| DEFAULT_CLIENT_IP_HEADER.to_string())
+                .trim()
+                .parse()
+                .map_err(|e| {
+                    ConfigError::Invalid(format!(
+                        "{ENV_CLIENT_IP_HEADER}: {e} is not a valid header name"
+                    ))
+                })?,
+        };
 
         let role = match lookup(ENV_ROLE) {
             None => Role::default(),
@@ -359,6 +399,7 @@ impl Config {
             base_url,
             listen_addr,
             admin_listen_addr,
+            client_ip,
             role,
             max_upload_bytes_default,
             max_upload_bytes_ceiling,
@@ -988,6 +1029,80 @@ mod tests {
         vars.insert(ENV_ADMIN_LISTEN_ADDR, "0.0.0.0:8081".to_string());
         let err = Config::load(lookup_from(&vars)).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(ref m) if m.contains(ENV_ADMIN_LISTEN_ADDR)));
+    }
+
+    /// §2.5.1/§5.10 defaults: the trust policy is loopback-only (the unit
+    /// bind's nginx is the sole proxy peer) and the header is the one the
+    /// vhost overwrites.
+    #[test]
+    fn applies_client_ip_trust_defaults() {
+        let cfg = Config::load(lookup_from(&required())).unwrap();
+        assert!(
+            cfg.client_ip
+                .trusted_proxies
+                .contains("127.0.0.1".parse().unwrap())
+        );
+        assert!(
+            cfg.client_ip
+                .trusted_proxies
+                .contains("::1".parse().unwrap())
+        );
+        assert!(
+            !cfg.client_ip
+                .trusted_proxies
+                .contains("10.0.0.1".parse().unwrap())
+        );
+        assert_eq!(cfg.client_ip.client_ip_header.as_str(), "x-forwarded-for");
+    }
+
+    /// The deployed vps env template's values parse: the widened loopback
+    /// /8 and the mixed-case header spelling (header names are
+    /// case-insensitive on the wire; the parse lowercases).
+    #[test]
+    fn accepts_the_deployed_trust_configuration() {
+        let mut vars = required();
+        vars.insert(ENV_TRUSTED_PROXY_CIDRS, "127.0.0.0/8".to_string());
+        vars.insert(ENV_CLIENT_IP_HEADER, "X-Forwarded-For".to_string());
+        let cfg = Config::load(lookup_from(&vars)).unwrap();
+        assert!(
+            cfg.client_ip
+                .trusted_proxies
+                .contains("127.0.0.99".parse().unwrap())
+        );
+        assert!(
+            !cfg.client_ip
+                .trusted_proxies
+                .contains("10.0.0.1".parse().unwrap())
+        );
+        assert_eq!(cfg.client_ip.client_ip_header.as_str(), "x-forwarded-for");
+    }
+
+    /// §7.3 fail-fast: a malformed trust list or header name is a startup
+    /// error naming the variable (never a silent fallback that would
+    /// re-collapse every client into one peer-keyed bucket). An EMPTY list
+    /// is the deliberate trust-nothing set — the header is never read.
+    #[test]
+    fn validates_the_client_ip_trust_configuration() {
+        for (name, bad) in [
+            (ENV_TRUSTED_PROXY_CIDRS, "10.0.0.7/24"),
+            (ENV_CLIENT_IP_HEADER, "not a header"),
+        ] {
+            let mut vars = required();
+            vars.insert(name, bad.to_string());
+            let err = Config::load(lookup_from(&vars)).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(ref m) if m.contains(name)),
+                "{name}={bad} must refuse"
+            );
+        }
+        let mut vars = required();
+        vars.insert(ENV_TRUSTED_PROXY_CIDRS, String::new());
+        let cfg = Config::load(lookup_from(&vars)).unwrap();
+        assert!(
+            !cfg.client_ip
+                .trusted_proxies
+                .contains("127.0.0.1".parse().unwrap())
+        );
     }
 
     /// §4.1/§7.3: `control`/`data` are M3 roles the M1 binary cannot honor —

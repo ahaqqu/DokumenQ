@@ -170,8 +170,11 @@ impl FromRequestParts<Arc<AppState>> for VerifiedByteToken {
         let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
             .await
             .map_err(|_| uniform_not_found())?;
+        // The audit address is the §2.5.1 resolution the ByteIpLimit gate
+        // parked in the extensions (the limiter keyed on the same value);
+        // the TCP peer is the fallback, matching RequestCtx::from_parts.
         let mut ctx = RequestCtx::from_parts(parts);
-        ctx.ip = Some(addr.ip().to_string());
+        ctx.ip = Some(crate::client_ip::audit_ip(parts, addr.ip()));
 
         let expected = match parts.method {
             // §2.6: HEAD answers under a GET signature — the same method

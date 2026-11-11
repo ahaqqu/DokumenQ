@@ -37,6 +37,20 @@
 //! evicts the coldest bucket instead of ballooning the heap; a fresh victim
 //! simply restarts with a full bucket — the limiter stays correct, it just
 //! forgets cold keys.
+//!
+//! Client-IP keying behind the proxy (§2.5.1, §5.10): the unit binds the
+//! public listener to loopback, so the ConnectInfo peer is the nginx hop —
+//! keying on it alone would be ONE aggregate bucket per surface for all
+//! clients. [`gate_ip`] therefore resolves the client address first, under
+//! the [`crate::client_ip`] trust policy: when the peer is inside
+//! `DOKUMENQ_TRUSTED_PROXY_CIDRS` (default loopback only) the LAST hop of
+//! `DOKUMENQ_CLIENT_IP_HEADER` (default `X-Forwarded-For`) is the client —
+//! the vhost overwrites the header with `$remote_addr` (§7.4), so nothing
+//! client-supplied survives. An absent, empty, non-UTF-8 or malformed
+//! header, or an untrusted peer, falls back to the peer address: nothing
+//! panics, and only a parsed IP ever becomes a bucket key. The ONE
+//! resolution feeds both this limiter and the §5.5 audit rows (parked in
+//! the request extensions as [`crate::client_ip::ResolvedClientIp`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -306,13 +320,16 @@ impl RateLimiter {
     }
 }
 
-/// The per-IP gate shared by every HTTP surface (R4-B1): resolve the
-/// ConnectInfo peer, consume that surface's §5.7 per-IP bucket, return the
-/// peer IP for downstream audit rows. A tripped bucket answers the typed
-/// 429 with Retry-After and writes NO audit row (R2-A4) — this function is
-/// the one place that policy lives. The rejection rides boxed (`Response`
-/// is a large type and this is a free function, not a trait method with a
-/// fixed signature).
+/// The per-IP gate shared by every HTTP surface (R4-B1): resolve the §2.5.1
+/// client address from the ConnectInfo peer plus the trusted-proxy
+/// forwarding header ([`crate::client_ip`]), consume that surface's §5.7
+/// per-IP bucket under it, and park the resolution in the request
+/// extensions ([`crate::client_ip::ResolvedClientIp`]) so downstream audit
+/// rows key on the SAME address the bucket did. A tripped bucket answers
+/// the typed 429 with Retry-After and writes NO audit row (R2-A4) — this
+/// function is the one place that policy lives. The rejection rides boxed
+/// (`Response` is a large type and this is a free function, not a trait
+/// method with a fixed signature).
 pub(crate) async fn gate_ip(
     parts: &mut Parts,
     state: &Arc<AppState>,
@@ -321,12 +338,15 @@ pub(crate) async fn gate_ip(
     let ConnectInfo(addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
         .await
         .map_err(|_| Box::new(ApiError::Internal("missing peer address".into()).into_response()))?;
-    let ip = addr.ip().to_string();
+    let ip = state.config.client_ip.resolve(&parts.headers, addr);
+    parts
+        .extensions
+        .insert(crate::client_ip::ResolvedClientIp(ip));
     state
         .limiter
-        .check_ip(surface, &ip, util::unix_now())
+        .check_ip(surface, &ip.to_string(), util::unix_now())
         .map_err(|retry_after| Box::new(ApiError::TooManyRequests(retry_after).into_response()))?;
-    Ok(ip)
+    Ok(ip.to_string())
 }
 
 #[cfg(test)]
