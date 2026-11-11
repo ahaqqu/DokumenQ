@@ -601,9 +601,7 @@ fn under_credentials_directory(path: &Path, credentials_dir: Option<&std::ffi::O
         .map(|dirs| {
             dirs.to_string_lossy()
                 .split(':')
-                .filter(|dir| !dir.is_empty())
-                .filter_map(|dir| Path::new(dir).to_str())
-                .filter(|dir| Path::new(dir).is_absolute())
+                .filter(|dir| !dir.is_empty() && Path::new(dir).is_absolute())
                 .any(|dir| path.starts_with(dir))
         })
         .unwrap_or(false)
@@ -1075,7 +1073,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mount = tempfile::tempdir().unwrap();
         let path = mount.path().join("signing_key");
-        std::fs::write(&path, &[0x5E; 32]).unwrap();
+        std::fs::write(&path, [0x5E; 32]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
         let creds = std::ffi::OsString::from(mount.path());
         assert_secret_file_with(&path, Some(&creds), cred_stat_error)
@@ -1092,7 +1090,7 @@ mod tests {
         let plain = tempfile::tempdir().unwrap();
         let mount = tempfile::tempdir().unwrap();
         let outside = plain.path().join("signing_key");
-        std::fs::write(&outside, &[0x5E; 32]).unwrap();
+        std::fs::write(&outside, [0x5E; 32]).unwrap();
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
         let creds = std::ffi::OsString::from(mount.path());
         let err = assert_secret_file_with(&outside, Some(&creds), cred_stat_error)
