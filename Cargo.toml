@@ -22,7 +22,14 @@ rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = [
+# Pinned to the upstream `release/0.9.1` branch (in-tree version 0.9.1, still
+# unpublished on crates.io) because sqlx 0.9.0 caps libsqlite3-sys at <0.38.0,
+# while this branch admits >=0.30.1, <0.40.0. That lets libsqlite3-sys resolve
+# to 0.39.1 — 0.40.0 is excluded by the <0.40.0 cap — which bundles SQLite
+# 3.54.1 and sits on RUSTSEC-2026-0459's patched line (>= 0.39.0) (#47).
+# TODO: revert to `version = "0.9"` (registry) once sqlx 0.9.1 is published —
+# tracked in #55.
+sqlx = { git = "https://github.com/transact-rs/sqlx", rev = "92a43e76a49244340fefdba099a485e40318d81f", default-features = false, features = [
     "runtime-tokio",
     "sqlite",
     "migrate",
