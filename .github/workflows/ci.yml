@@ -22,11 +22,13 @@ jobs:
   # every lane runs.
   #
   # Truth table (changed paths → lanes):
-  #   only clients/**            → rust skip, js (unit + §11.2 integration) run
+  #   only clients/**            → js unit + §11.2 integration run; rust skip
   #   only *.md (docs)           → all lanes skip (intended)
-  #   clients/** and/or *.md     → rust skip, js run
-  #   anything else              → rust run, js skip
+  #   clients/** and/or *.md     → js unit + §11.2 integration run; rust skip
+  #   anything else (Rust-side)  → rust + §11.2 integration run; js unit skip
   #   .github/workflows/** (any) → all lanes run
+  # The §11.2 integration lane is the only client↔server contract gate, so it
+  # runs whenever EITHER side changed (rust OR js); it skips on docs-only PRs.
   changes:
     name: Detect changed lanes
     runs-on: ubuntu-latest
@@ -136,7 +138,9 @@ jobs:
   clients-offline-integration:
     name: "JS integration (clients/offline vs real server)"
     needs: changes
-    if: needs.changes.outputs.js_changed == 'true'
+    # §11.2 is the client↔server contract gate — it must run whenever either
+    # side of the contract changed (docs-only PRs skip it).
+    if: needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.js_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
