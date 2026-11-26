@@ -8,9 +8,80 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# One run per ref: a new push to the same PR (or main) cancels the
+# superseded in-progress run instead of queueing behind it.
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: true
+
 jobs:
+  # First-party lane classifier (plain git diff, no third-party action):
+  # diffs the run's HEAD against the event base (PR base sha, or the pushed
+  # `before` sha) and exposes booleans each lane job gates on. Fail open —
+  # when the base sha is missing/unreachable (fresh branch push, odd event),
+  # every lane runs.
+  #
+  # Truth table (changed paths → lanes):
+  #   only clients/**            → js unit + §11.2 integration run; rust skip
+  #   only *.md (docs)           → all lanes skip (intended)
+  #   clients/** and/or *.md     → js unit + §11.2 integration run; rust skip
+  #   anything else (Rust-side)  → rust + §11.2 integration run; js unit skip
+  #   .github/workflows/** (any) → all lanes run
+  # The §11.2 integration lane is the only client↔server contract gate, so it
+  # runs whenever EITHER side changed (rust OR js); it skips on docs-only PRs.
+  changes:
+    name: Detect changed lanes
+    runs-on: ubuntu-latest
+    outputs:
+      rust_changed: ${{ steps.classify.outputs.rust_changed }}
+      js_changed: ${{ steps.classify.outputs.js_changed }}
+      workflows_changed: ${{ steps.classify.outputs.workflows_changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request) base="$BASE_SHA" ;;
+            push) base="$BEFORE_SHA" ;;
+            *) base="" ;;
+          esac
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "::warning::base commit unavailable — failing open, all lanes run"
+            {
+              echo "rust_changed=true"
+              echo "js_changed=true"
+              echo "workflows_changed=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rust_changed=false
+          js_changed=false
+          workflows_changed=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              .github/workflows/*) workflows_changed=true; js_changed=true; rust_changed=true ;;
+              clients/*) js_changed=true ;;
+              *.md) ;; # docs: no lane on its own
+              *) rust_changed=true ;;
+            esac
+          done < <(git diff --name-only -z "$base" HEAD)
+          {
+            echo "rust_changed=$rust_changed"
+            echo "js_changed=$js_changed"
+            echo "workflows_changed=$workflows_changed"
+          } >> "$GITHUB_OUTPUT"
+
   rust:
     name: Rust gates (fmt, clippy, test, deny)
+    needs: changes
+    if: needs.changes.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -39,6 +110,8 @@ jobs:
   # GATES the 45 KB full-surface budget (non-zero exit on overflow).
   clients-offline:
     name: "JS gates (clients/offline: check, unit tests, bundle-size)"
+    needs: changes
+    if: needs.changes.outputs.js_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -64,6 +137,10 @@ jobs:
   # the unit lane, mirroring the "alongside, never replacing" rule of §11.0.
   clients-offline-integration:
     name: "JS integration (clients/offline vs real server)"
+    needs: changes
+    # §11.2 is the client↔server contract gate — it must run whenever either
+    # side of the contract changed (docs-only PRs skip it).
+    if: needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.js_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
