@@ -21,7 +21,7 @@
     "@types/node": "^26.6.6",
     "fake-indexeddb": "^6.0.0",
     "typescript": "7.0.2",
-    "vite-plus": "^1.5.1"
+    "vite-plus": "^1.6.0"
   },
   "engines": {
     "bun": ">=1.4.0",
