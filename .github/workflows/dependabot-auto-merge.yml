@@ -24,68 +24,84 @@ jobs:
       # squash merge and waits for the required CI checks in the main
       # ruleset. Requires "Allow auto-merge" in repository settings
       # (Settings -> General -> Pull Requests).
-      - name: Enable auto-merge
-        if: steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor'
-        run: gh pr merge --auto --squash "$PR_URL"
+      #
+      # fetch-metadata parses the per-dependency commit metadata for single and
+      # grouped PRs. Auto-merge only when every updated dependency is a
+      # non-pre-release minor/patch upgrade; major, downgrade, pre-release or
+      # unparseable metadata stays for manual review.
+      - name: Classify updates
+        id: classify
+        shell: bash
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # Grouped-update PRs ("bump the ... group with N updates") have no
-      # metadata update-type, so fetch-metadata cannot classify them. Every
-      # row of the PR body's update table must classify as minor/patch with no
-      # pre-release. One major, downgrade, pre-release, or unparseable row
-      # leaves the whole group for human review.
-      - name: Classify a grouped update
-        id: group
-        if: steps.metadata.outputs.update-type == ''
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
+          UPDATES_JSON: ${{ steps.metadata.outputs.updated-dependencies-json }}
         run: |
+          set -euo pipefail
+
+          # Dependabot versions may carry a leading "v" (Actions tags) and build
+          # metadata. A "-" suffix is a pre-release; anything that is not a
+          # numeric major[.minor[.patch]] is unparseable. Both stay manual.
+          parse_semver() {
+            local core
+            core=${1#[vV]}
+            core=${core%%+*}
+            case "${core}" in
+              *-*) return 1 ;;
+            esac
+            if [[ ! "${core}" =~ ^([0-9]+)(\.([0-9]+))?(\.([0-9]+))?$ ]]; then
+              return 1
+            fi
+            printf '%s %s %s\n' \
+              "$((10#${BASH_REMATCH[1]}))" \
+              "$((10#${BASH_REMATCH[3]:-0}))" \
+              "$((10#${BASH_REMATCH[5]:-0}))"
+          }
+
           semver_kind() {
             local o n o1 o2 o3 n1 n2 n3
-            o=${1#v}; n=${2#v}
-            o=${o%%-*}; n=${n%%-*}
-            o1=${o%%.*};  o=${o#*.}; o2=${o%%.*}; o=${o#*.}; o3=${o%%.*}
-            n1=${n%%.*};  n=${n#*.}; n2=${n%%.*}; n=${n#*.}; n3=${n%%.*}
-            case "$o1" in *[!0-9]*|'') o1=0;; esac
-            case "$o2" in *[!0-9]*|'') o2=0;; esac
-            case "$o3" in *[!0-9]*|'') o3=0;; esac
-            case "$n1" in *[!0-9]*|'') n1=0;; esac
-            case "$n2" in *[!0-9]*|'') n2=0;; esac
-            case "$n3" in *[!0-9]*|'') n3=0;; esac
-            if   [ "$n1" -ne "$o1" ]; then [ "$n1" -gt "$o1" ] && echo major || echo downgrade
-            elif [ "$n2" -ne "$o2" ]; then [ "$n2" -gt "$o2" ] && echo minor || echo downgrade
-            elif [ "$n3" -ne "$o3" ]; then [ "$n3" -gt "$o3" ] && echo patch || echo downgrade
+            o=$(parse_semver "${1}") || return 1
+            n=$(parse_semver "${2}") || return 1
+            read -r o1 o2 o3 <<< "${o}"
+            read -r n1 n2 n3 <<< "${n}"
+            if   [ "${n1}" -ne "${o1}" ]; then [ "${n1}" -gt "${o1}" ] && echo major || echo downgrade
+            elif [ "${n2}" -ne "${o2}" ]; then [ "${n2}" -gt "${o2}" ] && echo minor || echo downgrade
+            elif [ "${n3}" -ne "${o3}" ]; then [ "${n3}" -gt "${o3}" ] && echo patch || echo downgrade
             else echo unchanged; fi
           }
 
-          # Each table row carries the package and its `From`/`To` versions in
-          # backticks; a row without exactly two version cells is unparseable.
-          rows=$(printf '%s\n' "${PR_BODY}" \
-            | grep -E '^\| \[' \
-            | sed -E 's/.*`([^`]+)`.+`([^`]+)`.*/\1 \2/')
-          verdict=auto
-          if [ -z "${rows}" ]; then
-            verdict=no-table
+          # Emit "<name>\t<from>\t<to>\t<update-type>" per dependency. The JSON
+          # comes from dependabot/fetch-metadata (v3 handles grouped PRs), so no
+          # PR-body parsing is needed.
+          if ! rows=$(jq -r '.[] | [.dependencyName, (.prevVersion // ""), (.newVersion // ""), (.updateType // "")] | @tsv' <<< "${UPDATES_JSON:-[]}"); then
+            verdict="unparseable metadata"
+          elif [ -z "${rows}" ]; then
+            verdict="no updated dependencies"
           else
-            while read -r from to; do
-              [ -n "${from}" ] || continue
-              if [ -z "${to}" ]; then verdict=unparseable-row; break; fi
-              kind=$(semver_kind "${from}" "${to}")
-              case "${from}" in *-*) kind=prerelease;; esac
-              case "${to}" in *-*) kind=prerelease;; esac
+            verdict=auto
+            while IFS=$'\t' read -r name from to update_type; do
+              case "${update_type}" in
+                version-update:semver-patch|version-update:semver-minor) ;;
+                *) verdict="update type ${update_type:-unknown} (${name})"; break ;;
+              esac
+              if ! kind=$(semver_kind "${from}" "${to}"); then
+                verdict="unparseable or pre-release version ${from}->${to} (${name})"
+                break
+              fi
               case "${kind}" in
                 patch|minor) ;;
-                *) verdict="${kind} ${from}->${to}"; break ;;
+                *) verdict="${kind} version ${from}->${to} (${name})"; break ;;
               esac
             done <<< "${rows}"
           fi
-          echo "verdict=${verdict}" >>"${GITHUB_OUTPUT}"
-          echo "grouped-update verdict: ${verdict}"
 
-      - name: Enable auto-merge for a grouped update
-        if: steps.group.outputs.verdict == 'auto'
+          auto=false
+          if [ "${verdict}" = auto ]; then
+            auto=true
+          fi
+          echo "auto=${auto}" >> "${GITHUB_OUTPUT}"
+          echo "auto-merge verdict: ${verdict} (auto=${auto})"
+
+      - name: Enable auto-merge
+        if: steps.classify.outputs.auto == 'true'
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
