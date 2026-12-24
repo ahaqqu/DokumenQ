@@ -140,7 +140,6 @@ describe("sync-on-open (§5.4 mandatory fallback)", () => {
       mime: "text/plain",
     });
     await settle();
-    void item;
     expect((await seed.queue.items())[0]!.state).toBe("failed"); // retryable, backoff pending
     seed.queue.suspend("seed frozen"); // freeze the seed engine: its wakeup must not re-arm or re-fail
     seed.clock.advance(2_000); // clear the backoff so the reopen pass is due
