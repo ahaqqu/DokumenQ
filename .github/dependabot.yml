@@ -13,7 +13,7 @@ version: 2
 updates:
   # Rust workspace at the repo root (Cargo.toml / Cargo.lock).
   # A major bump is a decision, not a routine; the sqlx git pin is tracked in
-  # #55 and the dated RUSTSEC pins in deny.toml ride on it.
+  # #55.
   - package-ecosystem: cargo
     directory: "/"
     schedule:
@@ -33,7 +33,8 @@ updates:
   # (`bun.lock`, `packageManager`), and Vite+ ships the whole toolchain, so
   # the tracked surface is exactly vite-plus + typescript + @types/node +
   # fake-indexeddb. All of them are devDependencies: nothing here ships in the
-  # JS gates still prove the §12 size number and the §11.2 integration lane.
+  # app, but the JS gates still prove the §12 size number and the §11.2
+  # integration lane.
   - package-ecosystem: bun
     directory: "/clients/offline"
     schedule:
