@@ -27,7 +27,7 @@ pub fn unix_now_millis() -> i64 {
 /// Fresh ULID string — the §6 id vocabulary (doc ids minted at authorize
 /// time, app ids, and the per-request `request_id` correlation id).
 pub fn new_ulid() -> String {
-    ulid::Ulid::new().to_string()
+    ulid::Ulid::generate().to_string()
 }
 
 /// SHA-256 digest bytes.

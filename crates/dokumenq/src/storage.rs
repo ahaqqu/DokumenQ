@@ -116,7 +116,7 @@ impl ObjectStore {
     pub async fn writer(&self, max_bytes: u64) -> Result<ObjectWriter, ObjectError> {
         let tmp_dir = self.data_dir.join("tmp");
         tokio::fs::create_dir_all(&tmp_dir).await?;
-        let tmp_path = tmp_dir.join(format!("{}.part", ulid::Ulid::new()));
+        let tmp_path = tmp_dir.join(format!("{}.part", ulid::Ulid::generate()));
         let file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
