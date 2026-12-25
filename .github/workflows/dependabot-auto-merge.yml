@@ -159,5 +159,18 @@ jobs:
             sleep 30
           done
 
+          # Only a merge performed with this workflow's GITHUB_TOKEN is
+          # suppressed by GitHub's recursion-prevention rule (GitHub's built-in
+          # auto-merge; live mergedBy is app/github-actions, is_bot=true). A
+          # maintainer merging the PR manually already started CI via the push
+          # event, so skip the redundant dispatch (ci.yml would cancel the
+          # push-triggered run via its concurrency group). Fail open to the
+          # dispatch when mergedBy is unavailable.
+          merged_by_is_bot=$(gh pr view "$PR_URL" --json mergedBy --jq '.mergedBy.is_bot') || merged_by_is_bot=true
+          if [ "$merged_by_is_bot" = false ]; then
+            echo "PR was merged manually; the push event already started CI. Skipping dispatch."
+            exit 0
+          fi
+
           echo "Bot merge complete; dispatching ci.yml on main."
           gh workflow run ci.yml --ref main --repo "${GITHUB_REPOSITORY}"
