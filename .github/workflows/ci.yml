@@ -78,6 +78,8 @@ jobs:
             echo "js_changed=$js_changed"
             echo "workflows_changed=$workflows_changed"
           } >> "$GITHUB_OUTPUT"
+      - name: Test Dependabot classifier fixtures
+        run: bash .github/scripts/classify-dependabot-updates.test.sh
 
   rust:
     name: Rust gates (fmt, clippy, test, deny)
