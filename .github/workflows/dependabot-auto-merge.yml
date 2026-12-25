@@ -5,12 +5,22 @@ on:
     branches: [main]
 
 permissions:
+  actions: write
   pull-requests: write
   contents: write
+
+# One waiter per PR: a new pull_request_target event for the same PR replaces
+# the older run instead of leaving two waiters that could both dispatch the
+# post-merge workflow. Keyed on the PR number because github.ref is the base
+# branch on pull_request_target and would serialize every Dependabot PR.
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'ahaqqu/DokumenQ'
     steps:
       - name: Fetch Dependabot metadata
@@ -101,8 +111,66 @@ jobs:
           echo "auto-merge verdict: ${verdict} (auto=${auto})"
 
       - name: Enable auto-merge
+        id: enable
         if: steps.classify.outputs.auto == 'true'
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # GitHub's built-in auto-merge performs the merge with this workflow's
+      # GITHUB_TOKEN. Events created by that token are suppressed by GitHub's
+      # recursion-prevention rule, so the push to main after a bot merge did
+      # not start the main CI run. workflow_dispatch is the documented
+      # exception to that suppression, so dispatch it after the merge with
+      # the same token (no PAT/App secret).
+      #
+      # DokumenQ's CI push trigger has no path filter, so every merged PR runs
+      # it; there is no path gate to mirror here. ci.yml's changes job already
+      # fails open on workflow_dispatch (no event base), running all lanes.
+      - name: Wait for merge and dispatch CI
+        if: steps.enable.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+
+          # Bounded wait for the queued auto-merge: 30 minutes. A PR closed
+          # without merging exits 0 with nothing to dispatch.
+          deadline=$((SECONDS + 1800))
+          while true; do
+            if state=$(gh pr view "$PR_URL" --json state --jq .state); then
+              case "$state" in
+                MERGED) break ;;
+                CLOSED)
+                  echo "PR closed without merge; skipping dispatch."
+                  exit 0
+                  ;;
+              esac
+            else
+              echo "::warning::Could not read PR state; retrying."
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::Timed out after 30 minutes waiting for PR to merge (last state: ${state:-unknown})."
+              exit 1
+            fi
+            sleep 30
+          done
+
+          # Only a merge performed with this workflow's GITHUB_TOKEN is
+          # suppressed by GitHub's recursion-prevention rule (GitHub's built-in
+          # auto-merge; live mergedBy is app/github-actions, is_bot=true). A
+          # maintainer merging the PR manually already started CI via the push
+          # event, so skip the redundant dispatch (ci.yml would cancel the
+          # push-triggered run via its concurrency group). Fail open to the
+          # dispatch when mergedBy is unavailable.
+          merged_by_is_bot=$(gh pr view "$PR_URL" --json mergedBy --jq '.mergedBy.is_bot') || merged_by_is_bot=true
+          if [ "$merged_by_is_bot" = false ]; then
+            echo "PR was merged manually; the push event already started CI. Skipping dispatch."
+            exit 0
+          fi
+
+          echo "Bot merge complete; dispatching ci.yml on main."
+          gh workflow run ci.yml --ref main --repo "${GITHUB_REPOSITORY}"
