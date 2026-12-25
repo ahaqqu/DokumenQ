@@ -553,7 +553,7 @@ mod tests {
         let mut writer = state.objects.writer(content.len() as u64).await.unwrap();
         writer.write(content).await.unwrap();
         let stored = writer.finish().await.unwrap();
-        let doc_id = ulid::Ulid::new().to_string().to_lowercase();
+        let doc_id = ulid::Ulid::generate().to_string().to_lowercase();
         state
             .store
             .record_upload(

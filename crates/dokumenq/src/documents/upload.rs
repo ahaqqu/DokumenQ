@@ -403,7 +403,7 @@ async fn store_uploaded_file(
     // so the lease names the document it guards. Every reject below
     // releases the lease best-effort: an answered rejection must not hold
     // its TTL.
-    let doc_id = ulid::Ulid::new().to_string();
+    let doc_id = ulid::Ulid::generate().to_string();
     match state
         .store
         .reserve_quota(
